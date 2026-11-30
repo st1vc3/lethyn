@@ -1,0 +1,107 @@
+# lethyn
+
+An Obsidian-style Markdown vault editor for the terminal. The left column holds a live graph
+view, rendered with the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/),
+above a file browser. The right column is the editor. Links animate in the graph as you write them.
+
+Requires a terminal that speaks the Kitty graphics protocol: **kitty, Ghostty or WezTerm**
+(not iTerm2, and not inside tmux/screen).
+
+```sh
+uv run main.py ~/path/to/vault     # edit a real vault (any folder of .md files)
+uv run main.py                     # generated demo vault in ~/.cache/lethyn/demo-vault
+uv run main.py --demo-extra 800    # demo vault with ~950 notes (stress test)
+uv run main.py --snapshot out.png  # headless graph picture, no terminal needed
+uv run main.py --snapshot out.gif  # headless GIF of the layout unfolding
+```
+
+## Install with Homebrew
+
+```sh
+brew install st1vc3/tap/lethyn     # once the tap is published (see packaging/homebrew/)
+lethyn ~/path/to/vault
+```
+
+See [navigation.md](navigation.md) for how to get around, and for the usability review.
+
+```
+┌ graph ─────────────┬ editor ─────────────────────┐
+│     ●──●           │ ‹ ›  Movies / The Iron Hour │
+│    ╱    ╲          │                             │
+│   ●──────●         │ # The Iron Hour             │
+├ Files ─────────────┤ Watched with [[Ada Quinn]]  │
+│ ▾ Movies        18 │                             │
+│     The Iron Hour  │                             │
+└────────────────────┴─────────────────────────────┘
+```
+
+## What animates
+
+- **Typing a `[[link]]`**: the edge grows out of the current note toward its target with a glow.
+  A target that doesn't exist yet appears as a grey "unresolved" node next to the note.
+- **Following an unresolved link**: the note is created, and its ghost node turns into a real one in place.
+- **Deleting a link**: the edge retracts into its source and fades out. Orphaned ghosts shrink away.
+- **Opening a note**: a ripple on its node, and its neighbourhood is highlighted. Highlights crossfade
+  when you hover another node.
+- **The link under the cursor**, or a link or file under the mouse, gets a pulsing ring in the graph.
+- **New files** flash in the file browser. Notes linked to or from the open note are shown in purple.
+
+## Keys
+
+| Key | Action |
+|---|---|
+| `ctrl+p` / `ctrl+o` | quick switcher: open or create a note |
+| `[[` | link autocomplete (`enter`/`tab` accept, `esc` dismiss) |
+| `ctrl+enter`, `ctrl+click` | follow the link under the cursor (creates missing notes) |
+| `ctrl+alt+←/→`, `ctrl+-`, header `‹ ›` | back / forward |
+| `ctrl+g` | focus the graph: `f` fit · `l` labels · `c` colours · `r` reheat · `+ -` zoom · arrows pan · `p` picture · `g` GIF |
+| `ctrl+e` | focus the file browser: arrows move · `enter` open · `←/→` fold |
+| `esc` | back to the editor |
+| `F5` / `F6` | save a PNG of the graph / start-stop a GIF recording (to `~/Pictures`, or `--export-dir`) |
+| `ctrl+n` | new note |
+| `ctrl+s` | save now (notes also autosave 1.5 s after you stop typing) |
+| `ctrl+z` / `ctrl+shift+z` | undo / redo |
+| `ctrl+x/c/v`, `ctrl+a` | cut / copy (to the system clipboard via OSC 52) / paste, select all |
+| `tab` / `shift+tab` | indent / outdent list items |
+| `F1` | help |
+| `ctrl+q` | quit |
+
+With the mouse you can click nodes or files to open them, drag nodes, pan and zoom the graph,
+select text, double-click a word, and drag either divider to resize the panes.
+
+The editor shows Markdown source with Obsidian-like highlighting. It soft-wraps lines, continues
+lists when you press enter, and closes `[[` for you. Changes made on disk by other apps (Obsidian
+itself, git) are picked up every 2 s. A clean buffer reloads; a buffer with unsaved edits keeps them.
+
+## How it works
+
+```
+vault.py     notes on disk, [[wikilink]] parsing + resolution, demo vault generator
+editor.py    text buffer: cursor, selection, undo, soft wrap (no terminal code)
+markdown.py  per-line syntax highlighting
+pane.py      editor pane: layout, drawing, quick switcher, autocomplete, help
+files.py     file browser tree
+export.py    PNG pictures and GIF recordings of the graph
+graph.py     GraphView: diffs the vault's graph, animates changes, camera, hover/drag/zoom
+physics.py   d3-force style simulation (links, many-body repulsion, gravity) in numpy
+render.py    skia draws graph primitives into an RGBA numpy buffer
+screen.py    styled cell surfaces, sent to the terminal as row diffs
+kitty.py     raw mode, kitty keyboard protocol, SGR-pixel mouse, paste, frame transport
+app.py       wires it together: focus, mouse routing, autosave, rescans, main loop
+mock.py      the fake vault the demo is generated from
+```
+
+The graph is a Kitty image placed over the graph cells. The editor and the file browser are
+ordinary terminal text, so they use your terminal font. Each frame, the image (only while
+something moves) and the changed text rows are written in one synchronized update, so nothing
+flickers. Graph frames go out as raw RGBA through POSIX shared memory (`t=s`), which costs about
+one memcpy. When shm isn't available (e.g. over SSH), they fall back to zlib + base64 inline at
+half resolution.
+
+Options: `--open NOTE`, `--export-dir DIR`, `--fps`, `--transport {auto,shm,direct}`, `--scale` (graph render resolution),
+`--dpr` (graph UI scale). Set `LETHYN_INPUT_LOG=file` to log raw input bytes.
+
+```sh
+uv run pytest      # tests
+uv run ruff check  # lint
+```
