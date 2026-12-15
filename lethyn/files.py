@@ -8,17 +8,15 @@ from dataclasses import dataclass
 from .editor import text_width
 from .kitty import Mouse
 from .screen import Style, Surface
+from .theme import Rgb, theme
 from .vault import Vault
 
-BG = (30, 30, 30)
-FG = (200, 200, 200)
-MUTED = (130, 130, 130)
-FAINT = (70, 70, 70)
-ACCENT = (138, 92, 245)
-LINK = (168, 130, 255)
-ACTIVE_BG = (50, 44, 80)
-CURSOR_BG = (44, 44, 48)
 FLASH = 1.2  # s, highlight on notes that just appeared
+
+
+def _mix(a: Rgb, b: Rgb, u: float) -> Rgb:
+    """a when u = 0, b when u = 1."""
+    return tuple(round(x + (y - x) * u) for x, y in zip(a, b, strict=True))  # type: ignore[return-value]
 
 
 @dataclass
@@ -125,50 +123,55 @@ class FileTree:
     def draw(self, s: Surface, dragging: bool) -> None:
         self.w, self.h = s.w, s.h
         self._clamp()
-        rule = Style(ACCENT if dragging else (70, 70, 70), BG)
+        t = theme()
+        base = t.base
+        rule = Style(t.accent if dragging else t.divider, base)
         s.fill(0, 0, s.w, rule, "─")
-        title = Style(ACCENT if self.focused else MUTED, BG, bold=self.focused)
+        title = Style(t.accent if self.focused else t.files_muted, base, bold=self.focused)
         x = s.put(2, 0, " Files ", title)
-        s.put(x, 0, f"{len(self.vault.notes)} notes ", Style(FAINT, BG))
+        s.put(x, 0, f"{len(self.vault.notes)} notes ", Style(t.files_faint, base))
         now = time.monotonic()
         for y in range(1, s.h):
             i = self.top + y - 1
             if i >= len(self.rows):
                 break
             r = self.rows[i]
-            bg = BG
+            bg = base
+            fg = t.files_foreground
             active = not r.folder and r.key == self.active
             if active:
-                bg = ACTIVE_BG
+                bg = t.bg(t.files_active)
             elif self.focused and i == self.sel:
-                bg = CURSOR_BG
+                bg = t.bg(t.files_cursor)
             elif not r.folder and r.key in self.born:
-                k = 1 - (now - self.born[r.key]) / FLASH
-                bg = tuple(round(b + (a - b) * k * 0.8) for a, b in zip(ACCENT, BG, strict=True))  # type: ignore[assignment]
-            st = Style(FG, bg)
-            s.fill(0, y, s.w, st)
+                # Fade from the accent. A transparent background can't be blended, so the text is.
+                k = (1 - (now - self.born[r.key]) / FLASH) * 0.8
+                if base is None:
+                    fg = _mix(t.accent, fg, 1 - k)
+                else:
+                    bg = _mix(t.accent, base, 1 - k)
+            s.fill(0, y, s.w, Style(fg, bg))
             x = 1 + 2 * r.depth
             if r.folder:
-                x = s.put(x, y, "▾ " if r.key in self.expanded else "▸ ", Style(MUTED, bg))
-                x = s.put(x, y, r.label, Style(FG, bg, bold=True), s.w - 1)
+                x = s.put(x, y, "▾ " if r.key in self.expanded else "▸ ", Style(t.files_muted, bg))
+                x = s.put(x, y, r.label, Style(fg, bg, bold=True), s.w - 1)
                 cnt = str(r.count)
                 if x + 2 + len(cnt) < s.w:
-                    s.put(s.w - 1 - len(cnt), y, cnt, Style(FAINT, bg))
+                    s.put(s.w - 1 - len(cnt), y, cnt, Style(t.files_faint, bg))
             else:
-                fg = FG
                 if active:
-                    fg = (240, 240, 240)
+                    fg = t.files_bright
                 elif r.key in self.linked:
-                    fg = LINK
+                    fg = t.link
                 elif r.key == self.hover:
-                    fg = (235, 235, 235)
+                    fg = t.files_bright
                 s.put(x + 2, y, r.label, Style(fg, bg, underline=r.key == self.hover), s.w - 1)
         if len(self.rows) > s.h - 1 > 0:  # scrollbar
             body = s.h - 1
             size = max(1, body * body // len(self.rows))
             pos = (body - size) * self.top // max(1, len(self.rows) - body)
             for y in range(size):
-                s.put(s.w - 1, 1 + pos + y, "▐", Style(FAINT, BG))
+                s.put(s.w - 1, 1 + pos + y, "▐", Style(t.files_faint, base))
 
     def width_needed(self) -> int:
         return max((2 + 2 * r.depth + text_width(r.label) for r in self.rows), default=10)

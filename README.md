@@ -59,7 +59,7 @@ See [navigation.md](navigation.md) for how to get around, and for the usability 
 | `esc` | back to the editor |
 | `F5` / `F6` | save a PNG of the graph / start-stop a GIF recording (to `~/Pictures`, or `--export-dir`) |
 | `ctrl+n` | new note |
-| `ctrl+s` | save now (notes also autosave 1.5 s after you stop typing) |
+| `ctrl+s` | save now (notes also autosave 1.5 s after you stop typing; see Settings) |
 | `ctrl+z` / `ctrl+shift+z` | undo / redo |
 | `ctrl+x/c/v`, `ctrl+a` | cut / copy (to the system clipboard via OSC 52) / paste, select all |
 | `tab` / `shift+tab` | indent / outdent list items |
@@ -73,12 +73,39 @@ The editor shows Markdown source with Obsidian-like highlighting. It soft-wraps 
 lists when you press enter, and closes `[[` for you. Changes made on disk by other apps (Obsidian
 itself, git) are picked up every 2 s. A clean buffer reloads; a buffer with unsaved edits keeps them.
 
+## Settings
+
+Colours, transparency and a few behaviours are set in `~/.config/lethyn/lethyn.yml` (or
+`$XDG_CONFIG_HOME/lethyn/lethyn.yml`, `--config FILE`, `$LETHYN_CONFIG`). Every setting is optional.
+`lethyn --init-config` writes the file with every setting listed at its default, commented out.
+
+```yaml
+transparent: true          # the terminal's background (and kitty's background_opacity) shows through
+colors:
+  accent: "#8a5cf5"        # quote hex colours: an unquoted # starts a YAML comment
+  status_bar: none         # "none": same as the window background
+editor:
+  max_width: 92            # text column, in cells
+  autosave: 1.5            # seconds
+graph:
+  labels: true
+  color_folders: true
+export:
+  folder: ~/Pictures
+```
+
+Typos and bad values stop lethyn with the setting's name and a suggestion, before the screen
+is touched. `--transparent` / `--no-transparent` override the file for one run. Exported
+pictures and GIFs stay opaque, on `colors.background`.
+
 ## How it works
 
 ```
 vault.py     notes on disk, [[wikilink]] parsing + resolution, demo vault generator
 editor.py    text buffer: cursor, selection, undo, soft wrap (no terminal code)
 markdown.py  per-line syntax highlighting
+config.py    settings file: loading, validation, the commented template
+theme.py     every colour of the UI
 pane.py      editor pane: layout, drawing, quick switcher, autocomplete, help
 files.py     file browser tree
 export.py    PNG pictures and GIF recordings of the graph
@@ -98,7 +125,7 @@ flickers. Graph frames go out as raw RGBA through POSIX shared memory (`t=s`), w
 one memcpy. When shm isn't available (e.g. over SSH), they fall back to zlib + base64 inline at
 half resolution.
 
-Options: `--open NOTE`, `--export-dir DIR`, `--fps`, `--transport {auto,shm,direct}`, `--scale` (graph render resolution),
+Options: `--open NOTE`, `--config FILE`, `--init-config`, `--[no-]transparent`, `--export-dir DIR`, `--fps`, `--transport {auto,shm,direct}`, `--scale` (graph render resolution),
 `--dpr` (graph UI scale). Set `LETHYN_INPUT_LOG=file` to log raw input bytes.
 
 ```sh

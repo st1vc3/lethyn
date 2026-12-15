@@ -103,15 +103,43 @@ empty space pans, and the wheel zooms at the pointer. Panning or zooming stops a
 | `F6` (or `g` in the graph) | Starts recording; press again to stop and save a GIF |
 
 - Files are named `graph-YYYYMMDD-HHMMSS.png/.gif` and go to `~/Pictures` (or your home folder if
-  that doesn't exist). Change it with `--export-dir DIR`. The status bar says where each file went.
+  that doesn't exist). Change it with `export.folder` in the settings or `--export-dir DIR`. The status bar says where each file went.
 - While recording, the status bar shows a red `● REC 3.2s`. Nothing of the UI is in the GIF, only the
-  graph. Recording is 30 fps, at most 960 px wide, and stops and saves by itself after 60 s. Frames only
+  graph. Recording is 30 fps, at most 960 px wide, and stops and saves by itself after 60 s (all three
+  are settings: `export.gif_fps`, `gif_max_width`, `gif_max_seconds`). Frames only
   change while something moves, so idle time costs no file size.
 - GIF encoding runs in the background, so the app stays responsive.
 - Headless, without a terminal: `uv run main.py --snapshot graph.png` (settled layout) or
   `uv run main.py --snapshot unfold.gif --seconds 4` (the layout unfolding).
 
 A typical capture: `F6`, then type a couple of `[[links]]` or click through a few notes, then `F6`.
+With `transparent: true`, exports are still opaque: they're drawn on `colors.background`.
+
+## Settings
+
+`~/.config/lethyn/lethyn.yml` holds colours and behaviour. Create it with `lethyn --init-config`:
+every setting is listed at its default, commented out, so you uncomment what you change.
+Changes apply the next time lethyn starts.
+
+- **`transparent: true`** leaves the window background unpainted: the editor, the file browser
+  and the graph all show the terminal's own background, so kitty's `background_opacity` and
+  `background_blur` come through. Popups, selection, code and tags keep their colours so they
+  stay readable. Set any of `status_bar`, `code_background`, `tag_background`, `selection`,
+  `files_active`, `files_cursor` to `none` to make it see-through too.
+- **`colors:`** has every colour of the UI by name (`accent`, `link`, `heading_1`..`heading_6`,
+  `graph_edge`, ...). Write them as `"#rrggbb"` (in quotes) or `[r, g, b]`.
+- **`editor:`** `max_width` of the text column, `autosave` delay.
+  **`graph:`** `fps`, `labels`, `color_folders`, `folder_colors`.
+  **`export:`** `folder`, `gif_fps`, `gif_max_width`, `gif_max_seconds`.
+- A mistake stops lethyn before it takes over the screen, with every problem at once:
+
+  ```
+  lethyn: ~/.config/lethyn/lethyn.yml: invalid settings:
+    colors.acent: unknown setting (did you mean colors.accent?)
+    colors.link: no value; put hex colours in quotes, like "#8a5cf5"
+  ```
+
+- For one run: `--config FILE`, `--transparent` / `--no-transparent`, `--fps`, `--export-dir`.
 
 ## Help and quitting
 
@@ -165,8 +193,8 @@ of each screen at narrow and wide sizes. It was not tested with other people. Th
 
 | Layer | What | How |
 |---|---|---|
-| Unit | vault, links, editor buffer, highlighting, graph diffing and animation, physics, file tree, export, input parser, screen diffing, every editor key and mouse action | plain pytest (`tests/test_*.py`) |
-| End-to-end | the real `lethyn` process: startup and capability probing, shared-memory and inline image transport, pixel- and cell-coordinate mouse, typing and autocomplete, autosave, clicking nodes and files, both dividers, selection by click/drag/double-click, ctrl+click, wheel, bracketed paste, OSC 52 copy, window resize (SIGWINCH), external edits, F5/F6 export, focus modes, help, wide characters, clean exit and terminal restore | `tests/harness.py`: a fake Kitty terminal on a pseudo-terminal (pyte screen); no window, no focus stealing (`tests/test_e2e.py`) |
+| Unit | vault, links, editor buffer, highlighting, graph diffing and animation, physics, file tree, export, input parser, screen diffing, every editor key and mouse action, settings file (parsing, every error message, template round trip), transparent rendering (straight alpha, opaque exports, unpainted cells) | plain pytest (`tests/test_*.py`) |
+| End-to-end | the real `lethyn` process: startup and capability probing, shared-memory and inline image transport, pixel- and cell-coordinate mouse, typing and autocomplete, autosave, clicking nodes and files, both dividers, selection by click/drag/double-click, ctrl+click, wheel, bracketed paste, OSC 52 copy, window resize (SIGWINCH), external edits, F5/F6 export, focus modes, help, wide characters, clean exit and terminal restore, a transparent theme from the settings file | `tests/harness.py`: a fake Kitty terminal on a pseudo-terminal (pyte screen); no window, no focus stealing (`tests/test_e2e.py`) |
 
 Coverage including the end-to-end runs is about 93%. Run it with:
 
@@ -187,7 +215,10 @@ the fake terminal can't stand in for.
 - [ ] **Clipboard**: ctrl+c in lethyn, cmd+v in another app gives the same text (OSC 52 allowed by the terminal);
       cmd+v into lethyn pastes as one undo step.
 - [ ] **Retina vs external display**: drag the window between them; graph text scale and mouse aim stay right.
-- [ ] **Transparency / themes**: with `background_opacity` and light themes. Today lethyn paints a solid dark background; transparency is not supported yet.
+- [ ] **Transparency**: `transparent: true` with kitty's `background_opacity` and `background_blur`: no dark
+      box behind the graph, no fringes around nodes and labels, the editor and file browser see-through.
+- [ ] **Light terminal themes**: the default colours are dark-theme colours; with `transparent: true` on a light
+      background they need a `colors:` section.
 - [ ] **A real vault** (Obsidian's own): opens, links resolve like in Obsidian, editing in both apps at once behaves.
 - [ ] **Exports**: the PNG and GIF look right in Preview and when posted to a chat app.
 - [ ] **Large vault** (`lethyn --demo-extra 800`): usable, no stalls when typing.

@@ -17,7 +17,8 @@ import numpy as np
 
 from .kitty import Mouse
 from .physics import Simulation
-from .render import ACCENT, BG, EDGE, GROUP_COLORS, HUD, NODE, TEXT, Frame, Renderer
+from .render import Frame, Renderer
+from .theme import theme
 from .vault import UNRESOLVED
 
 NODE_POP = 0.6  # s, scale-in of a new node
@@ -26,7 +27,6 @@ EDGE_GLOW = 1.8  # s, accent glow on a new link
 FADE = 0.4  # s, removed nodes and links
 RIPPLE = 1.0  # s
 ACTIVE_STRENGTH = 0.5  # how strongly the open note's neighbourhood is highlighted (hover = 1)
-WHITE = np.array([235.0, 235.0, 235.0])
 
 
 def _ease_out(t: float) -> float:
@@ -135,7 +135,7 @@ class GraphView:
             for ghost in (UNRESOLVED + name.lower(), UNRESOLVED + key.lower()):
                 if ghost in self.index and ghost not in nodes:
                     self._rename(ghost, key)
-                    self.ripples.append(Ripple(key, self.now, ACCENT))
+                    self.ripples.append(Ripple(key, self.now, theme().accent))
                     changed = True
                     break
 
@@ -167,7 +167,7 @@ class GraphView:
                 self.edges[kk] = Edge(src, now)
                 if not first:
                     dst = kk[1] if src == kk[0] else kk[0]
-                    self.ripples.append(Ripple(dst, now + EDGE_GROW * 0.8, ACCENT, 0.8))
+                    self.ripples.append(Ripple(dst, now + EDGE_GROW * 0.8, theme().accent, 0.8))
                 changed = True
 
         if changed:
@@ -192,7 +192,7 @@ class GraphView:
                    now: float) -> None:
         start = self.n
         for g in sorted({k.split("/", 1)[0] for k in keys if "/" in k and not k.startswith(UNRESOLVED)}):
-            self._palette.setdefault(g, len(self._palette) % len(GROUP_COLORS))
+            self._palette.setdefault(g, len(self._palette))
         if self.n == 0:
             # d3's phyllotaxis initial placement: deterministic, no overlaps
             self.sim = Simulation(len(keys), np.zeros((0, 2)))
@@ -227,16 +227,16 @@ class GraphView:
         self.group_rgb = np.vstack([self.group_rgb, [self._group_color(i) for i in range(start, self.n)]])
         if now > -1e8:
             for key in keys:
-                self.ripples.append(Ripple(key, now, ACCENT, 0.7))
+                self.ripples.append(Ripple(key, now, theme().accent, 0.7))
 
     def _group_color(self, i: int) -> tuple[float, float, float]:
-        g = self.groups[i]
+        t, g = theme(), self.groups[i]
         if self.keys[i].startswith(UNRESOLVED):
-            return tuple(float(c) for c in 0.55 * np.array(NODE) + 0.45 * np.array(BG))  # type: ignore[return-value]
+            return tuple(float(c) for c in 0.55 * np.array(t.graph_node) + 0.45 * np.array(t.background))  # type: ignore[return-value]
         if not g:
-            return tuple(float(c) for c in NODE)  # type: ignore[return-value]
-        slot = self._palette.setdefault(g, len(self._palette) % len(GROUP_COLORS))
-        return GROUP_COLORS[slot]
+            return tuple(float(c) for c in t.graph_node)  # type: ignore[return-value]
+        slot = self._palette.setdefault(g, len(self._palette))
+        return t.folder_colors[slot % len(t.folder_colors)]
 
     def _rebuild_edges(self) -> None:
         pairs = [(self.index[a], self.index[b], e.born, e.src == a) for (a, b), e in self.edges.items()]
@@ -280,7 +280,7 @@ class GraphView:
         self.active, self.active_since = key, self.now
         self.wake = True
         if key in self.index:
-            self.ripples.append(Ripple(key, self.now, ACCENT))
+            self.ripples.append(Ripple(key, self.now, theme().accent))
             if reveal:
                 self.reveal(key)
 
@@ -479,7 +479,9 @@ class GraphView:
         if self._edges_dirty:  # sync() since the last update(), e.g. an export right after typing a link
             self._rebuild_edges()
         now, dpr, n = self.now, self.dpr, self.n
-        f = Frame(title="Graph view", title_rgb=ACCENT if self.focused else HUD)
+        th = theme()
+        accent, edge, white = (np.array(c, float) for c in (th.accent, th.graph_edge, th.graph_highlight))
+        f = Frame(title="Graph view", title_rgb=th.accent if self.focused else th.graph_hud)
         f.hud_left = f"{sum(1 for k in self.keys if not k.startswith(UNRESOLVED))} notes · {len(self.edges)} links"
         focus, _ = self.focus()
         if focus is not None:
@@ -504,7 +506,7 @@ class GraphView:
             glow = np.clip(1 - (now - self._e_born - EDGE_GROW) / (EDGE_GLOW - EDGE_GROW), 0, 1)
             alpha = (1 - 0.82 * D * (1 - ew)) * np.minimum(fade[a], fade[b])
             mix = np.clip(ew * min(1.0, 0.45 + D), 0, 1)
-            rgb = np.array(EDGE) + (np.array(ACCENT) - np.array(EDGE)) * mix[:, None]
+            rgb = edge + (accent - edge) * mix[:, None]
             static = (grow >= 1) & (glow <= 0)
             seg = np.hstack([xy[a], xy[b]])
             q = np.round(np.column_stack([rgb, alpha * 255]) / 4) * 4  # quantise -> few paint batches
@@ -514,11 +516,11 @@ class GraphView:
                 p0, p1 = (xy[a[j]], xy[b[j]]) if self._e_src_first[j] else (xy[b[j]], xy[a[j]])
                 g = _ease_out(float(grow[j]))
                 tip = p0 + (p1 - p0) * g
-                col = np.array(EDGE) + (np.array(ACCENT) - np.array(EDGE)) * max(float(mix[j]), float(glow[j]))
+                col = edge + (accent - edge) * max(float(mix[j]), float(glow[j]))
                 f.strokes.append((*p0, *tip, (*col, 255 * max(float(alpha[j]), float(glow[j]))),
                                   base_w * (1 + 0.8 * float(glow[j])), float(glow[j])))
                 if g < 1:
-                    f.dots.append((*tip, 2.6 * dpr, (*ACCENT, 255.0), 1.0))
+                    f.dots.append((*tip, 2.6 * dpr, (*th.accent, 255.0), 1.0))
         for e in self.dead_edges:
             if e.a not in self.index or e.b not in self.index:
                 continue
@@ -526,26 +528,26 @@ class GraphView:
             p_dst = xy[self.index[e.b if e.src == e.a else e.a]]
             u = min(1.0, (now - e.died) / FADE)
             tip = p_dst + (p_src - p_dst) * _ease_out(u)
-            col = np.array(EDGE) + (np.array(ACCENT) - np.array(EDGE)) * max(e.weight, 0.5 * (1 - u))
+            col = edge + (accent - edge) * max(e.weight, 0.5 * (1 - u))
             f.strokes.append((*p_src, *tip, (*col, 255 * (1 - u)), base_w, 0.0))
 
         # --- nodes ---------------------------------------------------------------------
         base = self.group_rgb if self.color_groups else np.where(
             np.array([k.startswith(UNRESOLVED) for k in self.keys])[:, None],
-            self.group_rgb, np.array(NODE, float))
+            self.group_rgb, np.array(th.graph_node, float))
         lift = np.clip(self.hl - self.aw * D, 0, 1)[:, None] / max(D, 1e-6)
-        rgb = base + (WHITE - base) * 0.45 * lift * D
-        rgb = rgb + (np.array(ACCENT) - rgb) * self.aw[:, None]
+        rgb = base + (white - base) * 0.45 * lift * D
+        rgb = rgb + (accent - rgb) * self.aw[:, None]
         active = self.index.get(self.active) if self.active else None
         if active is not None:
-            rgb[active] = ACCENT
+            rgb[active] = accent
         f.nodes_xy, f.nodes_r = xy, r
         f.nodes_rgba = np.column_stack([rgb, 255 * dim * fade])
         f.order = np.argsort(self.hl + self.aw * 0.5, kind="stable")
 
         # --- rings, ripples, peek ------------------------------------------------------
         if active is not None:
-            f.rings.append((*xy[active], r[active] + 3.2 * dpr, 1.4 * dpr, (*ACCENT, 230.0), 0.0))
+            f.rings.append((*xy[active], r[active] + 3.2 * dpr, 1.4 * dpr, (*th.accent, 230.0), 0.0))
         for rp in self.ripples:
             u = (now - rp.t0) / RIPPLE
             if u < 0:
@@ -558,9 +560,9 @@ class GraphView:
             pulse = 0.5 + 0.5 * math.cos((now - self.peek_since) * 5.0)
             appear = _ease_out(min(1.0, (now - self.peek_since) / 0.25))
             f.rings.append((*xy[peek], r[peek] + (5 + 2 * pulse) * dpr, 1.6 * dpr,
-                            (*WHITE, 255 * appear * (0.55 + 0.45 * pulse)), 3.0 * dpr))
+                            (*th.graph_highlight, 255 * appear * (0.55 + 0.45 * pulse)), 3.0 * dpr))
             if active is not None and active != peek:
-                f.strokes.append((*xy[active], *xy[peek], (*ACCENT, 200 * appear), base_w * 1.8, appear))
+                f.strokes.append((*xy[active], *xy[peek], (*th.accent, 200 * appear), base_w * 1.8, appear))
 
         # --- labels --------------------------------------------------------------------
         if self.show_labels:
@@ -580,8 +582,8 @@ class GraphView:
                     continue
                 big = i in (focus, peek)
                 size = font_px * (1.2 if big else 1.0)
-                col = (245, 245, 245) if big else TEXT
+                col = th.graph_label_focus if big else th.graph_label
                 if self.keys[i].startswith(UNRESOLVED) and not big:
-                    col = tuple(c * 0.75 for c in TEXT)
+                    col = tuple(c * 0.75 for c in th.graph_label)
                 f.labels.append((self.names[i], x, y + r[i] + size * 1.1, size, (*col, 255 * float(la[i]))))
         return self.renderer.render(self.w, self.h, dpr, f)

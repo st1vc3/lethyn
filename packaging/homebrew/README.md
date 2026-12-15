@@ -23,7 +23,7 @@ in `lethyn.rb`, and copy it to `Formula/lethyn.rb` in `st1vc3/homebrew-tap`.
 brew tap-new st1vc3/local --no-git
 T=/opt/homebrew/Library/Taps/st1vc3/homebrew-local     # not `brew --repository` on nix-homebrew
 mkdir -p $T/Formula
-sed "s|url \".*\"|url \"file://$PWD/dist/lethyn-0.1.0.tar.gz\"|" packaging/homebrew/lethyn.rb > $T/Formula/lethyn.rb
+sed "s|url \".*\"|url \"file://$PWD/dist/lethyn-0.2.0.tar.gz\"|" packaging/homebrew/lethyn.rb > $T/Formula/lethyn.rb
 brew trust st1vc3/local
 brew install st1vc3/local/lethyn
 ```

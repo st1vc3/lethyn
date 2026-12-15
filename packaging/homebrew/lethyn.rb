@@ -1,8 +1,8 @@
 class Lethyn < Formula
   desc "Markdown vault editor for the terminal with a live, animated link graph"
   homepage "https://github.com/st1vc3/lethyn"
-  url "https://github.com/st1vc3/lethyn/releases/download/v0.1.0/lethyn-0.1.0.tar.gz"
-  sha256 "150e538670cec02498d8e1dbc103f088f2ac26ad141c56471bc2e64181aa3397"
+  url "https://github.com/st1vc3/lethyn/releases/download/v0.2.0/lethyn-0.2.0.tar.gz"
+  sha256 "a623bb5a3fa79a5333a855eaf6272f1914e3f13cf981f58e5655043901d814b3"
 
   depends_on "python@3.13"
 
@@ -23,6 +23,7 @@ class Lethyn < Formula
       or WezTerm (not inside tmux/screen):
         lethyn ~/path/to/vault
       Without a vault it opens a generated demo vault. Press F1 inside for all keys.
+      Colours and transparency: `lethyn --init-config` writes ~/.config/lethyn/lethyn.yml.
     EOS
   end
 

@@ -12,34 +12,40 @@ import os
 import signal
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 
+from . import config
+from .config import Config, ConfigError
 from .export import Recorder, export_dir, save_png, stamp_path
 from .files import FileTree
 from .graph import GraphView
 from .kitty import KittyCanvas, Mouse, Paste, Terminal, TermSize, osc52_copy, parse_input, probe
-from .pane import BG, FAINT, EditorPane
+from .pane import EditorPane
 from .screen import ScreenDiff, Style, Surface
+from .theme import set_theme, theme
 from .vault import UNRESOLVED, Vault, write_demo_vault
 
 LINK_SYNC_DELAY = 0.25  # s after the last keystroke before links are re-read
-AUTOSAVE_DELAY = 1.5
 RESCAN_EVERY = 2.0
 MIN_GRAPH_COLS, MIN_EDITOR_COLS = 16, 30
 MIN_GRAPH_ROWS, MIN_FILES_ROWS = 4, 4
 
 
 class App:
-    def __init__(self, vault: Vault, start: str | None, export_to: Path | None = None) -> None:
+    def __init__(self, vault: Vault, start: str | None, export_to: Path | None = None,
+                 cfg: Config | None = None) -> None:
         self.vault = vault
-        self.export_dir = export_dir(export_to)
+        self.config = cfg = cfg or Config()
+        self.export_dir = export_dir(export_to or cfg.export_dir)
         self.recorder: Recorder | None = None
         self.encoding = 0  # GIFs being written in the background
         self._exported: list[Path | Exception] = []  # results handed over by encoder threads
         self.graph = GraphView(1, 1, 1.0)
-        self.pane = EditorPane(vault)
+        self.graph.show_labels, self.graph.color_groups = cfg.labels, cfg.color_folders
+        self.pane = EditorPane(vault, cfg.max_width)
         self.files = FileTree(vault)
         self.focus = "editor"  # editor | graph | files
         self.history: list[str] = []
@@ -202,7 +208,8 @@ class App:
     def toggle_recording(self) -> None:
         rec = self.recorder
         if rec is None:
-            self.recorder = Recorder(time.monotonic())
+            c = self.config
+            self.recorder = Recorder(time.monotonic(), c.gif_fps, c.gif_max_width, c.gif_max_seconds)
             self.graph.wake = True
             self.pane.flash("Recording the graph… F6 to stop")
             return
@@ -398,7 +405,7 @@ class App:
         if p.doc.version != self._seen_version:
             self._seen_version = p.doc.version
             self.sync_due = now + LINK_SYNC_DELAY
-            self.save_due = now + AUTOSAVE_DELAY
+            self.save_due = now + self.config.autosave
         if self.sync_due is not None and now >= self.sync_due:
             self.sync_links()
         if self.save_due is not None and now >= self.save_due:
@@ -417,13 +424,15 @@ class App:
         return min(due) - time.monotonic()
 
     def draw_text(self) -> tuple[list[Surface], tuple[int, int] | None]:
-        divider = Surface(self.graph_cols, 0, 1, self.rows, Style(FAINT, BG))
-        line = Style((138, 92, 245) if self.dragging == "cols" else (70, 70, 70), BG)
+        t = theme()
+        blank = Style(t.foreground, t.base)
+        divider = Surface(self.graph_cols, 0, 1, self.rows, blank)
+        line = Style(t.accent if self.dragging == "cols" else t.divider, t.base)
         for y in range(self.rows):
             divider.put(0, y, "┤" if y == self.graph_rows else "│", line)
-        files = Surface(0, self.graph_rows, self.graph_cols, self.rows - self.graph_rows, Style(BG, BG))
+        files = Surface(0, self.graph_rows, self.graph_cols, self.rows - self.graph_rows, blank)
         self.files.draw(files, self.dragging == "rows")
-        pane = Surface(self.pane.x0, 0, self.pane.w, self.rows, Style(BG, BG))
+        pane = Surface(self.pane.x0, 0, self.pane.w, self.rows, blank)
         cur = self.pane.draw(pane)
         if cur is not None:
             cur = (cur[0] + self.pane.x0, cur[1])
@@ -435,9 +444,7 @@ class App:
 
 def _short(path: Path) -> str:
     """File name first, then a shortened folder: the name is what people look for."""
-    home = str(Path.home())
-    folder = str(path.parent)
-    folder = "~" + folder[len(home) :] if folder.startswith(home) else folder
+    folder = config.tilde(path.parent)
     if len(folder) > 28:
         folder = "…/" + "/".join(folder.split("/")[-2:])
     return f"{path.name} in {folder}"
@@ -452,11 +459,11 @@ def _measure(term: Terminal, fallback: tuple[int, int] | None) -> TermSize:
     return size
 
 
-def interactive(vault: Vault, args: argparse.Namespace) -> None:
+def interactive(vault: Vault, args: argparse.Namespace, cfg: Config) -> None:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise SystemExit("Needs an interactive terminal (try --snapshot out.png for headless).")
 
-    app = App(vault, args.open, args.export_dir)
+    app = App(vault, args.open, args.export_dir, cfg)
     with Terminal() as term:
         caps = probe(term)
         if not caps.graphics:
@@ -500,7 +507,7 @@ def interactive(vault: Vault, args: argparse.Namespace) -> None:
         relayout()
         term.mouse(True)
         term.write(b"\x1b[5 q")  # blinking bar cursor, like a GUI editor
-        frame_dt = 1 / args.fps
+        frame_dt = 1 / (args.fps or cfg.fps)
         last_frame = time.perf_counter() - frame_dt
         last_split = (app.graph_cols, app.graph_rows)
         moving, pending, full = True, b"", True
@@ -570,14 +577,15 @@ def interactive(vault: Vault, args: argparse.Namespace) -> None:
             term.write(b"\x1b]22;default\x1b\\")
 
 
-def snapshot(vault: Vault, args: argparse.Namespace) -> None:
+def snapshot(vault: Vault, args: argparse.Namespace, cfg: Config) -> None:
     """Headless: settle the layout and write a PNG. Handy for tuning without a Kitty terminal."""
     import skia
 
     w, h = (int(v) for v in args.size.split("x"))
     view = GraphView(w, h, args.dpr or 2.0)
     view.sync(*vault.graph())
-    view.color_groups = not args.no_groups
+    view.show_labels = cfg.labels
+    view.color_groups = cfg.color_folders and not args.no_groups
     if args.snapshot.lower().endswith(".gif"):
         # The layout unfolding from its initial spiral, as an animation.
         rec = Recorder(0.0)
@@ -594,7 +602,6 @@ def snapshot(vault: Vault, args: argparse.Namespace) -> None:
         view.update(1 / 60)
     t_sim = (time.perf_counter() - t0) / args.ticks
     view.cam, view.zoom = view.fit_target()
-    view.color_groups = not args.no_groups
     if args.open:
         view.set_active(vault.resolve(args.open) or args.open)
         for _ in range(60):
@@ -630,11 +637,17 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("vault", nargs="?", type=Path, help="folder of Markdown notes (default: a generated demo vault)")
     p.add_argument("--open", metavar="NOTE", help="note to open first (default: most recently edited)")
     p.add_argument("--demo-extra", type=int, default=0, help="demo vault: add N random notes (stress test)")
-    p.add_argument("--fps", type=float, default=60)
+    p.add_argument("--config", type=Path, metavar="FILE",
+                   help=f"settings file (default: {config.tilde(config.default_path())}, or $LETHYN_CONFIG)")
+    p.add_argument("--init-config", action="store_true",
+                   help="write a settings file listing every option at its default, then exit")
+    p.add_argument("--fps", type=float, help="graph frame rate (default: 60)")
     p.add_argument("--transport", choices=["auto", "shm", "direct"], default="auto")
     p.add_argument("--scale", type=float, default=0, help="graph render resolution (default: 1 shm, 0.5 direct)")
     p.add_argument("--dpr", type=float, default=0, help="graph UI scale; default guesses from cell height")
     p.add_argument("--export-dir", type=Path, help="where F5/F6 save pictures and GIFs (default: ~/Pictures)")
+    p.add_argument("--transparent", action=argparse.BooleanOptionalAction,
+                   help="let the terminal background show through (overrides the settings file)")
     p.add_argument("--snapshot", metavar="FILE",
                    help="render the graph headlessly to .png (settled) or .gif (unfolding)")
     p.add_argument("--seconds", type=float, default=4.0, help="length of a --snapshot .gif")
@@ -642,6 +655,22 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--ticks", type=int, default=300, help="snapshot simulation ticks")
     p.add_argument("--no-groups", action="store_true", help="snapshot: don't colour by folder")
     args = p.parse_args(argv)
+
+    if args.init_config:
+        target = (args.config or config.default_path()).expanduser()
+        try:
+            config.write_template(target)
+        except (ConfigError, OSError) as e:
+            raise SystemExit(f"lethyn: {e}") from None
+        print(f"Wrote {config.tilde(target)}: every setting is listed there, commented out.")
+        return
+    try:
+        cfg = config.load(args.config)
+    except ConfigError as e:
+        raise SystemExit(f"lethyn: {e}") from None
+    if args.transparent is not None:
+        cfg = replace(cfg, theme=replace(cfg.theme, transparent=args.transparent))
+    set_theme(cfg.theme)
 
     root = args.vault
     if root is None:
@@ -652,7 +681,7 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(f"Not a folder: {root}")
     vault = Vault(root)
     if args.snapshot:
-        snapshot(vault, args)
+        snapshot(vault, args, cfg)
     else:
-        interactive(vault, args)
+        interactive(vault, args, cfg)
 

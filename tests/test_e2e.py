@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import os
 import time
 from pathlib import Path
 
@@ -10,7 +11,9 @@ import numpy as np
 import pytest
 from harness import FakeKitty
 
-from lethyn.render import ACCENT
+from lethyn.theme import Theme
+
+ACCENT = Theme().accent
 
 
 @pytest.fixture
@@ -278,3 +281,24 @@ def test_help_overlay_and_wide_characters(run, vault):
     cols = [k.cell(c, y).data for c in range(k.cols)]
     x = cols.index("ト")
     assert cols[x + 1] == "" and cols[x + 2 : x + 6] == [" ", "a", "n", "d"]  # wide chars take two cells
+
+
+def test_transparent_setting_from_the_config_file(run):
+    settings = Path(os.environ["XDG_CONFIG_HOME"]) / "lethyn" / "lethyn.yml"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text('transparent: true\ncolors:\n  status_bar: none\n  accent: "#ff8800"\n')
+    k = run()
+    k.settle(quiet=0.6)
+    _, img = k.image()
+    assert img[0, 0, 3] == 0 and img[..., 3].max() == 255  # the window shows through the graph
+    assert (np.abs(img[..., :3].astype(int) - (255, 136, 0)).sum(-1) < 30).any()  # the open note, in the accent
+    x, y = find_right(k, "See")
+    assert k.cell(x, y).bg == "default" and k.cell(x - 2, y).bg == "default"
+    assert k.cell(1, k.rows - 1).bg == "default" and k.cell(k.cols - 1, k.rows - 1).bg == "default"  # status bar
+    assert k.cell(2, 30).bg == "default"  # file browser
+
+
+def test_default_cells_are_painted(run):
+    k = run()
+    x, y = find_right(k, "See")
+    assert k.cell(x, y).bg == "1e1e1e"

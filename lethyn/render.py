@@ -7,18 +7,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import skia
 
-BG = (30, 30, 30)
-EDGE = (72, 72, 72)
-NODE = (168, 168, 168)
-TEXT = (165, 165, 165)
-ACCENT = (138, 92, 245)
-HUD = (110, 110, 110)
-
-# Folder colours, picked to sit well on the dark background (Tokyo Night-ish).
-GROUP_COLORS = [
-    (122, 162, 247), (247, 118, 142), (158, 206, 106), (224, 175, 104), (187, 154, 247),
-    (255, 158, 100), (125, 207, 255), (115, 218, 202), (192, 202, 245), (230, 140, 200),
-]
+from .theme import theme
 
 Rgba = tuple[float, float, float, float]
 
@@ -39,7 +28,7 @@ class Frame:
     rings: list[tuple[float, float, float, float, Rgba, float]] = field(default_factory=list)  # x,y,r,w,rgba,dash
     labels: list[tuple[str, float, float, float, Rgba]] = field(default_factory=list)  # text, cx, y, px, rgba
     title: str = ""
-    title_rgb: tuple[int, int, int] = HUD
+    title_rgb: tuple[int, int, int] = (110, 110, 110)
     hud_left: str = ""
     hud_right: str = ""
 
@@ -64,6 +53,7 @@ class Renderer:
     def __init__(self) -> None:
         self.typeface = _typeface()
         self._buf: np.ndarray | None = None
+        self._out: np.ndarray | None = None  # unpremultiplied copy, for transparent frames
         self._surface: skia.Surface | None = None
         self._widths: dict[tuple[str, float], float] = {}
         self._fonts: dict[float, skia.Font] = {}
@@ -93,13 +83,26 @@ class Renderer:
         return self._blurs[sigma]
 
     def render(self, width: int, height: int, dpr: float, f: Frame) -> np.ndarray:
+        """RGBA with straight (not premultiplied) alpha, as Kitty expects. Opaque unless the
+        theme is transparent."""
         if self._buf is None or self._buf.shape[:2] != (height, width):
             self._buf = np.zeros((height, width, 4), np.uint8)
+            self._out = np.zeros_like(self._buf)
             self._surface = skia.Surface(
                 self._buf, colorType=skia.kRGBA_8888_ColorType, alphaType=skia.kPremul_AlphaType
             )
+        t = theme()
         c = self._surface.getCanvas()
-        c.clear(_color(BG))
+        c.clear(skia.ColorTRANSPARENT if t.transparent else _color(t.background))
+        self._draw(c, width, height, dpr, f, t.graph_hud)
+        if not t.transparent:
+            return self._buf  # premultiplied == straight when everything is opaque
+        info = skia.ImageInfo.Make(width, height, skia.kRGBA_8888_ColorType, skia.kUnpremul_AlphaType)
+        self._surface.readPixels(info, self._out, width * 4, 0, 0)
+        return self._out
+
+    def _draw(self, c: skia.Canvas, width: int, height: int, dpr: float, f: Frame,
+              hud_rgb: tuple[int, int, int]) -> None:
 
         # --- edges -------------------------------------------------------------------------
         line = skia.Paint(AntiAlias=True, Style=skia.Paint.kStroke_Style, StrokeCap=skia.Paint.kRound_Cap)
@@ -162,7 +165,7 @@ class Renderer:
         # --- HUD ---------------------------------------------------------------------------
         hud = self._font(11 * dpr)
         pad = 10 * dpr
-        text.setColor(_color(HUD))
+        text.setColor(_color(hud_rgb))
         c.drawString(f.hud_left, pad, height - pad, hud, text)
         if f.hud_right:
             w = self._width(f.hud_right, hud)
@@ -172,4 +175,3 @@ class Renderer:
             text.setColor(_color(f.title_rgb))
             w = self._width(f.title, title)
             c.drawString(f.title, (width - w) / 2, pad + title.getSize(), title, text)
-        return self._buf

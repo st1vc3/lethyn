@@ -7,63 +7,56 @@ import re
 import time
 from bisect import bisect_right
 from dataclasses import dataclass, field
+from functools import cache
 
 from .editor import Document, Pos, col_at_x, text_width, wrap
 from .kitty import Mouse, Paste
 from .markdown import CODE, line_states, link_at
 from .markdown import highlight as md_highlight
 from .screen import Style, Surface
+from .theme import Theme, theme
 from .vault import Vault
 
-# --- theme (Obsidian dark) -----------------------------------------------------------------
-BG = (30, 30, 30)
-FG = (218, 218, 218)
-MUTED = (140, 140, 140)
-FAINT = (84, 84, 84)
-ACCENT = (138, 92, 245)
-LINK = (168, 130, 255)
-PANEL = (44, 44, 48)  # popups
-PANEL_HI = (72, 58, 128)
-STATUS_BG = (36, 36, 36)
-SEL = (60, 50, 98)
-CODE_BG = (38, 38, 38)
 
-S = Style(FG, BG)
-STYLES: dict[str, Style] = {
-    "text": S,
-    "h1": S.but(fg=(240, 240, 240), bold=True),
-    "h2": S.but(fg=(204, 188, 255), bold=True),
-    "h3": S.but(fg=(160, 196, 255), bold=True),
-    "h4": S.but(fg=(150, 220, 200), bold=True),
-    "h5": S.but(fg=(200, 200, 200), bold=True),
-    "h6": S.but(fg=(170, 170, 170), bold=True),
-    "hmark": S.but(fg=FAINT),
-    "bullet": S.but(fg=ACCENT),
-    "task": S.but(fg=MUTED),
-    "taskdone": S.but(fg=ACCENT),
-    "done": S.but(fg=MUTED, strike=True),
-    "quote": S.but(fg=(175, 175, 175), italic=True),
-    "quotemark": S.but(fg=ACCENT),
-    "link": S.but(fg=LINK, underline=True),
-    "unresolved": S.but(fg=(130, 110, 175), underline=True),
-    "linkmark": S.but(fg=FAINT),
-    "url": S.but(fg=MUTED, underline=True),
-    "bare": S.but(fg=LINK, underline=True),
-    "bold": S.but(bold=True, fg=(240, 240, 240)),
-    "italic": S.but(italic=True),
-    "mdmark": S.but(fg=FAINT),
-    "strike": S.but(fg=MUTED, strike=True),
-    "mark": S.but(fg=(30, 30, 30), bg=(220, 190, 90)),
-    "tag": S.but(fg=(180, 160, 250), bg=(46, 40, 66)),
-    "code": S.but(fg=(235, 150, 110), bg=CODE_BG),
-    "codeblock": S.but(fg=(200, 200, 200), bg=CODE_BG),
-    "fence": S.but(fg=MUTED, bg=CODE_BG),
-    "frontmatter": S.but(fg=MUTED),
-    "hr": S.but(fg=FAINT),
-}
-HEADER = Style(MUTED, BG)
-STATUS = Style(MUTED, STATUS_BG)
-MAX_TEXT_W = 92
+@cache
+def styles(t: Theme) -> dict[str, Style]:
+    """Markdown span styles (see markdown.highlight) for a theme."""
+    S = Style(t.foreground, t.base)
+    code_bg = t.bg(t.code_background)
+    return {
+        "text": S,
+        "h1": S.but(fg=t.heading_1, bold=True),
+        "h2": S.but(fg=t.heading_2, bold=True),
+        "h3": S.but(fg=t.heading_3, bold=True),
+        "h4": S.but(fg=t.heading_4, bold=True),
+        "h5": S.but(fg=t.heading_5, bold=True),
+        "h6": S.but(fg=t.heading_6, bold=True),
+        "hmark": S.but(fg=t.faint),
+        "bullet": S.but(fg=t.accent),
+        "task": S.but(fg=t.muted),
+        "taskdone": S.but(fg=t.accent),
+        "done": S.but(fg=t.muted, strike=True),
+        "quote": S.but(fg=t.quote, italic=True),
+        "quotemark": S.but(fg=t.accent),
+        "link": S.but(fg=t.link, underline=True),
+        "unresolved": S.but(fg=t.link_unresolved, underline=True),
+        "linkmark": S.but(fg=t.faint),
+        "url": S.but(fg=t.muted, underline=True),
+        "bare": S.but(fg=t.link, underline=True),
+        "bold": S.but(bold=True, fg=t.bold),
+        "italic": S.but(italic=True),
+        "mdmark": S.but(fg=t.faint),
+        "strike": S.but(fg=t.muted, strike=True),
+        "mark": S.but(fg=t.highlight, bg=t.highlight_background),
+        "tag": S.but(fg=t.tag, bg=t.bg(t.tag_background)),
+        "code": S.but(fg=t.code, bg=code_bg),
+        "codeblock": S.but(fg=t.code_block, bg=code_bg),
+        "fence": S.but(fg=t.muted, bg=code_bg),
+        "frontmatter": S.but(fg=t.muted),
+        "hr": S.but(fg=t.faint),
+    }
+
+
 SCROLLOFF = 2
 MODE_HINTS = {
     "graph": "f fit · l labels · c colours · r reheat · p picture · g gif · esc back",
@@ -111,8 +104,9 @@ class Completion:
 
 
 class EditorPane:
-    def __init__(self, vault: Vault) -> None:
+    def __init__(self, vault: Vault, max_width: int = 92) -> None:
         self.vault = vault
+        self.max_width = max_width  # of the text column
         self.note: str | None = None
         self.doc = Document()
         self.saved_text = ""
@@ -177,7 +171,7 @@ class EditorPane:
 
     @property
     def text_w(self) -> int:
-        return max(8, min(MAX_TEXT_W, self.w - 6))
+        return max(8, min(self.max_width, self.w - 6))
 
     @property
     def text_x(self) -> int:
@@ -306,9 +300,10 @@ class EditorPane:
         return self._cursor_xy if self.focused else None
 
     def _draw_header(self, s: Surface) -> None:
+        t = theme()
         x = 2
-        back = Style(MUTED if self.can_back else FAINT, BG)
-        fwd = Style(MUTED if self.can_forward else FAINT, BG)
+        back = Style(t.muted if self.can_back else t.faint, t.base)
+        fwd = Style(t.muted if self.can_forward else t.faint, t.base)
         x = s.put(x, 0, "‹", back) + 1
         x = s.put(x, 0, "›", fwd) + 2
         if self.note is None:
@@ -316,10 +311,10 @@ class EditorPane:
         folder, _, name = self.note.rpartition("/")
         right = self.w - 2
         if folder:
-            x = s.put(x, 0, folder.replace("/", " / ") + " / ", HEADER, right)
-        x = s.put(x, 0, name, Style(FG, BG, bold=True), right)
+            x = s.put(x, 0, folder.replace("/", " / ") + " / ", Style(t.muted, t.base), right)
+        x = s.put(x, 0, name, Style(t.foreground, t.base, bold=True), right)
         if self.dirty:
-            s.put(x + 1, 0, "●", Style(ACCENT, BG), right)
+            s.put(x + 1, 0, "●", Style(t.accent, t.base), right)
 
     def _draw_text(self, s: Surface) -> None:
         doc, tw, tx = self.doc, self.text_w, self.text_x
@@ -328,6 +323,7 @@ class EditorPane:
         if self._states[0] is not doc or self._states[1] != doc.version:
             self._states = (doc, doc.version, line_states(lines))
         states = self._states[2]
+        st = styles(theme())
         resolved: dict[str, bool] = {}
 
         def is_resolved(t: str) -> bool:
@@ -350,12 +346,12 @@ class EditorPane:
                 a = starts[k]
                 b = starts[k + 1] if k + 1 < len(starts) else len(line)
                 if states[li] == CODE:
-                    s.fill(tx - 1, row, tw + 2, STYLES["codeblock"])
+                    s.fill(tx - 1, row, tw + 2, st["codeblock"])
                 x = tx
                 for s0, s1, name in spans:
                     lo, hi = max(s0, a), min(s1, b)
                     if lo < hi:
-                        x = s.put(x, row, line[lo:hi], STYLES[name], tx + tw + 1)
+                        x = s.put(x, row, line[lo:hi], st[name], tx + tw + 1)
                 if sel:
                     self._draw_selection(s, row, li, line, a, b, k == len(starts) - 1, sel)
                 if li == cur_r and a <= cur_c and (cur_c < b or k == len(starts) - 1):
@@ -375,18 +371,21 @@ class EditorPane:
         w = text_width(line[lo:hi]) if hi > lo else 0
         if last_row and li < r1:
             w += 1  # the line break is selected too
-        s.restyle(x0, row, w, bg=SEL)
+        t = theme()
+        s.restyle(x0, row, w, bg=t.bg(t.selection))
 
     def _draw_status(self, s: Surface) -> None:
+        t = theme()
         y = self.h - 1
-        s.fill(0, y, self.w, STATUS)
+        status = Style(t.muted, t.bg(t.status_bar))
+        s.fill(0, y, self.w, status)
         x = 1
         if self.recording is not None:
-            x = s.put(x, y, f" ● REC {self.recording:4.1f}s ", Style((255, 255, 255), (200, 50, 60), bold=True)) + 1
+            x = s.put(x, y, f" ● REC {self.recording:4.1f}s ", Style(t.badge, t.recording, bold=True)) + 1
         recent = time.monotonic() - self.message_t < 4 and self.message
         if self.mode in MODE_HINTS and not recent:
-            x = s.put(x, y, f" {self.mode.upper()} ", Style((255, 255, 255), ACCENT, bold=True))
-            s.put(x + 1, y, MODE_HINTS[self.mode], STATUS)
+            x = s.put(x, y, f" {self.mode.upper()} ", Style(t.badge, t.accent, bold=True))
+            s.put(x + 1, y, MODE_HINTS[self.mode], status)
             return
         r, c = self.doc.cur
         words = len(re.findall(r"\S+", self.doc.text))
@@ -403,13 +402,14 @@ class EditorPane:
             parts.pop(0)
         right = " · ".join(parts) + " " if parts else ""
         rx = self.w - text_width(right)
-        s.put(rx, y, right, STATUS)
+        s.put(rx, y, right, status)
         hint = next((h for h in hints if text_width(h) <= rx - x - 2), hints[-1])
-        s.put(x, y, hint, Style(FG if recent else MUTED, STATUS_BG), rx - 1 if right else self.w)
+        s.put(x, y, hint, status.but(fg=t.foreground) if recent else status, rx - 1 if right else self.w)
 
     def _draw_box(self, s: Surface, x: int, y: int, w: int, h: int) -> None:
+        t = theme()
         for i in range(h):
-            s.fill(x, y + i, w, Style(FG, PANEL))
+            s.fill(x, y + i, w, Style(t.foreground, t.panel))
 
     def _draw_switcher(self, s: Surface) -> tuple[int, int]:
         sw = self.switcher
@@ -418,14 +418,15 @@ class EditorPane:
         x = (self.w - w) // 2
         y = 2
         n = self._switcher_rows()
+        t = theme()
         self._draw_box(s, x, y, w, n + 3)
-        prompt = Style(ACCENT, PANEL, bold=True)
+        prompt = Style(t.accent, t.panel, bold=True)
         cx = s.put(x + 2, y + 1, "› ", prompt)
         if sw.query:
-            end = s.put(cx, y + 1, sw.query, Style(FG, PANEL), x + w - 2)
+            end = s.put(cx, y + 1, sw.query, Style(t.foreground, t.panel), x + w - 2)
         else:
             hint = "New note name…" if sw.create_first else "Find or create a note…"
-            s.put(cx, y + 1, hint, Style(FAINT, PANEL), x + w - 2)
+            s.put(cx, y + 1, hint, Style(t.faint, t.panel), x + w - 2)
             end = cx
         sw.rect = (x, y, w, y + 2)
         first = max(0, sw.sel - n + 1)
@@ -433,20 +434,20 @@ class EditorPane:
             yy = y + 2 + row
             nid = sw.items[idx]
             hi = idx == sw.sel
-            st = Style(FG, PANEL_HI if hi else PANEL)
+            st = Style(t.foreground, t.panel_highlight if hi else t.panel)
             s.fill(x + 1, yy, w - 2, st)
             if nid == "":
-                s.put(x + 3, yy, f"+ Create “{sw.query.strip()}”", st.but(fg=LINK), x + w - 2)
+                s.put(x + 3, yy, f"+ Create “{sw.query.strip()}”", st.but(fg=t.link), x + w - 2)
                 if not sw.create_first:
-                    s.put(x + w - 15, yy, "shift+enter", st.but(fg=MUTED), x + w - 2)
+                    s.put(x + w - 15, yy, "shift+enter", st.but(fg=t.muted), x + w - 2)
                 continue
             folder, _, name = nid.rpartition("/")
             nx = s.put(x + 3, yy, name, st, x + w - 3)
             fx = x + w - 3 - text_width(folder)
             if folder and fx >= nx + 2:
-                s.put(fx, yy, folder, st.but(fg=MUTED))
+                s.put(fx, yy, folder, st.but(fg=t.muted))
         if not sw.items:
-            s.put(x + 3, y + 2, "No notes", Style(FAINT, PANEL))
+            s.put(x + 3, y + 2, "No notes", Style(t.faint, t.panel))
         return min(end, x + w - 2), y + 1
 
     def _draw_completion(self, s: Surface) -> None:
@@ -462,13 +463,14 @@ class EditorPane:
         y = cy + 1 if cy + 1 + n < self.h - 1 else cy - n
         x = min(max(1, cx - text_width(comp.query) - 2), self.w - w - 1)
         comp.rows = (x, y, w)
+        t = theme()
         for i, nid in enumerate(items):
             hi = i == comp.sel and bool(comp.items)
-            st = Style(FG, PANEL_HI if hi else PANEL)
+            st = Style(t.foreground, t.panel_highlight if hi else t.panel)
             s.fill(x, y + i, w, st)
             if not nid:
                 label = new_label if comp.query.strip() else "type to search notes"
-                s.put(x + 1, y + i, label, st.but(fg=LINK if hi else MUTED), x + w - 1)
+                s.put(x + 1, y + i, label, st.but(fg=t.link if hi else t.muted), x + w - 1)
             else:
                 s.put(x + 1, y + i, self.vault.notes[nid].name, st, x + w - 1)
 
@@ -482,12 +484,13 @@ class EditorPane:
             rows += [(k, ""), ("", v)] if stacked and k else [(k, v)]
         h = min(len(rows) + 4, self.h - 3)
         x, y = (self.w - w) // 2, 2
+        t = theme()
         self._draw_box(s, x, y, w, h)
-        s.put(x + 2, y + 1, "Keys", Style(ACCENT, PANEL, bold=True))
+        s.put(x + 2, y + 1, "Keys", Style(t.accent, t.panel, bold=True))
         indent = 4 if stacked else kw
         for i, (k, v) in enumerate(rows[: h - 4]):
-            s.put(x + 2, y + 3 + i, k, Style(FG, PANEL, bold=True), x + w - 1)
-            s.put(x + 2 + indent, y + 3 + i, v, Style(MUTED, PANEL), x + w - 1)
+            s.put(x + 2, y + 3 + i, k, Style(t.foreground, t.panel, bold=True), x + w - 1)
+            s.put(x + 2 + indent, y + 3 + i, v, Style(t.muted, t.panel), x + w - 1)
 
     # --- input ---------------------------------------------------------------------------
     def open_switcher(self, create: bool = False) -> None:
