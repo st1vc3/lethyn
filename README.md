@@ -5,14 +5,15 @@ view, rendered with the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitt
 above a file browser. The right column is the editor. Links animate in the graph as you write them.
 
 Requires a terminal that speaks the Kitty graphics protocol: **kitty, Ghostty or WezTerm**
-(not iTerm2, and not inside tmux/screen).
+(not iTerm2, and not inside tmux/screen). It's a single Rust binary with no runtime dependencies.
 
 ```sh
-uv run main.py ~/path/to/vault     # edit a real vault (any folder of .md files)
-uv run main.py                     # generated demo vault in ~/.cache/lethyn/demo-vault
-uv run main.py --demo-extra 800    # demo vault with ~950 notes (stress test)
-uv run main.py --snapshot out.png  # headless graph picture, no terminal needed
-uv run main.py --snapshot out.gif  # headless GIF of the layout unfolding
+cargo run --release -- ~/path/to/vault     # edit a real vault (any folder of .md files)
+cargo run --release                        # generated demo vault in ~/.cache/lethyn/demo-vault
+cargo run --release -- --demo-extra 800    # demo vault with ~950 notes (stress test)
+cargo run --release -- --snapshot out.png  # headless graph picture, no terminal needed
+cargo run --release -- --snapshot out.gif  # headless GIF of the layout unfolding
+cargo install --path .                     # puts `lethyn` on your PATH
 ```
 
 ## Install with Homebrew
@@ -101,21 +102,22 @@ pictures and GIFs stay opaque, on `colors.background`.
 ## How it works
 
 ```
-vault.py     notes on disk, [[wikilink]] parsing + resolution, demo vault generator
-editor.py    text buffer: cursor, selection, undo, soft wrap (no terminal code)
-markdown.py  per-line syntax highlighting
-config.py    settings file: loading, validation, the commented template
-theme.py     every colour of the UI
-pane.py      editor pane: layout, drawing, quick switcher, autocomplete, help
-files.py     file browser tree
-export.py    PNG pictures and GIF recordings of the graph
-graph.py     GraphView: diffs the vault's graph, animates changes, camera, hover/drag/zoom
-physics.py   d3-force style simulation (links, many-body repulsion, gravity) in numpy
-render.py    skia draws graph primitives into an RGBA numpy buffer
-screen.py    styled cell surfaces, sent to the terminal as row diffs
-kitty.py     raw mode, kitty keyboard protocol, SGR-pixel mouse, paste, frame transport
-app.py       wires it together: focus, mouse routing, autosave, rescans, main loop
-mock.py      the fake vault the demo is generated from
+src/vault.rs     notes on disk, [[wikilink]] parsing + resolution, demo vault generator
+src/editor.rs    text buffer: cursor, selection, undo, soft wrap (no terminal code)
+src/markdown.rs  per-line syntax highlighting
+src/config.rs    settings file: loading, validation, the commented template
+src/theme.rs     every colour of the UI
+src/pane.rs      editor pane: layout, drawing, quick switcher, autocomplete, help
+src/files.rs     file browser tree
+src/export.rs    PNG pictures and GIF recordings of the graph
+src/graph.rs     GraphView: diffs the vault's graph, animates changes, camera, hover/drag/zoom
+src/physics.rs   d3-force style simulation (links, many-body repulsion, gravity)
+src/render.rs    tiny-skia draws graph primitives into an RGBA buffer; system fonts, glows
+src/screen.rs    styled cell surfaces, sent to the terminal as row diffs
+src/kitty.rs     raw mode, kitty keyboard protocol, SGR-pixel mouse, paste, frame transport
+src/app.rs       wires it together: focus, mouse routing, autosave, rescans
+src/main.rs      command line, the main loop, headless snapshots
+src/mock.rs      the fake vault the demo is generated from (pyrandom.rs keeps it reproducible)
 ```
 
 The graph is a Kitty image placed over the graph cells. The editor and the file browser are
@@ -129,6 +131,11 @@ Options: `--open NOTE`, `--config FILE`, `--init-config`, `--[no-]transparent`, 
 `--dpr` (graph UI scale). Set `LETHYN_INPUT_LOG=file` to log raw input bytes.
 
 ```sh
-uv run pytest      # tests
-uv run ruff check  # lint
+cargo test                               # unit, command-line and end-to-end tests
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
 ```
+
+The end-to-end tests (`tests/e2e.rs`) run the real binary in a fake kitty terminal on a
+pseudo-terminal (`tests/harness/`): it answers the capability queries, receives the graph frames
+over shared memory or inline, and emulates the screen. No window opens and nothing takes focus.

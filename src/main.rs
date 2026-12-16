@@ -1,0 +1,408 @@
+//! lethyn: a Markdown vault editor for the terminal with a live, animated link graph.
+
+mod app;
+mod clock;
+mod config;
+mod editor;
+mod export;
+mod files;
+mod graph;
+mod kitty;
+mod markdown;
+mod mock;
+mod pane;
+mod physics;
+mod pyrandom;
+mod render;
+mod screen;
+mod theme;
+mod vault;
+
+use std::io::{IsTerminal, Read, Write};
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use clap::{Parser, ValueEnum};
+
+use crate::app::App;
+use crate::config::{Config, ConfigError, tilde};
+use crate::export::{Recorder, flatten, write_png};
+use crate::graph::GraphView;
+use crate::kitty::{Capabilities, Event, KittyCanvas, Mouse, TermSize, Terminal, Transport, parse_input, probe};
+use crate::screen::ScreenDiff;
+use crate::vault::{Vault, write_demo_vault};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum TransportArg {
+    Auto,
+    Shm,
+    Direct,
+}
+
+#[derive(Parser, Debug)]
+#[command(name = "lethyn", version, about = "Markdown vault editor with a live, animated link graph (Kitty graphics).")]
+struct Args {
+    /// folder of Markdown notes (default: a generated demo vault)
+    vault: Option<PathBuf>,
+    /// note to open first (default: most recently edited)
+    #[arg(long, value_name = "NOTE")]
+    open: Option<String>,
+    /// demo vault: add N random notes (stress test)
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    demo_extra: usize,
+    /// settings file (default: ~/.config/lethyn/lethyn.yml, or $LETHYN_CONFIG)
+    #[arg(long, value_name = "FILE")]
+    config: Option<PathBuf>,
+    /// write a settings file listing every option at its default, then exit
+    #[arg(long)]
+    init_config: bool,
+    /// graph frame rate (default: 60)
+    #[arg(long)]
+    fps: Option<f64>,
+    #[arg(long, value_enum, default_value_t = TransportArg::Auto)]
+    transport: TransportArg,
+    /// graph render resolution (default: 1 shm, 0.5 direct)
+    #[arg(long, default_value_t = 0.0)]
+    scale: f64,
+    /// graph UI scale; default guesses from cell height
+    #[arg(long, default_value_t = 0.0)]
+    dpr: f64,
+    /// where F5/F6 save pictures and GIFs (default: ~/Pictures)
+    #[arg(long, value_name = "DIR")]
+    export_dir: Option<PathBuf>,
+    /// let the terminal background show through (overrides the settings file)
+    #[arg(long, overrides_with = "no_transparent")]
+    transparent: bool,
+    /// paint the window background (overrides the settings file)
+    #[arg(long, overrides_with = "transparent")]
+    no_transparent: bool,
+    /// render the graph headlessly to .png (settled) or .gif (unfolding)
+    #[arg(long, value_name = "FILE")]
+    snapshot: Option<PathBuf>,
+    /// length of a --snapshot .gif
+    #[arg(long, default_value_t = 4.0)]
+    seconds: f64,
+    /// snapshot size WxH
+    #[arg(long, default_value = "2400x1500")]
+    size: String,
+    /// snapshot simulation ticks
+    #[arg(long, default_value_t = 300)]
+    ticks: usize,
+    /// snapshot: don't colour by folder
+    #[arg(long)]
+    no_groups: bool,
+}
+
+/// A message for the user, printed instead of a backtrace.
+struct Fail(String);
+
+impl<E: std::fmt::Display> From<E> for Fail {
+    fn from(e: E) -> Fail {
+        Fail(e.to_string())
+    }
+}
+
+fn main() -> ExitCode {
+    match run(Args::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Fail(msg)) => {
+            eprintln!("{msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn default_demo_dir() -> PathBuf {
+    let cache = match std::env::var("XDG_CACHE_HOME") {
+        Ok(s) if !s.is_empty() => config::expand_user(Path::new(&s)),
+        _ => config::home().join(".cache"),
+    };
+    cache.join("lethyn").join("demo-vault")
+}
+
+fn run(args: Args) -> Result<(), Fail> {
+    if args.init_config {
+        let target = config::expand_user(&args.config.clone().unwrap_or_else(config::default_path));
+        config::write_template(&target).map_err(|e| Fail(format!("lethyn: {e}")))?;
+        println!("Wrote {}: every setting is listed there, commented out.", tilde(&target));
+        return Ok(());
+    }
+    let mut cfg = config::load(args.config.as_deref()).map_err(|e: ConfigError| Fail(format!("lethyn: {e}")))?;
+    if args.transparent || args.no_transparent {
+        cfg.theme.transparent = args.transparent;
+    }
+
+    let root = match &args.vault {
+        Some(v) => config::expand_user(v),
+        None => {
+            let root = default_demo_dir();
+            if !root.exists() || args.demo_extra > 0 {
+                write_demo_vault(&root, 7, args.demo_extra)?;
+            }
+            root
+        }
+    };
+    if !root.is_dir() {
+        return Err(Fail(format!("Not a folder: {}", root.display())));
+    }
+    let vault = Vault::new(&root);
+    match &args.snapshot {
+        Some(out) => snapshot(vault, &args, &cfg, out),
+        None => interactive(vault, &args, cfg),
+    }
+}
+
+fn measure(term: &Terminal, fallback: Option<(u16, u16)>) -> Result<TermSize, Fail> {
+    let mut size = term.size();
+    if (size.width == 0 || size.height == 0)
+        && let Some((w, h)) = fallback
+    {
+        (size.width, size.height) = (w, h);
+    }
+    if size.width == 0 {
+        return Err(Fail("Terminal does not report its pixel size; cannot size the graph.".into()));
+    }
+    Ok(size)
+}
+
+/// Set by SIGTERM / SIGHUP: save and leave cleanly.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+fn interactive(vault: Vault, args: &Args, cfg: Config) -> Result<(), Fail> {
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        return Err(Fail("Needs an interactive terminal (try --snapshot out.png for headless).".into()));
+    }
+    render::preload_fonts();
+    let fps = args.fps.unwrap_or(cfg.fps);
+    let mut app = App::new(vault, args.open.as_deref(), args.export_dir.as_deref(), cfg);
+    let term = Terminal::enter()?;
+    let caps = probe(&term);
+    if !caps.graphics {
+        drop(term);
+        return Err(Fail(
+            "This terminal does not speak the Kitty graphics protocol.\n\
+             Run it in kitty, Ghostty or WezTerm (not inside tmux/screen)."
+                .into(),
+        ));
+    }
+    let transport = match args.transport {
+        TransportArg::Shm => Transport::Shm,
+        TransportArg::Direct => Transport::Direct,
+        TransportArg::Auto if caps.shm => Transport::Shm,
+        TransportArg::Auto => Transport::Direct,
+    };
+    // Whatever goes wrong in the loop, the note is saved and the terminal restored.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        main_loop(&mut app, &term, caps, transport, args, fps)
+    }));
+    app.save();
+    term.write(b"\x1b]22;default\x1b\\");
+    drop(term);
+    match result {
+        Ok(r) => r,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+fn main_loop(
+    app: &mut App,
+    term: &Terminal,
+    caps: Capabilities,
+    transport: Transport,
+    args: &Args,
+    fps: f64,
+) -> Result<(), Fail> {
+    let render_scale = if args.scale > 0.0 {
+        args.scale
+    } else if transport == Transport::Shm {
+        1.0
+    } else {
+        0.5
+    };
+    let mut canvas = KittyCanvas::new(transport);
+    let mut diff = ScreenDiff::default();
+    let mut size = measure(term, caps.pixel_size)?;
+
+    // SIGWINCH (and SIGTERM/SIGHUP) -> self-pipe, so poll() wakes up.
+    let (mut sig_r, sig_w) = UnixStream::pair()?;
+    sig_r.set_nonblocking(true)?;
+    for sig in [signal_hook::consts::SIGWINCH, signal_hook::consts::SIGTERM, signal_hook::consts::SIGHUP] {
+        signal_hook::low_level::pipe::register(sig, sig_w.try_clone()?)?;
+    }
+    for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGHUP] {
+        // SAFETY: the handler only stores to an atomic.
+        unsafe { signal_hook::low_level::register(sig, || STOP.store(true, Ordering::Relaxed)) }?;
+    }
+
+    let input_log = std::env::var_os("LETHYN_INPUT_LOG"); // debugging aid: raw input bytes
+    let relayout = |app: &mut App, size: &mut TermSize| -> Result<(), Fail> {
+        *size = measure(term, caps.pixel_size)?;
+        app.layout(size.cols as i32, size.rows as i32);
+        // Scale the graph's text and strokes with the terminal font (a ~17px cell is 1x).
+        let dpr = if args.dpr > 0.0 { args.dpr } else { (size.cell_h() / 17.0).clamp(1.0, 4.0) };
+        let w = (app.graph_cols as f64 * size.cell_w() * render_scale).round() as u32;
+        let h = (app.graph_rows as f64 * size.cell_h() * render_scale).round() as u32;
+        app.graph.resize(w.max(1), h.max(1), dpr * render_scale);
+        Ok(())
+    };
+    let cell_of = |m: &Mouse, size: &TermSize| -> (i32, i32, i32, i32) {
+        if caps.pixel_mouse {
+            let (col, row) = ((m.x as f64 / size.cell_w()) as i32, (m.y as f64 / size.cell_h()) as i32);
+            (col, row, (m.x as f64 * render_scale).round() as i32, (m.y as f64 * render_scale).round() as i32)
+        } else {
+            // cell coordinates: aim at the centre of the cell
+            let gx = ((m.x as f64 + 0.5) * size.cell_w() * render_scale).round() as i32;
+            let gy = ((m.y as f64 + 0.5) * size.cell_h() * render_scale).round() as i32;
+            (m.x, m.y, gx, gy)
+        }
+    };
+
+    relayout(app, &mut size)?;
+    term.mouse(true);
+    term.write(b"\x1b[5 q"); // blinking bar cursor, like a GUI editor
+    let frame_dt = 1.0 / fps;
+    let mut last_frame = clock::now() - frame_dt;
+    let mut last_split = (app.graph_cols, app.graph_rows);
+    let (mut moving, mut pending, mut full) = (true, Vec::new(), true);
+    loop {
+        let mut wait = app.next_timer();
+        if moving {
+            wait = wait.min((last_frame + frame_dt - clock::now()).max(0.0));
+        }
+        let (data, signalled) = term.read(Some(wait.max(0.0)), &[sig_r.as_fd()]);
+        if signalled {
+            let mut buf = [0u8; 1024];
+            while sig_r.read(&mut buf).is_ok_and(|n| n > 0) {}
+            if STOP.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            relayout(app, &mut size)?;
+            full = true;
+        }
+        if !data.is_empty() {
+            if let Some(log) = &input_log
+                && let Ok(mut f) = std::fs::File::options().create(true).append(true).open(log)
+            {
+                let _ = writeln!(f, "{:?}", String::from_utf8_lossy(&data));
+            }
+            pending.extend_from_slice(&data);
+            let (events, rest) = parse_input(&pending);
+            pending = rest;
+            for ev in events {
+                if let Event::Mouse(m) = ev {
+                    let (col, row, gx, gy) = cell_of(&m, &size);
+                    app.on_mouse(m, col, row, gx, gy);
+                    let shape = app.pointer_shape(col, row);
+                    if !m.leave && shape != app.pointer {
+                        app.pointer = shape;
+                        term.write(format!("\x1b]22;{shape}\x1b\\").as_bytes());
+                    }
+                } else if !app.on_key(&ev) {
+                    return Ok(());
+                }
+            }
+            moving = true;
+        }
+        if (app.graph_cols, app.graph_rows) != last_split {
+            last_split = (app.graph_cols, app.graph_rows);
+            relayout(app, &mut size)?;
+            full = true;
+        }
+        app.tick();
+        moving = moving || app.graph.wake || app.files.animating();
+        if !app.pane.message.is_empty() && clock::now() - app.pane.message_t > 4.0 {
+            app.pane.message.clear();
+        }
+
+        // The text side is redrawn on every wake-up; row diffing keeps the output small.
+        let now = clock::now();
+        let mut out = b"\x1b[?2026h".to_vec();
+        if full {
+            out.extend_from_slice(b"\x1b[2J");
+            diff.invalidate();
+        }
+        if full || (moving && now - last_frame >= frame_dt) {
+            let dt = (now - last_frame).min(0.1);
+            moving = app.graph.update(dt);
+            out.extend(app.graph_frame(&mut canvas));
+            app.graph.fps = 1.0 / dt.max(1e-3);
+            last_frame = now;
+        }
+        let (surfaces, cur) = app.draw_text();
+        for s in &surfaces {
+            out.extend(diff.flush(s));
+        }
+        match cur {
+            Some((x, y)) => out.extend(format!("\x1b[{};{}H\x1b[?25h", y + 1, x + 1).as_bytes()),
+            None => out.extend_from_slice(b"\x1b[?25l"),
+        }
+        out.append(&mut app.clipboard_out);
+        out.extend_from_slice(b"\x1b[?2026l");
+        term.write(&out);
+        full = false;
+    }
+}
+
+/// Headless: settle the layout and write a PNG. Handy for tuning without a Kitty terminal.
+fn snapshot(vault: Vault, args: &Args, cfg: &Config, out: &Path) -> Result<(), Fail> {
+    let (w, h) = args
+        .size
+        .split_once('x')
+        .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+        .ok_or_else(|| Fail(format!("--size: expected WxH, got {:?}", args.size)))?;
+    let theme = Arc::new(cfg.theme.clone());
+    let mut view = GraphView::new(w, h, if args.dpr > 0.0 { args.dpr } else { 2.0 }, theme.clone());
+    let (nodes, edges) = vault.graph();
+    view.sync(&nodes, &edges, None);
+    view.show_labels = cfg.labels;
+    view.color_groups = cfg.color_folders && !args.no_groups;
+    let is_gif = out.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+    if is_gif {
+        // The layout unfolding from its initial spiral, as an animation.
+        let mut rec = Recorder::new(0.0, 30, 960, 60.0);
+        let mut t = 0.0;
+        for _ in 0..(args.seconds * 30.0).round() as usize {
+            view.update(1.0 / 30.0);
+            rec.add(flatten(view.render(), w as usize, h as usize, theme.background), t);
+            t += 1.0 / 30.0;
+        }
+        rec.save(out, t)?;
+        println!("{} frames -> {}", rec.frames.len(), out.display());
+        return Ok(());
+    }
+    let t0 = clock::now();
+    for _ in 0..args.ticks {
+        view.update(1.0 / 60.0);
+    }
+    let t_sim = (clock::now() - t0) / args.ticks.max(1) as f64;
+    (view.cam, view.zoom) = view.fit_target();
+    if let Some(open) = &args.open {
+        let key = vault.resolve(open).unwrap_or_else(|| open.clone());
+        view.set_active(Some(&key));
+    }
+    // A second of animation, drawn like the app draws it, so colliding labels have faded.
+    for _ in 0..60 {
+        view.render();
+        view.update(1.0 / 60.0);
+    }
+    let t0 = clock::now();
+    for _ in 0..9 {
+        view.render();
+    }
+    let rgba = view.render().to_vec();
+    let t_render = (clock::now() - t0) / 10.0;
+    write_png(out, w as usize, h as usize, png::ColorType::Rgba, &rgba)?;
+    println!(
+        "{} nodes, {} edges | step+anim {:.2} ms | render {:.1} ms @ {w}x{h} -> {}",
+        view.n(),
+        view.edges.len(),
+        t_sim * 1e3,
+        t_render * 1e3,
+        out.display()
+    );
+    Ok(())
+}

@@ -1,0 +1,417 @@
+//! End-to-end: the real app in a fake Kitty terminal, driven by real key and mouse bytes.
+
+mod harness;
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use base64::Engine as _;
+use harness::{FakeKitty, Options};
+
+const ACCENT: [i32; 3] = [138, 92, 245];
+const BACKGROUND: [u8; 3] = [30, 30, 30];
+
+/// A vault with three notes, its own settings folder and export folder.
+struct Ctx {
+    _dir: tempfile::TempDir,
+    vault: PathBuf,
+    config: PathBuf,
+    out: PathBuf,
+}
+
+fn ctx() -> Ctx {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    std::fs::create_dir_all(vault.join("Notes")).unwrap();
+    std::fs::write(vault.join("Home.md"), "# Home\n\nSee [[Other]].\n").unwrap();
+    std::fs::write(vault.join("Other.md"), "# Other\n\nBack to [[Home]].\n").unwrap();
+    std::fs::write(vault.join("Notes/Idea.md"), "# Idea\n").unwrap();
+    let (config, out) = (dir.path().join("config"), dir.path().join("out"));
+    std::fs::create_dir_all(&config).unwrap();
+    Ctx { vault, config, out, _dir: dir }
+}
+
+impl Ctx {
+    fn run(&self) -> FakeKitty {
+        self.run_with(Options::default())
+    }
+
+    fn run_with(&self, mut o: Options) -> FakeKitty {
+        // Tests (and the apps they launch) never read the user's own settings file.
+        o.env.push(("XDG_CONFIG_HOME".into(), self.config.to_string_lossy().into()));
+        let args: Vec<String> = [
+            self.vault.to_str().unwrap(),
+            "--open",
+            "Home",
+            "--fps",
+            "120",
+            "--export-dir",
+            self.out.to_str().unwrap(),
+        ]
+        .map(String::from)
+        .into();
+        let mut k = FakeKitty::start(Path::new(env!("CARGO_BIN_EXE_lethyn")), &args, o);
+        k.wait_for("the editor", 10.0, |k| k.line(0).contains("Home"));
+        k
+    }
+
+    fn files_in_out(&self, ext: &str) -> Vec<PathBuf> {
+        std::fs::read_dir(&self.out)
+            .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == ext)).collect())
+            .unwrap_or_default()
+    }
+}
+
+fn header(k: &FakeKitty) -> String {
+    k.line(0)
+}
+
+fn sleep(s: f64) {
+    std::thread::sleep(Duration::from_secs_f64(s));
+}
+
+/// Column of the vertical divider (in characters of the row's text).
+fn divider_col(k: &FakeKitty) -> usize {
+    k.line(2).chars().position(|c| c == '│').expect("divider")
+}
+
+/// Cell of a label in the left column (file browser).
+fn find_left(k: &FakeKitty, label: &str) -> (f64, f64) {
+    let d = divider_col(k);
+    for (y, line) in k.lines().iter().enumerate().skip(1) {
+        let left: String = line.chars().take(d).collect();
+        if let Some(x) = left.find(label) {
+            return (left[..x].chars().count() as f64, y as f64);
+        }
+    }
+    panic!("{label:?} not in the file browser\n{}", k.text());
+}
+
+fn find_right(k: &FakeKitty, text: &str) -> (f64, f64) {
+    let d = divider_col(k);
+    for (y, line) in k.lines().iter().enumerate() {
+        let start: usize = line.char_indices().nth(d).map_or(line.len(), |(i, _)| i);
+        if let Some(x) = line[start..].find(text) {
+            return (line[..start + x].chars().count() as f64, y as f64);
+        }
+    }
+    panic!("{text:?} not in the editor\n{}", k.text());
+}
+
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+#[test]
+fn startup_layout_and_clean_exit() {
+    let c = ctx();
+    let mut k = c.run();
+    k.wait_for("a frame", 5.0, FakeKitty::has_image);
+    assert_eq!(divider_col(&k), 60);
+    let img = k.image();
+    let key = |n: &str| img.keys[n].clone();
+    assert_eq!((key("c"), key("r"), key("s"), key("v")), ("60".into(), "22".into(), "600".into(), "440".into()));
+    assert!(img.pixels().all(|(_, _, p)| p[3] == 255)); // opaque frame
+    assert!(k.line(22).contains("Files"));
+    assert!(k.status().contains("F1"));
+    assert_eq!(k.transports(), ["shm"]);
+    assert_eq!(k.quit(), 0);
+    let raw = k.raw();
+    let tail = String::from_utf8_lossy(&raw[raw.len().saturating_sub(120)..]).into_owned();
+    assert!(tail.contains("\x1b[<u") && tail.contains("\x1b[?1049l") && tail.contains("\x1b[?25h")); // terminal restored
+}
+
+#[test]
+fn typing_a_link_with_autocomplete_saves_and_animates() {
+    let c = ctx();
+    let mut k = c.run();
+    k.settle(0.4);
+    let frames = k.frames();
+    k.key(&["ctrl+end"]);
+    k.type_text("Next: [[Ide");
+    k.wait_text("Idea", 3.0); // the popup
+    k.key(&["enter"]);
+    k.wait_text("Next: [[Idea]]", 5.0);
+    let home = c.vault.join("Home.md");
+    k.wait_for("autosave", 4.0, |_| read(&home).contains("[[Idea]]"));
+    k.wait_for("the link animation", 3.0, |k| k.frames() > frames + 10);
+}
+
+#[test]
+fn new_note_follow_link_creates_file_and_history() {
+    let c = ctx();
+    let mut k = c.run();
+    k.key(&["ctrl+n"]);
+    k.type_text("Fresh");
+    k.key(&["enter"]);
+    k.wait_for("the new note", 3.0, |k| header(k).contains("Fresh"));
+    assert!(c.vault.join("Fresh.md").exists());
+    k.type_text("[[Ghosty");
+    k.key(&["enter"]); // "+ new note" is pre-selected
+    k.wait_text("[[Ghosty]]", 5.0);
+    k.key(&["left", "left", "left", "ctrl+enter"]);
+    k.wait_for("following the link", 3.0, |k| header(k).contains("Ghosty"));
+    assert!(c.vault.join("Ghosty.md").exists());
+    k.key(&["ctrl+-"]);
+    k.wait_for("going back", 3.0, |k| header(k).contains("Fresh"));
+    k.key(&["ctrl+shift+-"]);
+    k.wait_for("going forward", 3.0, |k| header(k).contains("Ghosty"));
+}
+
+fn idea_in_tree(k: &FakeKitty) -> bool {
+    k.lines()[23..].iter().any(|l| l.chars().take(60).collect::<String>().contains("Idea"))
+}
+
+#[test]
+fn click_a_file_in_the_browser() {
+    let c = ctx();
+    let mut k = c.run();
+    let (x, y) = find_left(&k, "Notes");
+    k.mouse(x, y, "click"); // unfold the folder
+    k.wait_for("the folder to open", 3.0, idea_in_tree);
+    let (x, y) = find_left(&k, "Idea");
+    k.mouse(x, y, "click");
+    k.wait_for("Idea to open", 3.0, |k| header(k).contains("Idea"));
+    assert!(header(&k).contains("Notes / Idea"));
+}
+
+#[test]
+fn click_a_node_in_the_graph() {
+    let c = ctx();
+    std::fs::remove_file(c.vault.join("Notes/Idea.md")).unwrap(); // exactly two notes: see below
+    let mut k = c.run();
+    k.settle(0.6);
+    let img = k.image();
+    // The open note is drawn in the accent colour. With two notes the auto-fit centres their
+    // midpoint, so the other note sits mirrored through the centre of the image.
+    let near: Vec<(usize, usize)> = img
+        .pixels()
+        .filter(|(_, _, p)| (0..3).map(|i| (p[i] as i32 - ACCENT[i]).abs()).sum::<i32>() < 40)
+        .map(|(x, y, _)| (x, y))
+        .collect();
+    let (bw, bh) = (img.w / 12, img.h / 12);
+    let bin = |x: usize, y: usize| ((x * bw / img.w).min(bw - 1), (y * bh / img.h).min(bh - 1));
+    let mut hist = vec![0usize; bw * bh];
+    for &(x, y) in &near {
+        let (bx, by) = bin(x, y);
+        hist[bx * bh + by] += 1;
+    }
+    let best = (0..hist.len()).max_by_key(|&i| (hist[i], std::cmp::Reverse(i))).unwrap();
+    let (bx, by) = (best / bh, best % bh);
+    let blob: Vec<&(usize, usize)> = near.iter().filter(|&&(x, y)| bin(x, y) == (bx, by)).collect();
+    let ax = blob.iter().map(|p| p.0 as f64).sum::<f64>() / blob.len() as f64;
+    let ay = blob.iter().map(|p| p.1 as f64).sum::<f64>() / blob.len() as f64;
+    let (ox, oy) = ((img.w as f64 - ax).round() as i64, (img.h as f64 - ay).round() as i64);
+    k.mouse_with(0.0, 0.0, "move", false, false, Some((ox, oy)));
+    k.mouse_with(0.0, 0.0, "click", false, false, Some((ox, oy)));
+    k.wait_for("clicking the Other node", 3.0, |k| header(k).contains("Other"));
+}
+
+#[test]
+fn drag_both_dividers() {
+    let c = ctx();
+    let mut k = c.run();
+    k.mouse(60.0, 5.0, "press");
+    k.mouse(40.0, 5.0, "drag");
+    k.mouse(40.0, 5.0, "release");
+    k.wait_for("the vertical divider to move", 3.0, |k| divider_col(k) == 40);
+    k.wait_for("the graph to resize", 3.0, |k| k.image().keys["c"] == "40");
+    k.mouse(10.0, 22.0, "press");
+    k.mouse(10.0, 12.0, "drag");
+    k.mouse(10.0, 12.0, "release");
+    k.wait_for("the horizontal divider to move", 3.0, |k| k.line(12).contains("Files"));
+    assert_eq!(k.image().keys["r"], "12");
+}
+
+#[test]
+fn editor_mouse_click_double_click_select_and_ctrl_click() {
+    let c = ctx();
+    let mut k = c.run();
+    let (x, y) = find_right(&k, "See");
+    k.mouse(x + 1.0, y, "click"); // between "S" and "ee"
+    k.type_text("X");
+    k.wait_text("SXee [[Other]]", 5.0);
+    k.key(&["backspace"]);
+    k.mouse(x + 1.0, y, "click");
+    k.mouse(x + 1.0, y, "click"); // double click selects the word
+    k.type_text("Look at");
+    k.wait_text("Look at [[Other]]", 5.0);
+    k.mouse(x, y, "press");
+    k.mouse(x + 4.0, y, "drag"); // drag-select "Look"
+    k.mouse(x + 4.0, y, "release");
+    k.type_text("Peek");
+    k.wait_text("Peek at [[Other]]", 5.0);
+    let (ox, oy) = find_right(&k, "Other]]");
+    k.mouse_with(ox + 1.0, oy, "click", true, false, None);
+    k.wait_for("ctrl+click to follow", 3.0, |k| header(k).contains("Other"));
+}
+
+#[test]
+fn wheel_scrolls_the_editor() {
+    let c = ctx();
+    let long: Vec<String> = (0..200).map(|i| format!("line {i}")).collect();
+    std::fs::write(c.vault.join("Long.md"), long.join("\n")).unwrap();
+    let mut k = c.run();
+    k.key(&["ctrl+p"]);
+    k.type_text("Long");
+    k.key(&["enter"]);
+    k.wait_text("line 0", 5.0);
+    k.mouse(80.0, 10.0, "wheeldown");
+    k.mouse(80.0, 10.0, "wheeldown");
+    k.wait_for("scrolling", 3.0, |k| !k.text().contains("line 0") && k.text().contains("line 6"));
+}
+
+#[test]
+fn paste_and_copy_to_system_clipboard() {
+    let c = ctx();
+    let mut k = c.run();
+    k.key(&["ctrl+end"]);
+    k.paste("pasted\ntwo lines");
+    k.wait_text("two lines", 5.0);
+    k.key(&["ctrl+a", "ctrl+c"]);
+    k.wait_text("Copied", 5.0);
+    let raw = String::from_utf8_lossy(&k.raw()).into_owned();
+    let osc = raw.rsplit("\x1b]52;c;").next().unwrap().split("\x1b\\").next().unwrap().to_string();
+    let copied = base64::engine::general_purpose::STANDARD.decode(osc).unwrap();
+    assert_eq!(String::from_utf8(copied).unwrap(), "# Home\n\nSee [[Other]].\npasted\ntwo lines");
+}
+
+#[test]
+fn window_resize_relayouts() {
+    let c = ctx();
+    let mut k = c.run();
+    k.resize(80, 24);
+    k.wait_for("relayout after resize", 4.0, |k| divider_col(k) == 40);
+    k.wait_for("a resized graph frame", 3.0, |k| k.image().keys["s"] == "400");
+    assert!(k.text().contains("Files"));
+    assert!(k.line(0).contains("Home"));
+}
+
+#[test]
+fn inline_transport_when_shared_memory_is_unavailable() {
+    let c = ctx();
+    let mut k = c.run_with(Options { shm: false, ..Options::default() });
+    k.wait_for("a frame", 5.0, |k| k.frames() > 0);
+    let img = k.image();
+    assert_eq!(k.transports(), ["direct"]);
+    assert_eq!((img.keys["s"].as_str(), img.keys["c"].as_str()), ("300", "60")); // half resolution, same cells
+    assert_eq!((img.w, img.h), (300, 220));
+}
+
+#[test]
+fn leaving_the_window_clears_the_hover() {
+    let c = ctx();
+    let mut k = c.run();
+    let (x, y) = find_left(&k, "Other");
+    k.mouse(x, y, "move");
+    k.wait_for("the hover underline", 3.0, |k| k.underlined(x as u16, y as u16));
+    // kitty reports the leave at the pointer's last position, here still over the file.
+    let (px, py) = (x as i64 * 10 + 6, y as i64 * 20 + 11);
+    k.send(format!("\x1b[<288;{px};{py}M").as_bytes()); // LEAVE | MOTION
+    k.wait_for("the hover to clear", 3.0, |k| !k.underlined(x as u16, y as u16));
+    assert!(header(&k).contains("Home")); // the leave was not taken for a click or a drag
+}
+
+#[test]
+fn cell_mouse_when_pixel_reporting_is_unavailable() {
+    let c = ctx();
+    let mut k = c.run_with(Options { pixel_mouse: false, ..Options::default() });
+    let (x, y) = find_left(&k, "Other");
+    k.mouse(x, y, "click");
+    k.wait_for("a cell-coordinate click", 3.0, |k| header(k).contains("Other"));
+}
+
+#[test]
+fn external_edit_reloads_the_open_note() {
+    let c = ctx();
+    let mut k = c.run();
+    sleep(0.2);
+    std::fs::write(c.vault.join("Home.md"), "# Home\n\nChanged elsewhere.\n").unwrap();
+    k.wait_text("Changed elsewhere.", 5.0);
+    k.wait_text("Reloaded", 2.0);
+}
+
+#[test]
+fn export_picture_and_gif() {
+    let c = ctx();
+    let mut k = c.run();
+    k.key(&["f5"]);
+    k.wait_for("the PNG", 3.0, |_| !c.files_in_out("png").is_empty());
+    k.key(&["f6"]);
+    k.wait_text("REC", 2.0);
+    k.key(&["ctrl+end"]);
+    k.type_text("[[Idea]]");
+    sleep(1.2);
+    k.key(&["f6"]);
+    k.wait_for("the GIF", 10.0, |_| !c.files_in_out("gif").is_empty());
+    k.wait_text("Saved graph-", 5.0);
+}
+
+#[test]
+fn graph_and_files_focus_modes() {
+    let c = ctx();
+    let mut k = c.run();
+    k.key(&["ctrl+g"]);
+    k.wait_text("GRAPH", 5.0);
+    k.key(&["l"]); // a graph key, not typed into the note
+    k.key(&["esc"]);
+    k.wait_for("leaving graph focus", 2.0, |k| !k.status().contains("GRAPH"));
+    let line = k.line(4);
+    assert!(!k.text().contains("lSee"));
+    assert!(!line.split("See").next().unwrap().trim_matches(|c| c == '│' || c == ' ').contains('l'));
+    k.key(&["ctrl+e"]);
+    k.wait_text("FILES", 5.0);
+    k.key(&["home", "enter"]); // first row is the Notes folder: unfolds
+    k.wait_for("keyboard unfold", 3.0, idea_in_tree);
+}
+
+#[test]
+fn help_overlay_and_wide_characters() {
+    let c = ctx();
+    std::fs::write(c.vault.join("Wide.md"), "# Wide\n\n日本語のノート and émoji ✓\n").unwrap();
+    let mut k = c.run();
+    k.key(&["f1"]);
+    k.wait_text("Keys", 5.0);
+    k.key(&["x"]);
+    k.wait_for("help to close", 2.0, |k| !k.text().contains("Keys"));
+    assert!(!k.line(4).contains('x'));
+    k.key(&["ctrl+p"]);
+    k.type_text("Wide");
+    k.key(&["enter"]);
+    k.wait_text("日本語のノート and émoji ✓", 5.0);
+    let (_, y) = find_right(&k, "and");
+    let cols: Vec<String> = (0..k.cols).map(|c| k.cell(c, y as u16).0).collect();
+    let x = cols.iter().position(|c| c == "ト").unwrap();
+    assert_eq!(cols[x + 1], ""); // wide chars take two cells
+    assert_eq!(cols[x + 2..x + 6], [" ", "a", "n", "d"]);
+}
+
+#[test]
+fn transparent_setting_from_the_config_file() {
+    let c = ctx();
+    let settings = c.config.join("lethyn/lethyn.yml");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(&settings, "transparent: true\ncolors:\n  status_bar: none\n  accent: \"#ff8800\"\n").unwrap();
+    let mut k = c.run();
+    k.settle(0.6);
+    let img = k.image();
+    assert_eq!(img.px(0, 0)[3], 0); // the window shows through the graph
+    assert!(img.pixels().any(|(_, _, p)| p[3] == 255));
+    let orange = [255, 136, 0];
+    assert!(img.pixels().any(|(_, _, p)| (0..3).map(|i| (p[i] as i32 - orange[i]).abs()).sum::<i32>() < 30)); // open note
+    let (x, y) = find_right(&k, "See");
+    let (x, y) = (x as u16, y as u16);
+    assert_eq!(k.cell(x, y).1, None);
+    assert_eq!(k.cell(x - 2, y).1, None);
+    assert_eq!(k.cell(1, k.rows - 1).1, None); // status bar
+    assert_eq!(k.cell(k.cols - 1, k.rows - 1).1, None);
+    assert_eq!(k.cell(2, 30).1, None); // file browser
+}
+
+#[test]
+fn default_cells_are_painted() {
+    let c = ctx();
+    let k = c.run();
+    let (x, y) = find_right(&k, "See");
+    assert_eq!(k.cell(x as u16, y as u16).1, Some(BACKGROUND));
+}
