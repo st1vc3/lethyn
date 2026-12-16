@@ -28,6 +28,8 @@ pub struct Config {
     pub max_width: usize,
     /// s after the last keystroke
     pub autosave: f64,
+    /// vim-style modal editing
+    pub vim: bool,
     pub fps: f64,
     pub labels: bool,
     pub color_folders: bool,
@@ -46,6 +48,7 @@ impl Default for Config {
             theme: Theme::default(),
             max_width: 92,
             autosave: 1.5,
+            vim: false,
             fps: 60.0,
             labels: true,
             color_folders: true,
@@ -266,6 +269,10 @@ const SECTIONS: &[(&str, &[(&str, Setter)])] = &[
                 c.autosave = number(v, 0.1, 3600.0, false)?;
                 Ok(())
             }),
+            ("vim", |v, c| {
+                c.vim = boolean(v)?;
+                Ok(())
+            }),
         ],
     ),
     (
@@ -466,6 +473,7 @@ pub fn template() -> String {
         "# editor:".into(),
         format!("#   max_width: {}  # width of the text column, in cells", c.max_width),
         format!("#   autosave: {}  # seconds after you stop typing", c.autosave),
+        format!("#   vim: {}  # modal editing: normal, insert and visual modes (hold Esc for the keys)", c.vim),
         String::new(),
         "# graph:".into(),
         format!("#   fps: {}", c.fps),
@@ -511,7 +519,7 @@ mod tests {
             r##"
 transparent: true
 colors: {accent: "#ff0000", link: "#0f0", status_bar: none, foreground: [1, 2, 3]}
-editor: {max_width: 120, autosave: 0.5}
+editor: {max_width: 120, autosave: 0.5, vim: true}
 graph: {fps: 30, labels: false, color_folders: false, folder_colors: ["#000000", [9, 9, 9]]}
 export: {folder: ~/Desktop, gif_fps: 15, gif_max_width: 640, gif_max_seconds: 10}
 "##,
@@ -525,6 +533,7 @@ export: {folder: ~/Desktop, gif_fps: 15, gif_max_width: 640, gif_max_seconds: 10
             (cfg.max_width, cfg.autosave, cfg.fps, cfg.labels, cfg.color_folders),
             (120, 0.5, 30.0, false, false)
         );
+        assert!(cfg.vim);
         assert_eq!(cfg.export_dir, Some(home().join("Desktop")));
         assert_eq!((cfg.gif_fps, cfg.gif_max_width, cfg.gif_max_seconds), (15, 640, 10.0));
     }
@@ -552,7 +561,7 @@ export: 3
             "graph.labels: expected true or false",
             "graph.folder_colors: item 2: expected a colour",
             "editor.max_width: expected a whole number",
-            "editor.wrap: unknown setting (known: max_width, autosave)",
+            "editor.wrap: unknown setting (known: max_width, autosave, vim)",
             "export: expected a section of settings, got 3",
         ] {
             assert!(err.contains(expected), "{expected:?} not in\n{err}");

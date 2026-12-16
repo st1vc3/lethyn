@@ -13,6 +13,7 @@ use crate::markdown::{BlockState, Kind, highlight, line_states, link_at};
 use crate::screen::{Style, Surface};
 use crate::theme::Theme;
 use crate::vault::Vault;
+use crate::vim::{self, Mode, Vim};
 
 /// Markdown span styles (see markdown::highlight) for a theme.
 fn styles(t: &Theme) -> HashMap<Kind, Style> {
@@ -68,27 +69,6 @@ fn mode_hints(mode: &str) -> &'static [&'static str] {
     }
 }
 
-const HELP: &[(&str, &str)] = &[
-    ("ctrl+p / ctrl+o", "quick switcher: open or create a note"),
-    ("[[", "link to a note (autocomplete)"),
-    ("ctrl+enter, ctrl+click", "follow the link under the cursor"),
-    ("ctrl+alt+← / →, ctrl+-", "back / forward (also mouse back buttons)"),
-    ("ctrl+n", "new note"),
-    ("F5 / F6", "save graph picture / start-stop GIF recording"),
-    ("ctrl+g", "focus the graph (esc to return)"),
-    ("ctrl+e", "focus the file browser (esc to return)"),
-    ("ctrl+s", "save now (notes also autosave)"),
-    ("ctrl+z / ctrl+shift+z", "undo / redo"),
-    ("ctrl+x / c / v, ctrl+a", "cut / copy / paste, select all"),
-    ("tab / shift+tab", "indent / outdent list items"),
-    ("ctrl+q", "quit"),
-    ("", ""),
-    ("graph: click", "open a note; drag to move, scroll to zoom"),
-    ("graph: f l c r", "fit · labels · colours · reheat"),
-    ("graph: + - arrows", "zoom · pan"),
-    ("drag the dividers", "resize the panes"),
-];
-
 /// What a switcher choice asks the app to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Choice {
@@ -127,6 +107,45 @@ pub struct Completion {
     pub rows: (i32, i32, i32),
 }
 
+/// What a prompt asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PromptKind {
+    /// a new note in this folder ("" = the vault's top level)
+    NewNote(String),
+    /// a new folder in this folder
+    NewFolder(String),
+    Rename {
+        folder: bool,
+        key: String,
+    },
+    /// move to the vault's .trash folder (asks y/n)
+    Trash {
+        folder: bool,
+        key: String,
+    },
+}
+
+/// A one-line question in a box: a name to type, or a yes/no.
+pub struct Prompt {
+    pub kind: PromptKind,
+    pub title: String,
+    pub input: String,
+    pub error: String,
+}
+
+impl Prompt {
+    pub fn confirm(&self) -> bool {
+        matches!(self.kind, PromptKind::Trash { .. })
+    }
+}
+
+/// What a key in the editor asks the app to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Out {
+    Copied(Copied),
+    Vim(vim::Action),
+}
+
 /// What a copy key did, so the app can tell the user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Copied {
@@ -155,7 +174,9 @@ pub struct EditorPane {
     pub completion: Option<Completion>,
     /// completion closed with esc at this start
     dismissed: Option<Pos>,
-    pub help: bool,
+    /// vim-style modal editing, when enabled in the settings
+    pub vim: Option<Vim>,
+    pub prompt: Option<Prompt>,
     pub message: String,
     pub message_t: f64,
     pub backlinks: usize,
@@ -182,7 +203,7 @@ static LAST_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\S*\s*$").unwr
 const NO_CLICK: (f64, Pos) = (0.0, (usize::MAX, usize::MAX));
 
 impl EditorPane {
-    pub fn new(theme: Arc<Theme>, max_width: usize) -> EditorPane {
+    pub fn new(theme: Arc<Theme>, max_width: usize, vim: bool) -> EditorPane {
         EditorPane {
             styles: styles(&theme),
             theme,
@@ -198,7 +219,8 @@ impl EditorPane {
             switcher: None,
             completion: None,
             dismissed: None,
-            help: false,
+            vim: vim.then(Vim::default),
+            prompt: None,
             message: String::new(),
             message_t: 0.0,
             backlinks: 0,
@@ -231,6 +253,34 @@ impl EditorPane {
             self.doc.move_to((2.min(self.doc.lines.len() - 1), 0), false);
             self.doc.end(false, 1 << 30);
         }
+        if let Some(v) = self.vim.as_mut() {
+            v.mode = Mode::Normal;
+            v.cmdline = None;
+            v.settle(&mut self.doc);
+        }
+    }
+
+    /// Vim's normal, visual or command-line mode (not inserting text).
+    pub fn vim_command_mode(&self) -> bool {
+        self.vim.as_ref().is_some_and(|v| v.mode != Mode::Insert || v.cmdline.is_some())
+    }
+
+    /// The terminal cursor shape: a block in vim's normal mode, a blinking bar when typing.
+    pub fn cursor_shape(&self) -> u8 {
+        if self.vim.as_ref().is_some_and(|v| v.mode != Mode::Insert && v.cmdline.is_none()) { 2 } else { 5 }
+    }
+
+    /// zz zt zb: put the cursor line in the middle, at the top or at the bottom.
+    fn scroll_cursor(&mut self, kind: char) {
+        let rows = self.text_rows() as isize;
+        let back = match kind {
+            't' => 0,
+            'b' => rows - 1,
+            _ => rows / 2,
+        };
+        self.top = self.advance(self.cursor_vrow(), -back);
+        self.clamp_top();
+        self.follow = false;
     }
 
     pub fn dirty(&self) -> bool {
@@ -377,6 +427,7 @@ impl EditorPane {
             || query.contains('#')
             || Some(start) == self.dismissed
             || !self.focused
+            || self.vim_command_mode()
         {
             self.completion = None;
             return;
@@ -421,18 +472,20 @@ impl EditorPane {
         self.cursor_xy = None;
         self.draw_header(s);
         self.draw_text(s, vault);
-        self.draw_status(s, vault);
+        let cmdline_cursor = self.draw_status(s, vault);
         if self.completion.is_some() {
             self.draw_completion(s, vault);
         }
         if self.switcher.is_some() {
             return Some(self.draw_switcher(s));
         }
-        if self.help {
-            self.draw_help(s);
+        if self.prompt.is_some() {
+            return Some(self.draw_prompt(s));
+        }
+        if !self.focused {
             return None;
         }
-        if self.focused { self.cursor_xy } else { None }
+        cmdline_cursor.or(self.cursor_xy)
     }
 
     fn draw_header(&self, s: &mut Surface) {
@@ -461,7 +514,10 @@ impl EditorPane {
         }
         let mut resolved: HashMap<String, bool> = HashMap::new();
         let mut is_resolved = |t: &str| *resolved.entry(t.to_string()).or_insert_with(|| vault.resolve(t).is_some());
-        let sel = self.doc.selection();
+        let sel = match &self.vim {
+            Some(v) => v.selection(&self.doc),
+            None => self.doc.selection(),
+        };
         let (cur_r, cur_c) = self.doc.cur;
         self.rows.clear();
         let (mut row, (mut li, mut sub)) = (2, self.top);
@@ -526,7 +582,8 @@ impl EditorPane {
         s.restyle_bg(x0, row, w, self.theme.bg(self.theme.selection));
     }
 
-    fn draw_status(&self, s: &mut Surface, vault: &Vault) {
+    /// The status bar. Returns the cursor cell while a vim command line is being typed.
+    fn draw_status(&self, s: &mut Surface, vault: &Vault) -> Option<(i32, i32)> {
         let t = &self.theme;
         let y = self.h - 1;
         let status = Style::new(t.muted, t.bg(t.status_bar));
@@ -538,14 +595,34 @@ impl EditorPane {
         }
         let recent = clock::now() - self.message_t < 4.0 && !self.message.is_empty();
         let hints = mode_hints(&self.mode);
-        if !hints.is_empty() && !recent {
+        if !hints.is_empty() {
+            // The pane with the keyboard always shows; a message goes beside it.
             let x =
                 s.put(x, y, &format!(" {} ", self.mode.to_uppercase()), Style::new(t.badge, t.accent).bold(true), None);
             let room = self.w - x - 2;
-            if let Some(hint) = hints.iter().find(|h| text_width(h) as i32 <= room) {
+            if recent {
+                s.put_fit(x + 1, y, &self.message, status.fg(t.foreground), self.w - 1);
+            } else if let Some(hint) = hints.iter().find(|h| text_width(h) as i32 <= room) {
                 s.put(x + 1, y, hint, status, None);
             }
-            return;
+            return None;
+        }
+        if let Some(v) = &self.vim {
+            let bg = match v.mode {
+                Mode::Insert => t.link,
+                Mode::Visual | Mode::VisualLine => t.highlight_background,
+                Mode::Normal => t.accent,
+            };
+            let fg = if matches!(v.mode, Mode::Visual | Mode::VisualLine) { t.highlight } else { t.badge };
+            x = s.put(x, y, &format!(" {} ", v.mode.label()), Style::new(fg, bg).bold(true), None) + 1;
+            if let Some(line) = &v.cmdline {
+                let end = s.put(x, y, line, status.fg(t.foreground), Some(self.w - 1));
+                return Some((end, y));
+            }
+            let pending = vim::pending(v);
+            if !pending.is_empty() {
+                x = s.put(x, y, &pending, status.fg(t.foreground), None) + 1;
+            }
         }
         let (r, c) = self.doc.cur;
         let words: usize = self.doc.lines.iter().map(|l| l.split_whitespace().count()).sum();
@@ -557,12 +634,18 @@ impl EditorPane {
             format!("{words} words"),
             format!("Ln {}, Col {}", r + 1, col + 1),
         ];
+        let follow = if self.vim.is_some() { "gf open link" } else { "ctrl+enter open link" };
+        let link_hints = [format!("{follow} · hold esc: keys"), follow.to_string(), "F1 keys".to_string()];
         let hints: Vec<&str> = if recent {
             vec![&self.message]
         } else if self.focused && self.link_under_cursor().is_some() {
-            vec!["ctrl+enter open link · F1 help", "ctrl+enter open link", "F1 help"]
+            link_hints.iter().map(String::as_str).collect()
         } else {
-            vec!["ctrl+p open · ctrl+g graph · ctrl+e files · F1 help", "ctrl+p open · F1 help", "F1 help"]
+            vec![
+                "ctrl+p open · ctrl+g graph · ctrl+e files · hold esc: keys",
+                "ctrl+p open · hold esc: keys",
+                "F1 keys",
+            ]
         };
         let shortest = text_width(hints.last().unwrap()) as i32;
         // The shortest hint always fits (counters make room for it); then the longest that fits.
@@ -575,6 +658,7 @@ impl EditorPane {
         let hint = hints.iter().find(|h| (text_width(h) as i32) <= rx - x - 2).unwrap_or(hints.last().unwrap());
         let style = if recent { status.fg(t.foreground) } else { status };
         s.put(x, y, hint, style, Some(if right.is_empty() { self.w } else { rx - 1 }));
+        None
     }
 
     fn draw_box(&self, s: &mut Surface, x: i32, y: i32, w: i32, h: i32) {
@@ -656,33 +740,76 @@ impl EditorPane {
         }
     }
 
-    fn draw_help(&self, s: &mut Surface) {
-        let kw = HELP.iter().map(|(k, _)| text_width(k)).max().unwrap() as i32 + 3;
-        let dw = HELP.iter().map(|(_, v)| text_width(v)).max().unwrap() as i32;
-        let w = (self.w - 2).min(kw + dw + 4);
-        let stacked = kw + dw + 4 > w;
-        let mut rows: Vec<(&str, &str)> = vec![];
-        for &(k, v) in HELP {
-            if stacked && !k.is_empty() {
-                rows.extend([(k, ""), ("", v)]);
-            } else {
-                rows.push((k, v));
-            }
-        }
-        let h = (rows.len() as i32 + 4).min(self.h - 3);
+    fn draw_prompt(&mut self, s: &mut Surface) -> (i32, i32) {
+        let t = self.theme.clone();
+        let p = self.prompt.as_ref().unwrap();
+        let w = (self.w - 4).min(64);
         let (x, y) = ((self.w - w).div_euclid(2), 2);
-        let t = &self.theme;
-        self.draw_box(s, x, y, w, h);
-        s.put(x + 2, y + 1, "Keys", Style::new(t.accent, t.panel).bold(true), None);
-        let indent = if stacked { 4 } else { kw };
-        for (i, (k, v)) in rows.iter().take((h - 4).max(0) as usize).enumerate() {
-            let yy = y + 3 + i as i32;
-            s.put(x + 2, yy, k, Style::new(t.foreground, t.panel).bold(true), Some(x + w - 1));
-            s.put(x + 2 + indent, yy, v, Style::new(t.muted, t.panel), Some(x + w - 1));
-        }
+        self.draw_box(s, x, y, w, 5);
+        let right = x + w - 2;
+        s.put_fit(x + 2, y + 1, &p.title, Style::new(t.accent, t.panel).bold(true), right);
+        let cursor = if p.confirm() {
+            s.put(x + 2, y + 2, "y move it · n keep it", Style::new(t.foreground, t.panel), Some(right))
+        } else {
+            let cx = s.put(x + 2, y + 2, "› ", Style::new(t.accent, t.panel).bold(true), None);
+            s.put(cx, y + 2, &p.input, Style::new(t.foreground, t.panel), Some(right))
+        };
+        let (msg, color) = if p.error.is_empty() {
+            (if p.confirm() { "links to it will show as unresolved" } else { "enter: ok · esc: cancel" }, t.muted)
+        } else {
+            (p.error.as_str(), t.recording)
+        };
+        s.put_fit(x + 2, y + 3, msg, Style::new(color, t.panel), right);
+        (cursor.min(right), y + 2)
     }
 
     // --- input ---------------------------------------------------------------------------
+    pub fn open_prompt(&mut self, kind: PromptKind, title: &str, input: &str) {
+        self.prompt = Some(Prompt { kind, title: title.into(), input: input.into(), error: String::new() });
+    }
+
+    /// Keys while a prompt is open. Returns the answer when it is given; the prompt stays
+    /// open until the app closes it (it may show an error instead).
+    pub fn prompt_key(&mut self, ev: &Event) -> Option<(PromptKind, String)> {
+        let p = self.prompt.as_mut()?;
+        let key = match ev {
+            Event::Paste(text) => {
+                if !p.confirm() {
+                    p.input.push_str(&text.replace('\n', " "));
+                    p.error.clear();
+                }
+                return None;
+            }
+            Event::Key(k) => k.as_str(),
+            _ => return None,
+        };
+        if p.confirm() {
+            return match key {
+                "y" | "Y" | "enter" => Some((p.kind.clone(), String::new())),
+                "n" | "N" | "esc" => {
+                    self.prompt = None;
+                    None
+                }
+                _ => None,
+            };
+        }
+        match key {
+            "esc" => self.prompt = None,
+            "enter" => return Some((p.kind.clone(), p.input.trim().to_string())),
+            "backspace" => {
+                p.input.pop();
+            }
+            "alt+backspace" | "ctrl+w" | "ctrl+backspace" => p.input = LAST_WORD.replace(&p.input, "").into_owned(),
+            "ctrl+u" | "super+backspace" => p.input.clear(),
+            k if k.chars().count() == 1 => p.input.push_str(k),
+            _ => return None,
+        }
+        if let Some(p) = self.prompt.as_mut() {
+            p.error.clear();
+        }
+        None
+    }
+
     pub fn open_switcher(&mut self, vault: &Vault, create: bool) {
         self.switcher = Some(Switcher { create_first: create, ..Switcher::default() });
         self.refresh_switcher(vault);
@@ -713,7 +840,7 @@ impl EditorPane {
                 return None;
             }
             Event::Key(k) => k.as_str(),
-            Event::Mouse(_) => return None,
+            _ => return None,
         };
         let n = sw.items.len().max(1);
         match key {
@@ -778,8 +905,8 @@ impl EditorPane {
         None
     }
 
-    /// Editing keys. Returns what was copied when the selection should go to the clipboard.
-    pub fn on_key(&mut self, vault: &Vault, ev: &Event) -> Option<Copied> {
+    /// Editing keys. Returns what the app should do: copy to the clipboard, or a vim command.
+    pub fn on_key(&mut self, vault: &Vault, ev: &Event) -> Vec<Out> {
         let tw = self.text_w();
         self.follow = true;
         self.last_click = NO_CLICK; // a key between two clicks: not a double-click
@@ -787,32 +914,44 @@ impl EditorPane {
             Event::Paste(text) => {
                 self.doc.insert(text);
                 self.update_completion(vault);
-                return None;
+                return vec![];
             }
             Event::Key(k) => k.as_str(),
-            Event::Mouse(_) => return None,
+            _ => return vec![],
         };
+        if self.vim_command_mode() {
+            return self.vim_key(vault, key);
+        }
         if let Some(comp) = self.completion.as_mut() {
             let n = comp.items.len();
             if n > 0 && matches!(key, "up" | "down" | "ctrl+p" | "ctrl+n") {
                 comp.sel = if matches!(key, "up" | "ctrl+p") { (comp.sel + n - 1) % n } else { (comp.sel + 1) % n };
-                return None;
+                return vec![];
             }
             if matches!(key, "enter" | "tab") && (n > 0 || !comp.query.trim().is_empty()) {
                 self.accept_completion(vault);
-                return None;
+                return vec![];
             }
             if key == "esc" {
                 self.dismissed = Some(comp.start);
                 self.completion = None;
-                return None;
+                if self.vim.is_none() {
+                    return vec![];
+                }
             }
+        }
+        if key == "esc"
+            && let Some(v) = self.vim.as_mut()
+        {
+            v.leave_insert(&mut self.doc); // insert -> normal
+            self.completion = None;
+            return vec![];
         }
 
         let sel = key.starts_with("shift+") || key.starts_with("ctrl+shift+") || key.starts_with("alt+shift+");
         let base = if key == "shift+tab" { key.to_string() } else { key.replace("shift+", "") };
         let doc = &mut self.doc;
-        let mut result = None;
+        let mut result = vec![];
         match key {
             k if k.chars().count() == 1 => doc.type_char(k.chars().next().unwrap()),
             "enter" => doc.newline(),
@@ -860,7 +999,11 @@ impl EditorPane {
                     doc.replace(a, b, "", EditKind::Other);
                 }
                 self.clipboard = text;
-                result = Some(if had_selection || key == "ctrl+x" { Copied::Selection } else { Copied::Line });
+                result.push(Out::Copied(if had_selection || key == "ctrl+x" {
+                    Copied::Selection
+                } else {
+                    Copied::Line
+                }));
             }
             "ctrl+v" => {
                 if !self.clipboard.is_empty() {
@@ -890,6 +1033,32 @@ impl EditorPane {
         result
     }
 
+    /// A key in vim's normal, visual or command-line mode.
+    fn vim_key(&mut self, vault: &Vault, key: &str) -> Vec<Out> {
+        let page = self.text_rows();
+        let v = self.vim.as_mut().unwrap();
+        let actions = v.key(&mut self.doc, key, page);
+        let register = v.register.0.clone();
+        let inserting = v.mode == Mode::Insert;
+        self.completion = None;
+        let mut out = vec![];
+        for a in actions {
+            match a {
+                vim::Action::Yanked => {
+                    self.clipboard = register.clone();
+                    out.push(Out::Vim(vim::Action::Yanked));
+                }
+                vim::Action::Message(m) => self.flash(&m),
+                vim::Action::Scroll(kind) => self.scroll_cursor(kind),
+                other => out.push(Out::Vim(other)),
+            }
+        }
+        if inserting {
+            self.update_completion(vault);
+        }
+        out
+    }
+
     /// Mouse inside the pane (col/row relative to it).
     pub fn on_mouse(&mut self, vault: &Vault, m: Mouse, col: i32, row: i32) -> Option<Action> {
         if m.wheel != 0 {
@@ -902,8 +1071,7 @@ impl EditorPane {
             }
             return None;
         }
-        if self.help && m.press && !m.motion {
-            self.help = false;
+        if self.prompt.is_some() {
             return None;
         }
         if m.motion && !self.dragging {
@@ -935,6 +1103,9 @@ impl EditorPane {
                 self.last_click = (now, p);
                 self.dragging = true;
             }
+            if let Some(v) = self.vim.as_mut() {
+                v.settle(&mut self.doc);
+            }
             self.update_completion(vault);
             return None;
         }
@@ -950,6 +1121,9 @@ impl EditorPane {
         }
         if !m.press {
             self.dragging = false;
+            if let Some(v) = self.vim.as_mut() {
+                v.settle(&mut self.doc);
+            }
             self.update_completion(vault);
         }
         None
@@ -989,7 +1163,7 @@ mod tests {
     }
 
     fn pane_sized(v: &Vault, text: &str, cur: Pos, w: i32, h: i32) -> EditorPane {
-        let mut p = EditorPane::new(Arc::new(Theme::default()), 92);
+        let mut p = EditorPane::new(Arc::new(Theme::default()), 92, false);
         p.load("Home", text);
         p.resize(0, w, h);
         p.doc.move_to(cur, false);
@@ -1125,16 +1299,16 @@ mod tests {
         let (_d, v) = vault();
         let mut p = pane(&v, "one\ntwo", (0, 0));
         keys(&mut p, &v, &["shift+end"]);
-        assert_eq!(p.on_key(&v, &key("ctrl+c")), Some(Copied::Selection));
+        assert_eq!(p.on_key(&v, &key("ctrl+c")), [Out::Copied(Copied::Selection)]);
         assert_eq!(p.clipboard, "one");
-        assert_eq!(p.on_key(&v, &key("ctrl+x")), Some(Copied::Selection));
+        assert_eq!(p.on_key(&v, &key("ctrl+x")), [Out::Copied(Copied::Selection)]);
         assert_eq!(p.doc.text(), "\ntwo");
         keys(&mut p, &v, &["ctrl+v"]);
         assert_eq!(p.doc.text(), "one\ntwo");
         p.doc.move_to((1, 1), false);
-        assert_eq!(p.on_key(&v, &key("ctrl+c")), Some(Copied::Line));
+        assert_eq!(p.on_key(&v, &key("ctrl+c")), [Out::Copied(Copied::Line)]);
         assert_eq!(p.clipboard, "two\n");
-        assert_eq!(p.on_key(&v, &key("ctrl+x")), Some(Copied::Selection));
+        assert_eq!(p.on_key(&v, &key("ctrl+x")), [Out::Copied(Copied::Selection)]);
         assert_eq!(p.doc.text(), "one\n");
     }
 
@@ -1363,23 +1537,12 @@ mod tests {
     }
 
     #[test]
-    fn help_closes_on_click() {
-        let (_d, v) = vault();
-        let mut p = pane(&v, "", (0, 0));
-        p.help = true;
-        p.on_mouse(&v, plain(), 5, 5);
-        assert!(!p.help);
-    }
-
-    // --- drawing -----------------------------------------------------------------------
-
-    #[test]
     fn status_bar_keeps_the_help_hint_in_narrow_panes() {
         let (_d, v) = vault();
         let mut p = pane_sized(&v, "some words here", (0, 0), 32, 20);
         p.message.clear();
         let s = draw(&mut p, &v);
-        assert!(s.row_text(19).contains("F1 help"));
+        assert!(s.row_text(19).contains("F1 keys"));
         let mut p = pane_sized(&v, "[[Crimson Garden]]", (0, 4), 90, 20);
         p.message.clear();
         let s = draw(&mut p, &v);
@@ -1411,23 +1574,92 @@ mod tests {
     }
 
     #[test]
+    fn prompts_take_a_name_or_a_yes() {
+        let (_d, v) = vault();
+        let mut p = pane(&v, "", (0, 0));
+        p.open_prompt(PromptKind::NewFolder(String::new()), "New folder", "");
+        for k in ["A", "b", "backspace", "c"] {
+            assert_eq!(p.prompt_key(&key(k)), None);
+        }
+        p.prompt.as_mut().unwrap().error = "taken".into();
+        p.prompt_key(&key("d"));
+        assert!(p.prompt.as_ref().unwrap().error.is_empty()); // typing clears the error
+        assert_eq!(p.prompt_key(&key("enter")), Some((PromptKind::NewFolder(String::new()), "Acd".into())));
+        assert!(p.prompt.is_some()); // the app closes it once the folder exists
+        let s = draw(&mut p, &v);
+        assert!((0..20).any(|y| s.row_text(y).contains("› Acd")));
+        p.prompt_key(&key("esc"));
+        assert!(p.prompt.is_none());
+        p.open_prompt(PromptKind::Trash { folder: false, key: "Home".into() }, "Move?", "");
+        assert_eq!(p.prompt_key(&key("x")), None);
+        assert_eq!(
+            p.prompt_key(&key("y")),
+            Some((PromptKind::Trash { folder: false, key: "Home".into() }, String::new()))
+        );
+    }
+
+    fn vim_pane(text: &str) -> EditorPane {
+        let mut p = EditorPane::new(Arc::new(Theme::default()), 92, true);
+        p.load("Home", text);
+        p.resize(0, 60, 20);
+        p.message.clear();
+        p
+    }
+
+    #[test]
+    fn vim_modes_show_in_the_status_bar_and_cursor() {
+        let (_d, v) = vault();
+        let mut p = vim_pane("hello");
+        assert!(draw(&mut p, &v).row_text(19).contains(" NORMAL "));
+        assert_eq!(p.cursor_shape(), 2); // block
+        keys(&mut p, &v, &["i"]);
+        assert!(draw(&mut p, &v).row_text(19).contains(" INSERT "));
+        assert_eq!(p.cursor_shape(), 5); // bar
+        keys(&mut p, &v, &["esc", "v", "l"]);
+        assert!(draw(&mut p, &v).row_text(19).contains(" VISUAL "));
+        let s = draw(&mut p, &v);
+        let tx = p.text_x() as usize;
+        let sel = s.rows[2][tx..tx + 3].iter().filter(|(_, st)| st.bg == Theme::default().selection).count();
+        assert_eq!(sel, 2); // visual mode covers the character under the cursor too
+        keys(&mut p, &v, &["esc", ":", "w"]);
+        let s = draw(&mut p, &v);
+        let status = s.row_text(19);
+        assert!(status.contains(" NORMAL ") && status.trim_end().ends_with(":w"), "{status:?}");
+        assert_eq!(p.draw(&mut Surface::new(0, 0, 60, 20, Style::default()), &v).map(|c| c.1), Some(19));
+    }
+
+    #[test]
+    fn vim_normal_mode_types_nothing_and_autocomplete_waits_for_insert() {
+        let (_d, v) = vault();
+        let mut p = vim_pane("");
+        typed(&mut p, &v, "[["); // normal mode: commands, not text
+        assert!(p.doc.text().is_empty() && p.completion.is_none());
+        keys(&mut p, &v, &["i"]);
+        typed(&mut p, &v, "[[cri");
+        assert!(p.completion.is_some());
+        keys(&mut p, &v, &["esc"]);
+        assert!(p.completion.is_none() && p.vim.as_ref().unwrap().mode == Mode::Normal);
+        assert_eq!(p.doc.text(), "[[cri]]");
+    }
+
+    #[test]
+    fn the_focused_pane_shows_even_with_a_message() {
+        let (_d, v) = vault();
+        let mut p = pane(&v, "", (0, 0));
+        p.mode = "files".into();
+        p.flash("Saved");
+        let status = draw(&mut p, &v).row_text(19);
+        assert!(status.contains(" FILES ") && status.contains("Saved"), "{status:?}");
+    }
+
+    #[test]
     fn header_shows_folder_and_unsaved_dot() {
         let (_d, v) = vault();
-        let mut p = EditorPane::new(Arc::new(Theme::default()), 92);
+        let mut p = EditorPane::new(Arc::new(Theme::default()), 92, false);
         p.load("Books/Dune", "x");
         p.resize(0, 60, 10);
         p.doc.insert("y");
         assert!(draw(&mut p, &v).row_text(0).contains("Books / Dune ●"));
-    }
-
-    #[test]
-    fn help_stacks_in_narrow_panes() {
-        let (_d, v) = vault();
-        let mut p = pane_sized(&v, "", (0, 0), 40, 40);
-        p.help = true;
-        let s = draw(&mut p, &v);
-        assert!((0..40).any(|y| s.row_text(y).contains("quick switcher")));
-        assert!(!(0..40).any(|y| s.row_text(y).contains("ctrl+p / ctrl+o") && s.row_text(y).contains("quick")));
     }
 
     #[test]
@@ -1448,7 +1680,7 @@ mod tests {
     fn transparent_cells_leave_the_background_to_the_terminal() {
         let (_d, v) = vault();
         let t = Theme { transparent: true, status_bar: None, ..Theme::default() };
-        let mut p = EditorPane::new(Arc::new(t), 92);
+        let mut p = EditorPane::new(Arc::new(t), 92, false);
         p.load("Home", "# Home\n\n`code` and [[x]]\n");
         p.resize(0, 50, 10);
         let s = draw(&mut p, &v);

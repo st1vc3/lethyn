@@ -56,15 +56,16 @@ See [navigation.md](navigation.md) for how to get around, and for the usability 
 | `ctrl+enter`, `ctrl+click` | follow the link under the cursor (creates missing notes) |
 | `ctrl+alt+←/→`, `ctrl+-`, header `‹ ›` | back / forward |
 | `ctrl+g` | focus the graph: `f` fit · `l` labels · `c` colours · `r` reheat · `+ -` zoom · arrows pan · `p` picture · `g` GIF |
-| `ctrl+e` | focus the file browser: arrows move · `enter` open · `←/→` fold |
+| `ctrl+e` | focus the file browser: arrows move · `enter` open · `←/→` fold · `a` new note · `A` new folder · `r` rename · `d` move to `.trash` |
 | `esc` | back to the editor |
+| hold `esc` | a cheatsheet of every key, until you let go (`F1` keeps it open until a key) |
 | `F5` / `F6` | save a PNG of the graph / start-stop a GIF recording (to `~/Pictures`, or `--export-dir`) |
 | `ctrl+n` | new note |
+| `F2` | rename the open note (links to it are updated) |
 | `ctrl+s` | save now (notes also autosave 1.5 s after you stop typing; see Settings) |
 | `ctrl+z` / `ctrl+shift+z` | undo / redo |
 | `ctrl+x/c/v`, `ctrl+a` | cut / copy (to the system clipboard via OSC 52) / paste, select all |
 | `tab` / `shift+tab` | indent / outdent list items |
-| `F1` | help |
 | `ctrl+q` | quit |
 
 With the mouse you can click nodes or files to open them, drag nodes, pan and zoom the graph,
@@ -73,6 +74,23 @@ select text, double-click a word, and drag either divider to resize the panes.
 The editor shows Markdown source with Obsidian-like highlighting. It soft-wraps lines, continues
 lists when you press enter, and closes `[[` for you. Changes made on disk by other apps (Obsidian
 itself, git) are picked up every 2 s. A clean buffer reloads; a buffer with unsaved edits keeps them.
+
+## Notes and folders
+
+New notes and folders go in the folder selected in the file browser (`ctrl+e`, then `a` or `A`).
+Renaming (`r` there, or `F2` for the open note) rewrites every `[[link]]` and Markdown link to it
+across the vault, like Obsidian: `[[Old]]` becomes `[[New]]`, and a path link stays a path. Type a
+path ("Archive/Old idea") to move a note or folder. `d` moves a note or folder into the vault's
+`.trash` folder after a y/n, where Obsidian keeps deleted files too.
+
+## Vim mode
+
+`editor: vim: true` in the settings turns the editor modal: normal, insert, visual and visual-line
+modes, counts, operators with motions and text objects (`dw`, `ciw`, `y$`, `3dd`), `p` `P` `u`
+`ctrl+r`, `/` `?` `n` `N` search, `gf` to follow a link, `ctrl+o` `ctrl+i` back and forward,
+`ctrl+w h j k l` between panes, and `:w` `:q` `:e name` `:rename name`. Yanks go to the system
+clipboard too. The cursor is a block in normal mode and a bar in insert mode, and the status bar
+shows the mode. Hold `esc` for the full list.
 
 ## Settings
 
@@ -88,6 +106,7 @@ colors:
 editor:
   max_width: 92            # text column, in cells
   autosave: 1.5            # seconds
+  vim: false               # modal editing (see Vim mode)
 graph:
   labels: true
   color_folders: true
@@ -107,7 +126,9 @@ src/editor.rs    text buffer: cursor, selection, undo, soft wrap (no terminal co
 src/markdown.rs  per-line syntax highlighting
 src/config.rs    settings file: loading, validation, the commented template
 src/theme.rs     every colour of the UI
-src/pane.rs      editor pane: layout, drawing, quick switcher, autocomplete, help
+src/pane.rs      editor pane: layout, drawing, quick switcher, autocomplete, prompts
+src/vim.rs       vim modes, motions, operators and text objects, on the editor's text
+src/cheatsheet.rs the hold-Esc cheatsheet, drawn as an image over the whole window
 src/files.rs     file browser tree
 src/export.rs    PNG pictures and GIF recordings of the graph
 src/graph.rs     GraphView: diffs the vault's graph, animates changes, camera, hover/drag/zoom

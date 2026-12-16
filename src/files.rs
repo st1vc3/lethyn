@@ -80,6 +80,14 @@ impl FileTree {
             }
             children.entry(parts[..parts.len() - 1].join("/")).or_default().1.push(nid.clone());
         }
+        // Folders without notes show too (a new folder is empty).
+        for folder in &vault.folders {
+            let parts: Vec<&str> = folder.split('/').collect();
+            for d in 0..parts.len() {
+                let (parent, f) = (parts[..d].join("/"), parts[..=d].join("/"));
+                children.entry(parent).or_default().0.insert(f);
+            }
+        }
         self.known = Some(ids);
 
         fn count(children: &HashMap<String, (BTreeSet<String>, Vec<String>)>, folder: &str) -> usize {
@@ -122,6 +130,48 @@ impl FileTree {
         self.sel = sel_id
             .and_then(|(f, k)| self.rows.iter().position(|r| r.folder == f && r.key == k))
             .unwrap_or_else(|| self.sel.min(self.rows.len().saturating_sub(1)));
+    }
+
+    /// The selected row: (is a folder, key).
+    pub fn selected(&self) -> Option<(bool, String)> {
+        self.rows.get(self.sel).map(|r| (r.folder, r.key.clone()))
+    }
+
+    /// Where new notes and folders go: the selected folder, or the selected note's folder.
+    pub fn target_folder(&self) -> String {
+        match self.rows.get(self.sel) {
+            Some(r) if r.folder => r.key.clone(),
+            Some(r) => crate::vault::parent_of(&r.key).to_string(),
+            None => String::new(),
+        }
+    }
+
+    /// A folder was renamed: keep it (and folders inside it) unfolded under the new name.
+    pub fn rename_folder(&mut self, old: &str, new: &str) {
+        let prefix = format!("{old}/");
+        self.expanded = self
+            .expanded
+            .iter()
+            .map(|f| {
+                if f == old {
+                    new.to_string()
+                } else if let Some(rest) = f.strip_prefix(&prefix) {
+                    format!("{new}/{rest}")
+                } else {
+                    f.clone()
+                }
+            })
+            .collect();
+    }
+
+    /// Select a row by id, unfolding its folders.
+    pub fn select(&mut self, vault: &Vault, folder: bool, key: &str) {
+        self.reveal(key); // unfold the folders it is in
+        self.refresh(vault);
+        if let Some(i) = self.rows.iter().position(|r| r.folder == folder && r.key == key) {
+            self.sel = i;
+            self.scroll_to(i);
+        }
     }
 
     fn reveal(&mut self, nid: &str) {

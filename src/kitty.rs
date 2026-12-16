@@ -51,8 +51,9 @@ impl TermSize {
 // any-motion, SGR, SGR-pixels
 const MOUSE_ON: &[u8] = b"\x1b[?1003h\x1b[?1006h\x1b[?1016h";
 const MOUSE_OFF: &[u8] = b"\x1b[?1016l\x1b[?1006l\x1b[?1003l";
-// alt screen, hide cursor, no autowrap, bracketed paste, kitty keyboard "disambiguate" (flag 1)
-const ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h\x1b[>1u\x1b[2J";
+// alt screen, hide cursor, no autowrap, bracketed paste, kitty keyboard "disambiguate" and
+// "report event types" (flags 1 + 2: key repeat and release, so a held Esc can be told apart)
+const ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h\x1b[>3u\x1b[2J";
 const LEAVE: &[u8] = b"\x1b[<u\x1b[?2004l\x1b[?7h\x1b[0 q\x1b[?25h\x1b[?1049l";
 
 /// The controlling terminal in raw mode; restored on drop.
@@ -204,6 +205,8 @@ pub struct Capabilities {
     pub pixel_size: Option<(u16, u16)>,
     /// SGR-Pixels (mode 1016) reported as supported via DECRQM
     pub pixel_mouse: bool,
+    /// the terminal reports key repeat and release (kitty keyboard protocol flag 2)
+    pub key_events: bool,
 }
 
 pub fn probe(term: &Terminal) -> Capabilities {
@@ -212,7 +215,7 @@ pub fn probe(term: &Terminal) -> Capabilities {
     if let Some(name) = &shm {
         req.extend(apc("i=32,s=1,v=1,a=q,t=s,f=24,S=3", B64.encode(name).as_bytes()));
     }
-    req.extend_from_slice(b"\x1b[14t\x1b[?1016$p");
+    req.extend_from_slice(b"\x1b[14t\x1b[?1016$p\x1b[?u");
     let reply = term.query(&req, 1.0);
     if let Some(name) = &shm {
         let _ = rustix::shm::unlink(name.as_str()); // normally the terminal already did, as the protocol says
@@ -220,6 +223,7 @@ pub fn probe(term: &Terminal) -> Capabilities {
     static STATUS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b_Gi=(\d+)[^;]*;([^\x1b]*)\x1b\\").unwrap());
     static PIXELS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[4;(\d+);(\d+)t").unwrap());
     static PIXEL_MOUSE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[\?1016;[123]\$y").unwrap());
+    static KEY_FLAGS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[\?(\d+)u").unwrap());
     let ok = |id: &[u8]| STATUS.captures_iter(&reply).any(|c| &c[1] == id && &c[2] == b"OK");
     let num = |b: &[u8]| std::str::from_utf8(b).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     Capabilities {
@@ -227,6 +231,7 @@ pub fn probe(term: &Terminal) -> Capabilities {
         shm: ok(b"32"),
         pixel_size: PIXELS.captures(&reply).map(|c| (num(&c[2]), num(&c[1]))),
         pixel_mouse: PIXEL_MOUSE.is_match(&reply),
+        key_events: KEY_FLAGS.captures(&reply).is_some_and(|c| num(&c[1]) & 2 != 0),
     }
 }
 
@@ -244,6 +249,8 @@ pub struct KittyCanvas {
 }
 
 const IDS: [u32; 2] = [7801, 7802];
+/// The cheatsheet, above the text and the graph.
+const OVERLAY_ID: u32 = 7803;
 
 impl KittyCanvas {
     pub fn new(transport: Transport) -> KittyCanvas {
@@ -257,6 +264,26 @@ impl KittyCanvas {
         self.slot ^= 1;
         let keys = format!("a=T,f=32,s={w},v={h},i={new},p=1,c={cols},r={rows},C=1,q=2");
         let mut out = format!("\x1b[{};{}H", row + 1, col + 1).into_bytes();
+        out.extend(self.transmit(&keys, rgba));
+        out.extend(apc(&format!("a=d,d=I,i={old},q=2"), b""));
+        out
+    }
+
+    /// Show `rgba` over the whole window, above text and graph (z=1), replacing any earlier one.
+    pub fn overlay(&mut self, rgba: &[u8], w: u32, h: u32, cols: u16, rows: u16) -> Vec<u8> {
+        let keys = format!("a=T,f=32,s={w},v={h},i={OVERLAY_ID},p=1,c={cols},r={rows},z=1,C=1,q=2");
+        let mut out = b"\x1b[1;1H".to_vec();
+        out.extend(self.transmit(&keys, rgba));
+        out
+    }
+
+    pub fn remove_overlay(&self) -> Vec<u8> {
+        apc(&format!("a=d,d=I,i={OVERLAY_ID},q=2"), b"")
+    }
+
+    /// The image data for a transmit-and-place command with `keys`.
+    fn transmit(&self, keys: &str, rgba: &[u8]) -> Vec<u8> {
+        let mut out = vec![];
         let shm = if self.transport == Transport::Shm { shm_put(rgba).ok() } else { None };
         if let Some(name) = shm {
             out.extend(apc(&format!("{keys},t=s,S={}", rgba.len()), B64.encode(name).as_bytes()));
@@ -271,7 +298,6 @@ impl KittyCanvas {
                 out.extend(apc(&head, chunk));
             }
         }
-        out.extend(apc(&format!("a=d,d=I,i={old},q=2"), b""));
         out
     }
 }
@@ -313,7 +339,12 @@ impl Mouse {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
+    /// a key press
     Key(String),
+    /// a key held down (terminals with key event reporting only)
+    Repeat(String),
+    /// a key let go (terminals with key event reporting only; not for plain text keys)
+    Release(String),
     Mouse(Mouse),
     Paste(String),
 }
@@ -421,18 +452,31 @@ fn codepoint_key(cp: u32, m: u32) -> String {
     prefix + &name
 }
 
-fn csi_key(c: &regex::bytes::Captures) -> String {
+/// A CSI key sequence as an event (empty key: not a key). The kitty keyboard protocol puts the
+/// event type after the modifiers: `CSI 27;1:3u` is Esc released, `:2` a repeat.
+fn csi_key(c: &regex::bytes::Captures) -> Event {
     if !c[1].is_empty() {
-        return String::new(); // replies to our queries (DA, DECRQM, kitty keyboard flags)
+        return Event::Key(String::new()); // replies to our queries (DA, DECRQM, kitty keyboard flags)
     }
     let params = String::from_utf8_lossy(&c[2]);
+    let sub =
+        |i: usize, j: usize| params.split(';').nth(i).and_then(|p| p.split(':').nth(j)).and_then(|v| v.parse().ok());
     let nums: Vec<u32> = if params.is_empty() {
         vec![]
     } else {
         params.split(';').map(|p| p.split(':').next().unwrap().parse().unwrap_or(1)).collect()
     };
+    let name = csi_key_name(&nums, c[4][0]);
+    match sub(1, 1) {
+        Some(2) => Event::Repeat(name),
+        Some(3) => Event::Release(name),
+        _ => Event::Key(name),
+    }
+}
+
+fn csi_key_name(nums: &[u32], fin: u8) -> String {
     let m = nums.get(1).copied().unwrap_or(1);
-    match c[4][0] {
+    match fin {
         b'u' if !nums.is_empty() => codepoint_key(nums[0], m),
         b'~' if !nums.is_empty() => tilde_key(nums[0]).map_or(String::new(), |n| mods(m) + n),
         f => match letter_key(f) {
@@ -500,7 +544,7 @@ pub fn parse_input(buf: &[u8]) -> (Vec<Event>, Vec<u8>) {
                     ctrl: cb & 16 != 0,
                 }));
             } else if let Some(m) = CSI_SEQ.captures(rest) {
-                events.push(Event::Key(csi_key(&m)));
+                events.push(csi_key(&m));
                 i += m[0].len();
             } else if let Some(m) = SS3.captures(rest) {
                 events.push(Event::Key(letter_key(m[1][0]).unwrap_or("").into()));
@@ -544,7 +588,7 @@ pub fn parse_input(buf: &[u8]) -> (Vec<Event>, Vec<u8>) {
             i += size;
         }
     }
-    events.retain(|e| !matches!(e, Event::Key(k) if k.is_empty()));
+    events.retain(|e| !matches!(e, Event::Key(k) | Event::Repeat(k) | Event::Release(k) if k.is_empty()));
     (events, buf[i..].to_vec())
 }
 
@@ -590,6 +634,21 @@ mod tests {
         assert_eq!(keys(b"\x1b[97;2u\x1b[32;2u"), k(&["A", " "]));
         assert_eq!(keys(b"\x1bb\x1b\x7f"), k(&["alt+b", "alt+backspace"]));
         assert_eq!(keys("\x1bé".as_bytes()), k(&["alt+é"]));
+    }
+
+    #[test]
+    fn key_repeat_and_release_events() {
+        assert_eq!(
+            keys(b"\x1b[27u\x1b[27;1:2u\x1b[27;1:3u\x1b[115;5:3u\x1b[1;1:2A\x1b[1;5:1C"),
+            vec![
+                Event::Key("esc".into()),
+                Event::Repeat("esc".into()),
+                Event::Release("esc".into()),
+                Event::Release("ctrl+s".into()),
+                Event::Repeat("up".into()),
+                Event::Key("ctrl+right".into()),
+            ]
+        );
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! lethyn: a Markdown vault editor for the terminal with a live, animated link graph.
 
 mod app;
+mod cheatsheet;
 mod clock;
 mod config;
 mod editor;
@@ -17,6 +18,7 @@ mod render;
 mod screen;
 mod theme;
 mod vault;
+mod vim;
 
 use std::io::{IsTerminal, Read, Write};
 use std::os::fd::AsFd;
@@ -28,7 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{Parser, ValueEnum};
 
-use crate::app::App;
+use crate::app::{App, Sheet};
 use crate::config::{Config, ConfigError, tilde};
 use crate::export::{Recorder, flatten, write_png};
 use crate::graph::GraphView;
@@ -261,9 +263,12 @@ fn main_loop(
         }
     };
 
+    app.key_events = caps.key_events;
     relayout(app, &mut size)?;
     term.mouse(true);
-    term.write(b"\x1b[5 q"); // blinking bar cursor, like a GUI editor
+    let mut cursor_shape = 5; // blinking bar cursor, like a GUI editor (a block in vim's normal mode)
+    term.write(b"\x1b[5 q");
+    let mut overlay = false; // the cheatsheet image is up
     let frame_dt = 1.0 / fps;
     let mut last_frame = clock::now() - frame_dt;
     let mut last_split = (app.graph_cols, app.graph_rows);
@@ -301,7 +306,7 @@ fn main_loop(
                         app.pointer = shape;
                         term.write(format!("\x1b]22;{shape}\x1b\\").as_bytes());
                     }
-                } else if !app.on_key(&ev) {
+                } else if !app.on_event(&ev) {
                     return Ok(());
                 }
             }
@@ -325,20 +330,41 @@ fn main_loop(
             out.extend_from_slice(b"\x1b[2J");
             diff.invalidate();
         }
-        if full || (moving && now - last_frame >= frame_dt) {
+        // Behind the cheatsheet the graph holds still, blurred.
+        let sheet = app.sheet != Sheet::Closed;
+        let sheet_changed = sheet != overlay;
+        if sheet_changed {
+            app.graph.set_blur(if sheet { 4.0 } else { 0.0 });
+        }
+        if full || sheet_changed || (!sheet && moving && now - last_frame >= frame_dt) {
             let dt = (now - last_frame).min(0.1);
-            moving = app.graph.update(dt);
+            if !sheet {
+                moving = app.graph.update(dt);
+            }
             out.extend(app.graph_frame(&mut canvas));
             app.graph.fps = 1.0 / dt.max(1e-3);
             last_frame = now;
         }
+        if sheet && (sheet_changed || full) {
+            let dpr = if args.dpr > 0.0 { args.dpr } else { (size.cell_h() / 17.0).clamp(1.0, 4.0) };
+            let (w, h) = (size.width as u32, size.height as u32);
+            let image = app.sheet_image(w, h, dpr);
+            out.extend(canvas.overlay(&image, w, h, size.cols, size.rows));
+        } else if !sheet && overlay {
+            out.extend(canvas.remove_overlay());
+        }
+        overlay = sheet;
         let (surfaces, cur) = app.draw_text();
         for s in &surfaces {
             out.extend(diff.flush(s));
         }
         match cur {
-            Some((x, y)) => out.extend(format!("\x1b[{};{}H\x1b[?25h", y + 1, x + 1).as_bytes()),
-            None => out.extend_from_slice(b"\x1b[?25l"),
+            Some((x, y)) if !sheet => out.extend(format!("\x1b[{};{}H\x1b[?25h", y + 1, x + 1).as_bytes()),
+            _ => out.extend_from_slice(b"\x1b[?25l"),
+        }
+        if app.pane.cursor_shape() != cursor_shape {
+            cursor_shape = app.pane.cursor_shape();
+            out.extend(format!("\x1b[{cursor_shape} q").as_bytes());
         }
         out.append(&mut app.clipboard_out);
         out.extend_from_slice(b"\x1b[?2026l");

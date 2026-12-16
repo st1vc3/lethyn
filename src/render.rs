@@ -42,13 +42,13 @@ pub fn rgb_f(c: Rgb) -> [f64; 3] {
     [c[0] as f64, c[1] as f64, c[2] as f64]
 }
 
-fn color(rgba: Rgba, alpha: Option<f64>) -> Color {
+pub(crate) fn color(rgba: Rgba, alpha: Option<f64>) -> Color {
     let a = alpha.unwrap_or(rgba[3] / 255.0);
     let c = |v: f64| v.round().clamp(0.0, 255.0) as u8;
     Color::from_rgba8(c(rgba[0]), c(rgba[1]), c(rgba[2]), (a * 255.0).round().clamp(0.0, 255.0) as u8)
 }
 
-fn paint(c: Color) -> Paint<'static> {
+pub(crate) fn paint(c: Color) -> Paint<'static> {
     let mut p = Paint::default();
     p.set_color(c);
     p.anti_alias = true;
@@ -205,6 +205,49 @@ fn blur(mask: &mut [u8], w: usize, h: usize, sigma: f64) {
     }
 }
 
+/// Blur every channel of a premultiplied RGBA image (premultiplied stays consistent).
+fn blur_rgba(data: &mut [u8], w: usize, h: usize, sigma: f64) {
+    let mut plane = vec![0u8; w * h];
+    for ch in 0..4 {
+        for (p, px) in plane.iter_mut().zip(data.as_chunks::<4>().0) {
+            *p = px[ch];
+        }
+        blur(&mut plane, w, h, sigma);
+        for (p, px) in plane.iter().zip(data.as_chunks_mut::<4>().0) {
+            px[ch] = *p;
+        }
+    }
+}
+
+/// A rectangle with rounded corners.
+pub fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    let r = r.min(w / 2.0).min(h / 2.0);
+    let k = r * 0.447_715; // cubic approximation of a quarter circle (1 - 0.552)
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.cubic_to(x + w - k, y, x + w, y + k, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.cubic_to(x + w, y + h - k, x + w - k, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.cubic_to(x + k, y + h, x, y + h - k, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + k, x + k, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
+/// Straight (not premultiplied) RGBA of a pixmap, as Kitty expects.
+pub fn straight_rgba(pm: &Pixmap) -> Vec<u8> {
+    pm.pixels()
+        .iter()
+        .flat_map(|p| {
+            let c = p.demultiply();
+            [c.red(), c.green(), c.blue(), c.alpha()]
+        })
+        .collect()
+}
+
 fn box_pass(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize, horizontal: bool) {
     let (lines, len, stride, step) = if horizontal { (h, w, w, 1) } else { (w, h, 1, w) };
     let div = (2 * r + 1) as u32;
@@ -268,6 +311,8 @@ pub struct Renderer {
     outlines: HashMap<(usize, u16), Option<Path>>,
     /// (face, glyph, size in quarter pixels, subpixel offset) -> mask
     masks: HashMap<(usize, u16, u32, u8), Option<GlyphMask>>,
+    /// blur the whole frame by this sigma (0: sharp), e.g. behind the cheatsheet
+    pub blur: f64,
 }
 
 impl Renderer {
@@ -279,6 +324,7 @@ impl Renderer {
             layouts: HashMap::new(),
             outlines: HashMap::new(),
             masks: HashMap::new(),
+            blur: 0.0,
         }
     }
 
@@ -339,7 +385,7 @@ impl Renderer {
     }
 
     /// Draw `text` with its baseline starting at (x, y), `px` pixels high.
-    fn draw_text(&mut self, pm: &mut Pixmap, text: &str, x: f64, y: f64, px: f64, c: Color) {
+    pub(crate) fn draw_text(&mut self, pm: &mut Pixmap, text: &str, x: f64, y: f64, px: f64, c: Color) {
         let size_q = (px * 4.0).round().max(1.0) as u32;
         let glyphs = self.layout(text).glyphs.clone();
         for (fi, gid, gx, gy) in glyphs {
@@ -360,7 +406,7 @@ impl Renderer {
     }
 
     /// A soft halo: `path` filled (or stroked) into a mask, blurred, then painted in `c`.
-    fn glow(pm: &mut Pixmap, path: &Path, stroke: Option<&Stroke>, c: Color, sigma: f64) {
+    pub(crate) fn glow(pm: &mut Pixmap, path: &Path, stroke: Option<&Stroke>, c: Color, sigma: f64) {
         let pad = (3.0 * sigma).ceil() as f32 + stroke.map_or(0.0, |s| s.width);
         let b = path.bounds();
         let x0 = ((b.left() - pad).floor() as i32).max(0);
@@ -400,6 +446,9 @@ impl Renderer {
             color([t.background[0] as f64, t.background[1] as f64, t.background[2] as f64, 255.0], None)
         });
         self.draw(&mut pm, dpr, f, t.graph_hud);
+        if self.blur > 0.0 {
+            blur_rgba(pm.data_mut(), width as usize, height as usize, self.blur * dpr);
+        }
         self.pixmap = Some(pm);
         let pm = self.pixmap.as_ref().unwrap();
         if !t.transparent {

@@ -43,6 +43,22 @@ when you ask:
 The mouse works in every pane regardless of focus. Clicking or panning the graph, or scrolling the
 file list, **does not** take the keyboard away from the editor. You can pan the graph and keep typing.
 
+## Notes and folders
+
+In the file browser (`ctrl+e`):
+
+| Key | Does |
+|---|---|
+| `a` | new note in the selected folder (or the selected note's folder) |
+| `A` | new folder there |
+| `r` / `F2` | rename the selected note or folder |
+| `d` / `delete` | move it to the vault's `.trash` folder (asks y/n) |
+
+`F2` in the editor renames the open note. Renaming updates every link to the note across the
+vault, wiki links and Markdown links alike, and says how many notes changed. A bare `[[Name]]`
+stays bare unless the new name is shared by another note; then it becomes a path. Typing a path
+moves the note or folder. A name that is taken keeps the box open with the reason.
+
 ## Moving between notes
 
 | How | Keys / mouse |
@@ -128,7 +144,7 @@ Changes apply the next time lethyn starts.
   `files_active`, `files_cursor` to `none` to make it see-through too.
 - **`colors:`** has every colour of the UI by name (`accent`, `link`, `heading_1`..`heading_6`,
   `graph_edge`, ...). Write them as `"#rrggbb"` (in quotes) or `[r, g, b]`.
-- **`editor:`** `max_width` of the text column, `autosave` delay.
+- **`editor:`** `max_width` of the text column, `autosave` delay, `vim` for modal editing.
   **`graph:`** `fps`, `labels`, `color_folders`, `folder_colors`.
   **`export:`** `folder`, `gif_fps`, `gif_max_width`, `gif_max_seconds`.
 - A mistake stops lethyn before it takes over the screen, with every problem at once:
@@ -141,9 +157,21 @@ Changes apply the next time lethyn starts.
 
 - For one run: `--config FILE`, `--transparent` / `--no-transparent`, `--fps`, `--export-dir`.
 
+## Vim mode
+
+With `editor: vim: true` the editor starts in normal mode (block cursor, `NORMAL` in the status bar).
+`i a o I A O` insert, `esc` returns. Motions `h j k l w b e W B E 0 ^ $ gg G { } f t F T ; ,`,
+operators `d c y > <` with a motion, a text object (`iw aw i" a( i[ i{ ...`) or doubled for whole
+lines, counts everywhere, `x X D C s S Y p P r J ~ u ctrl+r`, `v` and `V`, `/ ? n N`, `gf`,
+`ctrl+o ctrl+i`, `zz zt zb`, `ctrl+w h j k l` to move between the editor, file browser and graph,
+and `:w :q :wq :e name :rename name :12`. The global keys (`ctrl+p`, `ctrl+g`, `ctrl+e`, `F5`...) still work.
+
 ## Help and quitting
 
-- `F1` shows every key. Any key closes it (and does nothing else).
+- Hold `esc` for a cheatsheet of every key over the whole window; it goes when you let go, and a
+  quick tap of `esc` still does what `esc` does. `F1` opens the same sheet until any key or click.
+  Terminals that don't report key release (WezTerm without its kitty keyboard setting) show it
+  while Esc repeats.
 - `ctrl+q` quits and saves first. `ctrl+c` copies (it's an editor); if you press it without a
   selection, the status bar reminds you that `ctrl+q` quits.
 
@@ -195,7 +223,7 @@ of each screen at narrow and wide sizes. It was not tested with other people. Th
 |---|---|---|
 | Unit | vault, links, editor buffer, highlighting, graph diffing and animation, physics, file tree, export, input parser, screen diffing, every editor key and mouse action, settings file (parsing, every error message, template round trip), transparent rendering (straight alpha, opaque exports, unpainted cells) | `#[test]`s next to the code in each `src/*.rs` |
 | Command line | headless PNG and GIF snapshots, demo vault generation, `--init-config`, bad settings stopping before the screen is touched, `--version`, error messages | the real binary as a subprocess (`tests/cli.rs`) |
-| End-to-end | the real `lethyn` process: startup and capability probing, shared-memory and inline image transport, pixel- and cell-coordinate mouse, typing and autocomplete, autosave, clicking nodes and files, both dividers, selection by click/drag/double-click, ctrl+click, wheel, bracketed paste, OSC 52 copy, window resize (SIGWINCH), external edits, F5/F6 export, focus modes, help, wide characters, clean exit and terminal restore, a transparent theme from the settings file | `tests/harness/`: a fake Kitty terminal on a pseudo-terminal (vt100 screen); no window, no focus stealing (`tests/e2e.rs`) |
+| End-to-end | the real `lethyn` process: startup and capability probing, shared-memory and inline image transport, pixel- and cell-coordinate mouse, typing and autocomplete, autosave, clicking nodes and files, both dividers, selection by click/drag/double-click, ctrl+click, wheel, bracketed paste, OSC 52 copy, window resize (SIGWINCH), external edits, F5/F6 export, focus modes, the hold-Esc cheatsheet (with and without key release events), F1, new folder, rename with link updates and trash from the file browser, vim mode, wide characters, clean exit and terminal restore, a transparent theme from the settings file | `tests/harness/`: a fake Kitty terminal on a pseudo-terminal (vt100 screen); no window, no focus stealing (`tests/e2e.rs`) |
 
 Coverage, including the end-to-end runs, with [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov):
 

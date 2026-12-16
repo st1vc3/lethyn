@@ -371,10 +371,10 @@ fn help_overlay_and_wide_characters() {
     std::fs::write(c.vault.join("Wide.md"), "# Wide\n\n日本語のノート and émoji ✓\n").unwrap();
     let mut k = c.run();
     k.key(&["f1"]);
-    k.wait_text("Keys", 5.0);
+    k.wait_for("the cheatsheet", 5.0, |k| k.overlay().is_some());
     k.key(&["x"]);
-    k.wait_for("help to close", 2.0, |k| !k.text().contains("Keys"));
-    assert!(!k.line(4).contains('x'));
+    k.wait_for("the cheatsheet to close", 2.0, |k| k.overlay().is_none());
+    assert!(!k.line(4).contains('x')); // the key closed it and typed nothing
     k.key(&["ctrl+p"]);
     k.type_text("Wide");
     k.key(&["enter"]);
@@ -414,4 +414,101 @@ fn default_cells_are_painted() {
     let k = c.run();
     let (x, y) = find_right(&k, "See");
     assert_eq!(k.cell(x as u16, y as u16).1, Some(BACKGROUND));
+}
+
+#[test]
+fn holding_esc_shows_the_cheatsheet_until_it_is_let_go() {
+    let c = ctx();
+    let mut k = c.run();
+    k.key(&["ctrl+g"]);
+    k.wait_text("GRAPH", 5.0);
+    k.key_down("esc");
+    sleep(0.2);
+    assert!(k.overlay().is_none()); // not held long enough yet
+    k.wait_for("the cheatsheet", 3.0, |k| k.overlay().is_some());
+    let sheet = k.overlay().unwrap();
+    assert_eq!((sheet.w, sheet.h), (1200, 800)); // the whole window, in pixels
+    assert_eq!((sheet.keys["c"].as_str(), sheet.keys["r"].as_str(), sheet.keys["z"].as_str()), ("120", "40", "1"));
+    let corner = sheet.px(1, 1);
+    assert!(corner[3] > 100 && corner[3] < 255, "the window shows dimmed through: {corner:?}");
+    assert_eq!(sheet.px(600, 400)[3], 255); // the panel
+    k.send(b"\x1b[27;1:2u"); // the key repeating
+    k.key_up("esc");
+    k.wait_for("the cheatsheet to close", 3.0, |k| k.overlay().is_none());
+    sleep(0.2);
+    assert!(k.status().contains("GRAPH")); // holding Esc did not also leave the graph
+    k.key(&["esc"]); // a tap still does
+    k.wait_for("leaving graph focus", 3.0, |k| !k.status().contains("GRAPH"));
+    assert!(k.overlay().is_none());
+}
+
+#[test]
+fn without_key_release_events_a_held_esc_still_shows_the_cheatsheet() {
+    let c = ctx();
+    let mut k = c.run_with(Options { key_events: false, ..Options::default() });
+    for _ in 0..4 {
+        k.send(b"\x1b[27u"); // key repeat: the same press, again and again
+        sleep(0.05);
+    }
+    k.wait_for("the cheatsheet", 3.0, |k| k.overlay().is_some());
+    k.wait_for("the cheatsheet to close once the repeats stop", 3.0, |k| k.overlay().is_none());
+}
+
+#[test]
+fn new_folder_rename_and_trash_in_the_file_browser() {
+    let c = ctx();
+    let mut k = c.run();
+    k.key(&["ctrl+e"]);
+    k.wait_text("FILES", 5.0);
+    k.key(&["home", "A"]); // the first row is the Notes folder
+    k.wait_text("New folder in “Notes”", 3.0);
+    k.type_text("Drafts");
+    k.key(&["enter"]);
+    k.wait_for("the new folder", 3.0, |_| c.vault.join("Notes/Drafts").is_dir());
+    k.wait_for("the folder in the browser", 3.0, |k| k.text().contains("Drafts"));
+    let (x, y) = find_left(&k, "Other");
+    k.mouse(x, y, "click");
+    k.wait_for("Other to open", 3.0, |k| header(k).contains("Other"));
+    k.key(&["f2", "ctrl+u"]);
+    k.type_text("Elsewhere");
+    k.key(&["enter"]);
+    k.wait_for("the rename", 3.0, |k| header(k).contains("Elsewhere"));
+    let home = c.vault.join("Home.md");
+    k.wait_for("the link to follow", 3.0, |_| read(&home).contains("[[Elsewhere]]"));
+    assert!(!c.vault.join("Other.md").exists());
+    k.key(&["ctrl+e"]);
+    let (x, y) = find_left(&k, "Elsewhere");
+    k.mouse(x, y, "click");
+    k.key(&["ctrl+e", "d"]);
+    k.wait_text("to .trash?", 3.0);
+    k.key(&["y"]);
+    k.wait_for("the note in .trash", 3.0, |_| c.vault.join(".trash/Elsewhere.md").exists());
+    let in_browser =
+        |k: &FakeKitty| k.lines()[23..].iter().any(|l| l.chars().take(60).collect::<String>().contains("Elsewhere"));
+    k.wait_for("it to leave the browser", 3.0, |k| !in_browser(k));
+}
+
+#[test]
+fn vim_mode_edits_saves_and_switches_panes() {
+    let c = ctx();
+    let settings = c.config.join("lethyn/lethyn.yml");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(&settings, "editor:\n  vim: true\n").unwrap();
+    let mut k = c.run();
+    k.wait_text("NORMAL", 5.0);
+    assert!(String::from_utf8_lossy(&k.raw()).contains("\x1b[2 q")); // a block cursor
+    k.type_text("dd"); // the cursor starts on the line after the title: "See [[Other]]."
+    k.type_text("ggOTop");
+    k.key(&["esc"]);
+    k.wait_text("NORMAL", 3.0);
+    k.type_text(":w");
+    k.key(&["enter"]);
+    let home = c.vault.join("Home.md");
+    k.wait_for("the save", 3.0, |_| read(&home) == "Top\n# Home\n\n");
+    k.key(&["ctrl+w"]);
+    k.type_text("h");
+    k.wait_text("FILES", 3.0);
+    k.key(&["ctrl+w"]);
+    k.type_text("l");
+    k.wait_for("back in the editor", 3.0, |k| k.status().contains("NORMAL"));
 }

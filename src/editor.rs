@@ -195,7 +195,7 @@ impl Document {
         self.move_to_keep(p, select, false);
     }
 
-    fn move_to_keep(&mut self, p: Pos, select: bool, keep_goal: bool) {
+    pub fn move_to_keep(&mut self, p: Pos, select: bool, keep_goal: bool) {
         if select {
             if self.anchor.is_none() {
                 self.anchor = Some(self.cur);

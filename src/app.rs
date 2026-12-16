@@ -4,7 +4,7 @@
 //! animates the change. Clicking a node opens the note; the open note and the link under the
 //! cursor are highlighted in the graph.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -15,10 +15,11 @@ use crate::export::{Recorder, export_dir, flatten, save_png, stamp_path};
 use crate::files::FileTree;
 use crate::graph::{GraphView, is_unresolved};
 use crate::kitty::{Event, KittyCanvas, Mouse, osc52_copy};
-use crate::pane::{Action, Choice, Copied, EditorPane};
+use crate::pane::{Action, Choice, Copied, EditorPane, Out, PromptKind};
 use crate::screen::{Style, Surface};
 use crate::theme::Theme;
-use crate::vault::{UNRESOLVED, Vault};
+use crate::vault::{UNRESOLVED, Vault, note_name};
+use crate::vim;
 
 /// s after the last keystroke before links are re-read
 pub const LINK_SYNC_DELAY: f64 = 0.25;
@@ -27,6 +28,18 @@ const MIN_GRAPH_COLS: i32 = 16;
 const MIN_EDITOR_COLS: i32 = 30;
 const MIN_GRAPH_ROWS: i32 = 4;
 const MIN_FILES_ROWS: i32 = 4;
+/// s: holding Esc this long shows the cheatsheet
+pub const HOLD: f64 = 0.4;
+/// s: without key release events, a held Esc shows up as repeats at least this close together
+const REPEAT_GAP: f64 = 0.15;
+
+/// The cheatsheet: hidden, shown while Esc is held, or open until a key (F1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sheet {
+    Closed,
+    Held,
+    Open,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
@@ -63,6 +76,15 @@ fn strerror(e: &std::io::Error) -> String {
     match s.find(" (os error") {
         Some(i) => s[..i].to_string(),
         None => s,
+    }
+}
+
+fn renamed(new: &str, updated: usize) -> String {
+    let notes = if updated == 1 { "note" } else { "notes" };
+    if updated > 0 {
+        format!("Renamed to “{new}” · links updated in {updated} {notes}")
+    } else {
+        format!("Renamed to “{new}”")
     }
 }
 
@@ -110,11 +132,24 @@ pub struct App {
     pub save_due: Option<f64>,
     pub scan_due: f64,
     seen_version: Option<u64>,
+    pub sheet: Sheet,
+    /// the terminal reports key release (Esc can be held); otherwise repeats are watched
+    pub key_events: bool,
+    /// when Esc went down, while it is held and not yet acted on
+    esc_down: Option<f64>,
+    /// without release events: the last Esc and how many came in a quick run
+    last_esc: f64,
+    esc_run: u32,
+    /// vim's ctrl+w was pressed outside the editor; the next key picks a pane
+    pane_prefix: bool,
+    /// draws the cheatsheet (fonts and glyphs cached between showings)
+    sheet_renderer: crate::render::Renderer,
 }
 
 impl App {
     pub fn new(mut vault: Vault, start: Option<&str>, export_to: Option<&Path>, cfg: Config) -> App {
         let theme = Arc::new(cfg.theme.clone());
+        let sheet_renderer = crate::render::Renderer::new(theme.clone());
         let now = clock::now();
         let mut graph = GraphView::new(1, 1, 1.0, theme.clone());
         (graph.show_labels, graph.color_groups) = (cfg.labels, cfg.color_folders);
@@ -124,7 +159,7 @@ impl App {
         let (exported_tx, exported_rx) = channel();
         let mut app = App {
             export_dir: export_dir(export_to.or(cfg.export_dir.as_deref())),
-            pane: EditorPane::new(theme.clone(), cfg.max_width),
+            pane: EditorPane::new(theme.clone(), cfg.max_width, cfg.vim),
             files: FileTree::default(),
             theme,
             config: cfg,
@@ -151,6 +186,13 @@ impl App {
             save_due: None,
             scan_due: now + RESCAN_EVERY,
             seen_version: None,
+            sheet: Sheet::Closed,
+            key_events: false,
+            esc_down: None,
+            last_esc: -1.0,
+            esc_run: 0,
+            pane_prefix: false,
+            sheet_renderer,
         };
         app.resync(None);
         let start = match start {
@@ -374,6 +416,12 @@ impl App {
         }
     }
 
+    /// The cheatsheet as an image the size of the window (`w` x `h` pixels).
+    pub fn sheet_image(&mut self, w: u32, h: u32, dpr: f64) -> Vec<u8> {
+        let vim = self.pane.vim.is_some();
+        crate::cheatsheet::render(&mut self.sheet_renderer, &self.theme, w, h, dpr, vim, self.sheet == Sheet::Held)
+    }
+
     /// Render the graph and return the escape sequences that show it (recording the frame).
     pub fn graph_frame(&mut self, canvas: &mut KittyCanvas) -> Vec<u8> {
         let (w, h) = (self.graph.w, self.graph.h);
@@ -399,6 +447,60 @@ impl App {
     }
 
     // --- input ---------------------------------------------------------------------------
+    /// A key, repeat, release or paste from the terminal. Returns false to quit.
+    ///
+    /// Esc is held back until it is released: a tap does what Esc does, holding it shows the
+    /// cheatsheet until it is let go. Another key while Esc is down counts the Esc as a tap.
+    pub fn on_event(&mut self, ev: &Event) -> bool {
+        let now = clock::now();
+        match ev {
+            Event::Release(k) if k == "esc" => {
+                if self.esc_down.take().is_some() {
+                    if self.sheet == Sheet::Held {
+                        self.sheet = Sheet::Closed;
+                    } else {
+                        return self.on_key(&Event::Key("esc".into()));
+                    }
+                }
+                true
+            }
+            Event::Release(_) => true,
+            Event::Repeat(k) if k == "esc" => true,
+            Event::Repeat(k) => self.on_event(&Event::Key(k.clone())),
+            Event::Key(k) if k == "esc" => {
+                if self.sheet == Sheet::Open {
+                    self.sheet = Sheet::Closed;
+                    return true;
+                }
+                if self.key_events {
+                    self.esc_down = Some(now);
+                    return true;
+                }
+                // No release events: a held Esc arrives as a quick run of Escs.
+                self.esc_run = if now - self.last_esc < REPEAT_GAP { self.esc_run + 1 } else { 1 };
+                self.last_esc = now;
+                if self.esc_run >= 3 {
+                    self.sheet = Sheet::Held;
+                    return true;
+                }
+                if self.sheet == Sheet::Held {
+                    return true;
+                }
+                self.on_key(ev)
+            }
+            _ => {
+                if self.esc_down.take().is_some() && self.sheet != Sheet::Held {
+                    self.on_key(&Event::Key("esc".into())); // Esc tapped, then this key before Esc came up
+                }
+                if self.sheet != Sheet::Closed {
+                    self.sheet = Sheet::Closed; // any key closes the sheet
+                    return true;
+                }
+                self.on_key(ev)
+            }
+        }
+    }
+
     /// Returns false to quit.
     pub fn on_key(&mut self, ev: &Event) -> bool {
         let key = match ev {
@@ -408,6 +510,12 @@ impl App {
         if key == "ctrl+q" {
             return false;
         }
+        if self.pane.prompt.is_some() {
+            if let Some((kind, input)) = self.pane.prompt_key(ev) {
+                self.answer(kind, &input);
+            }
+            return true;
+        }
         if self.pane.switcher.is_some() {
             match self.pane.switcher_key(&self.vault, ev) {
                 Some(Choice::Open(nid)) => self.open(&nid, true),
@@ -416,16 +524,31 @@ impl App {
             }
             return true;
         }
-        if self.pane.help {
-            self.pane.help = false; // any key just closes the help
+        if self.pane_prefix {
+            self.pane_prefix = false;
+            if let Some(c) = key.chars().next().filter(|_| key.len() == 1) {
+                self.switch_pane(c);
+            }
             return true;
         }
         match key {
+            // In vim's normal mode ctrl+o is "jump back", as in vim.
+            "ctrl+o" if self.focus == Focus::Editor && self.pane.vim_command_mode() => self.go(-1),
             "ctrl+p" | "ctrl+o" | "ctrl+n" => {
                 self.set_focus(Focus::Editor);
                 self.pane.open_switcher(&self.vault, key == "ctrl+n");
             }
-            "f1" | "ctrl+/" | "ctrl+?" => self.pane.help = true,
+            "f1" | "ctrl+/" | "ctrl+?" => self.sheet = Sheet::Open,
+            "f2" => {
+                if let Some(note) = self.pane.note.clone() {
+                    let title = format!("Rename “{}”", note_name(&note));
+                    self.pane.open_prompt(
+                        PromptKind::Rename { folder: false, key: note.clone() },
+                        &title,
+                        note_name(&note),
+                    );
+                }
+            }
             "ctrl+g" => self.set_focus(if self.focus == Focus::Graph { Focus::Editor } else { Focus::Graph }),
             "ctrl+e" | "ctrl+shift+e" => {
                 self.set_focus(if self.focus == Focus::Files { Focus::Editor } else { Focus::Files })
@@ -447,21 +570,199 @@ impl App {
                 self.follow(target);
             }
             _ => {
-                if let Some(copied) = self.pane.on_key(&self.vault, ev) {
-                    self.clipboard_out.extend(osc52_copy(&self.pane.clipboard));
-                    // ctrl+c quits in most terminal apps; say what happened instead
-                    self.pane.flash(match copied {
-                        Copied::Selection => "Copied",
-                        Copied::Line => "Copied the line · ctrl+q quits",
-                    });
+                for out in self.pane.on_key(&self.vault, ev) {
+                    match out {
+                        Out::Copied(copied) => {
+                            self.clipboard_out.extend(osc52_copy(&self.pane.clipboard));
+                            // ctrl+c quits in most terminal apps; say what happened instead
+                            self.pane.flash(match copied {
+                                Copied::Selection => "Copied",
+                                Copied::Line => "Copied the line · ctrl+q quits",
+                            });
+                        }
+                        Out::Vim(action) => {
+                            if !self.vim_action(action) {
+                                return false;
+                            }
+                        }
+                    }
                 }
             }
         }
         true
     }
 
+    /// Carry out what a vim key asked for. Returns false to quit.
+    fn vim_action(&mut self, action: vim::Action) -> bool {
+        match action {
+            vim::Action::Save => {
+                self.save();
+                self.pane.flash("Saved");
+            }
+            vim::Action::Quit | vim::Action::SaveQuit => return false, // quitting always saves
+            vim::Action::Open(name) => match self.vault.resolve(&name) {
+                Some(nid) => self.open(&nid, true),
+                None => self.create(&name),
+            },
+            vim::Action::Rename(name) => {
+                if let Some(note) = self.pane.note.clone() {
+                    self.answer(PromptKind::Rename { folder: false, key: note }, &name);
+                    if let Some(p) = self.pane.prompt.take() {
+                        self.pane.flash(&p.error); // :rename has no box to show an error in
+                    }
+                }
+            }
+            vim::Action::Follow => {
+                let target = self.pane.link_under_cursor();
+                self.follow(target);
+            }
+            vim::Action::Back => self.go(-1),
+            vim::Action::Forward => self.go(1),
+            vim::Action::Pane(c) => self.switch_pane(c),
+            vim::Action::Yanked => self.clipboard_out.extend(osc52_copy(&self.pane.clipboard)),
+            vim::Action::Scroll(_) | vim::Action::Message(_) => {}
+        }
+        true
+    }
+
+    /// ctrl+w h j k l: the pane in that direction (files are left and below the graph).
+    fn switch_pane(&mut self, dir: char) {
+        let to = match (self.focus, dir) {
+            (_, 'l') => Focus::Editor,
+            (Focus::Editor, 'h') | (Focus::Graph, 'j') => Focus::Files,
+            (Focus::Files, 'k') => Focus::Graph,
+            (Focus::Editor, 'w') => Focus::Files,
+            (Focus::Files, 'w') => Focus::Graph,
+            (Focus::Graph, 'w') => Focus::Editor,
+            (f, _) => f,
+        };
+        self.set_focus(to);
+    }
+
+    // --- notes and folders ---------------------------------------------------------------
+    /// Ask for a name (or a yes/no) for a file operation on the file browser's selection.
+    fn ask(&mut self, op: char) {
+        let folder = self.files.target_folder();
+        let place = if folder.is_empty() { "the vault".to_string() } else { format!("“{folder}”") };
+        match (op, self.files.selected()) {
+            ('a', _) => self.pane.open_prompt(PromptKind::NewNote(folder), &format!("New note in {place}"), ""),
+            ('A', _) => self.pane.open_prompt(PromptKind::NewFolder(folder), &format!("New folder in {place}"), ""),
+            ('r', Some((is_folder, key))) => {
+                let title = format!("Rename “{}”", note_name(&key));
+                self.pane.open_prompt(
+                    PromptKind::Rename { folder: is_folder, key: key.clone() },
+                    &title,
+                    note_name(&key),
+                );
+            }
+            ('d', Some((is_folder, key))) => {
+                let what = if is_folder { "folder" } else { "note" };
+                let title = format!("Move the {what} “{}” to .trash?", note_name(&key));
+                self.pane.open_prompt(PromptKind::Trash { folder: is_folder, key }, &title, "");
+            }
+            _ => {}
+        }
+    }
+
+    /// The answer to a prompt. On success the prompt closes; on failure it shows why.
+    fn answer(&mut self, kind: PromptKind, input: &str) {
+        self.save(); // file operations work on what is on disk
+        let result: std::io::Result<String> = match kind {
+            PromptKind::NewNote(folder) => self.vault.create_at(&folder, input).map(|nid| {
+                self.resync(self.pane.note.clone().as_deref());
+                self.set_focus(Focus::Editor);
+                self.open(&nid, true);
+                format!("Created “{nid}”")
+            }),
+            PromptKind::NewFolder(parent) => {
+                let path = if input.contains('/') || parent.is_empty() {
+                    input.to_string()
+                } else {
+                    format!("{parent}/{input}")
+                };
+                self.vault.create_folder(&path).map(|id| {
+                    self.files.select(&self.vault, true, &id);
+                    format!("Created the folder “{id}”")
+                })
+            }
+            PromptKind::Rename { folder: false, key } => self.vault.rename_note(&key, input).map(|(new, updated)| {
+                self.moved(&HashMap::from([(key.clone(), new.clone())]));
+                self.files.select(&self.vault, false, &new);
+                renamed(&new, updated)
+            }),
+            PromptKind::Rename { folder: true, key } => {
+                self.vault.rename_folder(&key, input).map(|(new, moved, updated)| {
+                    self.files.rename_folder(&key, &new);
+                    self.moved(&moved);
+                    self.files.select(&self.vault, true, &new);
+                    renamed(&new, updated)
+                })
+            }
+            PromptKind::Trash { folder, key } => self.vault.trash(&key, folder).map(|gone| {
+                if self.pane.note.as_ref().is_some_and(|n| gone.contains(n)) {
+                    self.pane.note = None;
+                    self.history.retain(|h| !gone.contains(h));
+                    self.hist_i = self.history.len().saturating_sub(1);
+                    let next = self.history.last().cloned().or_else(|| self.vault.notes.keys().next().cloned());
+                    match next {
+                        Some(nid) => self.open(&nid, false),
+                        None => {
+                            let _ = self.vault.save("Welcome", "# Welcome\n");
+                            self.open("Welcome", true);
+                        }
+                    }
+                }
+                self.resync(self.pane.note.clone().as_deref());
+                self.refresh_meta();
+                format!("Moved “{}” to .trash", note_name(&key))
+            }),
+        };
+        match result {
+            Ok(msg) => {
+                self.pane.prompt = None;
+                self.pane.flash(&msg);
+            }
+            Err(e) => {
+                if let Some(p) = self.pane.prompt.as_mut() {
+                    p.error = strerror(&e);
+                } else {
+                    self.pane.flash(&strerror(&e));
+                }
+            }
+        }
+    }
+
+    /// Notes moved (old id -> new id): follow them in the graph, the history and the editor.
+    fn moved(&mut self, moved: &HashMap<String, String>) {
+        for (old, new) in moved {
+            self.graph.rename_key(old, new);
+            for h in self.history.iter_mut().filter(|h| *h == old) {
+                *h = new.clone();
+            }
+            if self.pane.note.as_ref() == Some(old) {
+                self.pane.note = Some(new.clone());
+                self.graph.set_active(Some(new));
+            }
+        }
+        // The open note's own links may have been rewritten on disk.
+        if let Some(note) = self.pane.note.clone()
+            && let Some(text) = self.vault.notes.get(&note).map(|n| n.text.clone())
+            && text != self.pane.doc.text()
+        {
+            self.pane.doc.set_text(&text);
+            self.pane.saved_text = text;
+            self.seen_version = Some(self.pane.doc.version);
+        }
+        self.resync(self.pane.note.clone().as_deref());
+        self.refresh_meta();
+    }
+
     fn graph_key(&mut self, ev: &Event) {
         let Event::Key(key) = ev else { return };
+        if key == "ctrl+w" && self.pane.vim.is_some() {
+            self.pane_prefix = true;
+            return;
+        }
         match key.as_str() {
             "esc" | "tab" | "i" => self.set_focus(Focus::Editor),
             "enter" if self.graph.hover.is_some() => {
@@ -482,6 +783,18 @@ impl App {
         let Event::Key(key) = ev else { return };
         if key == "esc" || key == "tab" {
             return self.set_focus(Focus::Editor);
+        }
+        if key == "ctrl+w" && self.pane.vim.is_some() {
+            self.pane_prefix = true;
+            return;
+        }
+        if matches!(key.as_str(), "a" | "A" | "r" | "d" | "f2" | "delete") {
+            let op = match key.as_str() {
+                "f2" => 'r',
+                "delete" => 'd',
+                k => k.chars().next().unwrap(),
+            };
+            return self.ask(op);
         }
         if let Some(nid) = self.files.on_key(&self.vault, key) {
             self.open(&nid, true);
@@ -526,6 +839,12 @@ impl App {
             return;
         }
         let click = m.press && !m.motion && m.button == 0 && m.wheel == 0;
+        if self.sheet != Sheet::Closed {
+            if m.press && !m.motion {
+                self.sheet = Sheet::Closed; // a click closes the sheet, and does nothing else
+            }
+            return;
+        }
         if m.press && !m.motion && (m.button == 8 || m.button == 9) {
             // mouse back / forward buttons
             return self.go(if m.button == 8 { -1 } else { 1 });
@@ -630,6 +949,15 @@ impl App {
     pub fn tick(&mut self) {
         self.now = clock::now();
         let now = self.now;
+        if let Some(t) = self.esc_down
+            && now - t >= HOLD
+            && self.sheet == Sheet::Closed
+        {
+            self.sheet = Sheet::Held;
+        }
+        if !self.key_events && self.sheet == Sheet::Held && now - self.last_esc > REPEAT_GAP * 2.0 {
+            self.sheet = Sheet::Closed; // the Esc repeats stopped: it was let go
+        }
         self.collect_exports();
         self.pane.recording = self.recorder.as_ref().map(Recorder::elapsed);
         if Some(self.pane.doc.version) != self.seen_version {
@@ -658,6 +986,12 @@ impl App {
         }
         if self.encoding > 0 || self.recorder.is_some() {
             due.push(self.now + 0.25); // REC timer, encoder results
+        }
+        if let Some(t) = self.esc_down {
+            due.push(t + HOLD);
+        }
+        if !self.key_events && self.sheet == Sheet::Held {
+            due.push(self.last_esc + REPEAT_GAP * 2.0 + 0.01);
         }
         let next = due.into_iter().filter(|&t| t > self.now).fold(f64::INFINITY, f64::min);
         let next = if next.is_finite() { next } else { self.now + RESCAN_EVERY };
@@ -831,12 +1165,198 @@ mod tests {
         app.draw_text();
     }
 
+    fn ev(app: &mut App, k: &str) -> bool {
+        app.on_event(&Event::Key(k.into()))
+    }
+
+    fn release(app: &mut App, k: &str) {
+        app.on_event(&Event::Release(k.into()));
+    }
+
+    #[test]
+    fn holding_esc_shows_the_sheet_until_it_is_let_go() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = make_app(d.path(), &[("Home", "")]);
+        app.key_events = true;
+        app.set_focus(Focus::Graph);
+        ev(&mut app, "esc");
+        app.tick();
+        assert_eq!(app.sheet, Sheet::Closed); // not yet held long enough
+        app.esc_down = Some(clock::now() - HOLD - 0.01);
+        app.tick();
+        assert_eq!(app.sheet, Sheet::Held);
+        app.on_event(&Event::Repeat("esc".into())); // the key repeating changes nothing
+        assert_eq!(app.sheet, Sheet::Held);
+        release(&mut app, "esc");
+        assert_eq!(app.sheet, Sheet::Closed);
+        assert_eq!(app.focus, Focus::Graph); // a hold is not a tap: Esc did nothing else
+        ev(&mut app, "esc");
+        release(&mut app, "esc"); // a tap
+        assert_eq!((app.sheet, app.focus), (Sheet::Closed, Focus::Editor));
+    }
+
+    #[test]
+    fn a_key_while_esc_is_down_counts_esc_as_a_tap() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = make_app(d.path(), &[("Home", "")]);
+        app.key_events = true;
+        app.set_focus(Focus::Files);
+        ev(&mut app, "esc");
+        ev(&mut app, "x"); // pressed before Esc came up
+        release(&mut app, "esc");
+        assert_eq!(app.focus, Focus::Editor);
+        assert_eq!(app.pane.doc.text(), "x");
+    }
+
+    #[test]
+    fn without_release_events_a_run_of_escs_is_a_hold() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = make_app(d.path(), &[("Home", "")]);
+        app.set_focus(Focus::Graph);
+        ev(&mut app, "esc"); // the first one acts at once
+        assert_eq!(app.focus, Focus::Editor);
+        ev(&mut app, "esc");
+        ev(&mut app, "esc"); // key repeat: held
+        assert_eq!(app.sheet, Sheet::Held);
+        app.tick();
+        assert_eq!(app.sheet, Sheet::Held);
+        app.last_esc -= 1.0; // the repeats stopped
+        app.tick();
+        assert_eq!(app.sheet, Sheet::Closed);
+    }
+
+    fn answer(app: &mut App, text: &str) {
+        for c in text.chars() {
+            ev(app, &c.to_string());
+        }
+        ev(app, "enter");
+    }
+
+    fn select(app: &mut App, folder: bool, key: &str) {
+        app.files.sel = app.files.rows.iter().position(|r| r.folder == folder && r.key == key).unwrap();
+    }
+
+    #[test]
+    fn new_folder_new_note_rename_and_trash_from_the_file_browser() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = make_app(d.path(), &[("Home", "See [[Idea]]"), ("Notes/Idea", "# Idea")]);
+        ev(&mut app, "ctrl+e");
+        select(&mut app, true, "Notes");
+        ev(&mut app, "A");
+        assert!(app.pane.prompt.as_ref().unwrap().title.contains("New folder in “Notes”"));
+        answer(&mut app, "Drafts");
+        assert!(d.path().join("Notes/Drafts").is_dir());
+        assert!(app.files.rows.iter().any(|r| r.folder && r.key == "Notes/Drafts")); // shown while empty
+        ev(&mut app, "a"); // the new folder is selected: the note goes in it
+        answer(&mut app, "First");
+        assert_eq!(app.pane.note.as_deref(), Some("Notes/Drafts/First"));
+        assert_eq!(app.focus, Focus::Editor);
+
+        ev(&mut app, "ctrl+e");
+        select(&mut app, false, "Notes/Idea");
+        ev(&mut app, "r");
+        assert_eq!(app.pane.prompt.as_ref().unwrap().input, "Idea");
+        ev(&mut app, "ctrl+u");
+        answer(&mut app, "First"); // Notes/Drafts/First exists too, but Notes/First is free
+        assert!(app.pane.prompt.is_none(), "{:?}", app.pane.prompt.as_ref().map(|p| &p.error));
+        // Two notes are named First; the shorter path wins, as in Obsidian, so [[First]] is this one.
+        assert_eq!(std::fs::read_to_string(d.path().join("Home.md")).unwrap(), "See [[First]]");
+        assert!(app.pane.message.contains("links updated in 1 note"));
+
+        select(&mut app, true, "Notes");
+        ev(&mut app, "r");
+        ev(&mut app, "ctrl+u");
+        answer(&mut app, "Ideas");
+        assert!(d.path().join("Ideas/First.md").exists() && d.path().join("Ideas/Drafts/First.md").exists());
+        assert_eq!(app.vault.resolve("First").as_deref(), Some("Ideas/First")); // the link still finds it
+        assert!(app.files.expanded.contains("Ideas"));
+
+        select(&mut app, false, "Ideas/First");
+        ev(&mut app, "d");
+        ev(&mut app, "n"); // keep it
+        assert!(app.pane.prompt.is_none() && d.path().join("Ideas/First.md").exists());
+        ev(&mut app, "d");
+        ev(&mut app, "y");
+        assert!(d.path().join(".trash/First.md").exists());
+        assert!(!app.vault.notes.contains_key("Ideas/First"));
+    }
+
+    #[test]
+    fn a_name_that_is_taken_keeps_the_prompt_open_with_the_reason() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = make_app(d.path(), &[("Home", ""), ("Other", "")]);
+        ev(&mut app, "f2");
+        ev(&mut app, "ctrl+u");
+        answer(&mut app, "other");
+        let p = app.pane.prompt.as_ref().expect("still open");
+        assert!(p.error.contains("already exists"), "{}", p.error);
+        ev(&mut app, "esc");
+        assert!(app.pane.prompt.is_none());
+        assert!(d.path().join("Home.md").exists());
+    }
+
+    #[test]
+    fn f2_renames_the_open_note_and_its_node_stays() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = make_app(d.path(), &[("Home", "[[Other]]"), ("Other", "back to [[Home]]")]);
+        let i = app.graph.index["Home"];
+        ev(&mut app, "f2");
+        ev(&mut app, "ctrl+u");
+        answer(&mut app, "Start");
+        assert_eq!(app.pane.note.as_deref(), Some("Start"));
+        assert_eq!(app.vault.notes["Other"].text, "back to [[Start]]");
+        assert_eq!(app.graph.index["Start"], i); // same node, no fade out and in
+        assert!(app.graph.dying.is_empty());
+    }
+
+    #[test]
+    fn vim_mode_commands_reach_the_app() {
+        let d = tempfile::tempdir().unwrap();
+        for (name, text) in [("Home", "see [[Other]]"), ("Other", "")] {
+            std::fs::write(d.path().join(format!("{name}.md")), text).unwrap();
+        }
+        let cfg = Config { vim: true, ..Config::default() };
+        let mut app = App::new(Vault::new(d.path()), Some("Home"), None, cfg);
+        app.layout(140, 40);
+        for k in ["A", "!", "esc", ":", "w", "enter"] {
+            ev(&mut app, k);
+        }
+        assert_eq!(std::fs::read_to_string(d.path().join("Home.md")).unwrap(), "see [[Other]]!");
+        for k in ["0", "f", "O", "g", "f"] {
+            ev(&mut app, k);
+        }
+        assert_eq!(app.pane.note.as_deref(), Some("Other"));
+        ev(&mut app, "ctrl+o");
+        assert_eq!(app.pane.note.as_deref(), Some("Home"));
+        for k in ["ctrl+w", "h"] {
+            ev(&mut app, k);
+        }
+        assert_eq!(app.focus, Focus::Files);
+        for k in ["ctrl+w", "k"] {
+            ev(&mut app, k);
+        }
+        assert_eq!(app.focus, Focus::Graph);
+        for k in ["ctrl+w", "l"] {
+            ev(&mut app, k);
+        }
+        assert_eq!(app.focus, Focus::Editor);
+        for k in [":", "e", " ", "N", "e", "w", "enter"] {
+            ev(&mut app, k);
+        }
+        assert_eq!(app.pane.note.as_deref(), Some("New"));
+        for k in [":", "q", "enter"] {
+            assert_eq!(ev(&mut app, k), k != "enter");
+        }
+    }
+
     #[test]
     fn usability_details() {
         let d = tempfile::tempdir().unwrap();
         let mut app = make_app(d.path(), &[("Home", "[[Other]]")]);
-        keys(&mut app, &["f1", "a"]); // closes help without typing
-        assert!(!app.pane.help && !app.pane.doc.text().contains('a'));
+        app.on_event(&Event::Key("f1".into()));
+        assert_eq!(app.sheet, Sheet::Open);
+        app.on_event(&Event::Key("a".into())); // closes the sheet without typing
+        assert!(app.sheet == Sheet::Closed && !app.pane.doc.text().contains('a'));
         key(&mut app, "ctrl+c");
         assert!(app.pane.message.contains("ctrl+q"));
         keys(&mut app, &["ctrl+n", "H", "o", "m", "e", "enter"]); // create is the default even if names are close

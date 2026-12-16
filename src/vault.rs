@@ -6,6 +6,7 @@
 //! "unresolved" and still show up in the graph, like Obsidian's grey ghost nodes.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -84,7 +85,94 @@ pub type Edges = BTreeSet<(String, String)>;
 pub struct Vault {
     pub root: PathBuf,
     pub notes: IndexMap<String, Note>,
+    /// every folder, empty or not ("Movies", "Movies/Old")
+    pub folders: BTreeSet<String>,
     by_name: HashMap<String, Vec<String>>,
+}
+
+/// Lower-cased note name -> the notes with that name, shortest path first.
+type NameIndex = HashMap<String, Vec<String>>;
+
+/// The note a link target points to in `by_name`, or None when it is unresolved.
+fn resolve_in(by_name: &NameIndex, target: &str) -> Option<String> {
+    let t = target.trim();
+    let t = t.strip_suffix(".md").unwrap_or(t).to_lowercase();
+    if !t.contains('/') {
+        return by_name.get(&t).and_then(|hits| hits.first().cloned());
+    }
+    let name = note_name(&t);
+    by_name
+        .get(name)?
+        .iter()
+        .find(|nid| {
+            let low = nid.to_lowercase();
+            low == t || low.ends_with(&format!("/{t}"))
+        })
+        .cloned()
+}
+
+/// A typed path ("Ideas/New one") as a safe note or folder id, or None when nothing is left.
+pub fn clean_path(input: &str) -> Option<String> {
+    let parts: Vec<String> =
+        input.split('/').filter(|p| !p.trim().trim_matches('.').is_empty()).map(safe_name).collect();
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// The parent folder of a note or folder id ("" at the top level).
+pub fn parent_of(id: &str) -> &str {
+    id.rsplit_once('/').map_or("", |(p, _)| p)
+}
+
+fn join_id(folder: &str, name: &str) -> String {
+    if folder.is_empty() { name.to_string() } else { format!("{folder}/{name}") }
+}
+
+/// Byte ranges of fenced code blocks and inline code, where links are not links.
+fn code_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = FENCE.find_iter(text).flatten().map(|m| (m.start(), m.end())).collect();
+    out.extend(INLINE_CODE.find_iter(text).map(|m| (m.start(), m.end())));
+    out
+}
+
+const PATH_CHARS: &percent_encoding::AsciiSet =
+    &percent_encoding::CONTROLS.add(b' ').add(b'(').add(b')').add(b'%').add(b'<').add(b'>');
+
+/// `text` with every link to a moved note pointing at its new id. `old` resolves links as they
+/// were before the move; `vault` (after the move) decides whether a bare name is still unique.
+fn rewrite_links(text: &str, old: &NameIndex, moved: &HashMap<String, String>, vault: &Vault) -> String {
+    let code = code_ranges(text);
+    let in_code = |i: usize| code.iter().any(|&(a, b)| a <= i && i < b);
+    let mut edits: Vec<(usize, usize, String)> = vec![];
+    for c in WIKILINK.captures_iter(text) {
+        let g = c.get(1).unwrap();
+        let raw = g.as_str();
+        let target = raw.trim();
+        if target.is_empty() || in_code(g.start()) {
+            continue;
+        }
+        let Some(new) = resolve_in(old, target).and_then(|id| moved.get(&id)) else { continue };
+        let name = note_name(new);
+        let replacement =
+            if target.contains('/') || vault.resolve(name).as_ref() != Some(new) { new.clone() } else { name.into() };
+        let start = g.start() + (raw.len() - raw.trim_start().len());
+        edits.push((start, start + target.len(), replacement));
+    }
+    for c in MDLINK.captures_iter(text) {
+        let g = c.get(1).unwrap();
+        if g.as_str().contains("://") || in_code(g.start()) {
+            continue;
+        }
+        let path = unquote(g.as_str());
+        let Some(new) = resolve_in(old, &path[..path.len() - 3]).and_then(|id| moved.get(&id)) else { continue };
+        let encoded = percent_encoding::utf8_percent_encode(&format!("{new}.md"), PATH_CHARS).to_string();
+        edits.push((g.start(), g.end(), encoded));
+    }
+    edits.sort();
+    let mut out = text.to_string();
+    for (a, b, r) in edits.into_iter().rev() {
+        out.replace_range(a..b, &r);
+    }
+    out
 }
 
 fn mtime(meta: &std::fs::Metadata) -> f64 {
@@ -95,7 +183,7 @@ impl Vault {
     pub fn new(root: &Path) -> Vault {
         let root = crate::config::expand_user(root);
         let root = std::fs::canonicalize(&root).unwrap_or(root);
-        let mut v = Vault { root, notes: IndexMap::new(), by_name: HashMap::new() };
+        let mut v = Vault { root, notes: IndexMap::new(), folders: BTreeSet::new(), by_name: HashMap::new() };
         v.scan();
         v
     }
@@ -105,8 +193,15 @@ impl Vault {
         self.root.join(format!("{note_id}.md"))
     }
 
-    fn walk(&self) -> IndexMap<String, f64> {
+    fn rel(&self, path: &Path) -> Option<String> {
+        let rel = path.strip_prefix(&self.root).ok()?;
+        Some(rel.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"))
+    }
+
+    /// Notes (id -> mtime) and folders on disk.
+    fn walk(&self) -> (IndexMap<String, f64>, BTreeSet<String>) {
         let mut found = IndexMap::new();
+        let mut folders = BTreeSet::new();
         let mut stack = vec![self.root.clone()];
         while let Some(dir) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else { continue };
@@ -118,23 +213,24 @@ impl Vault {
                 }
                 let path = e.path();
                 if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    folders.extend(self.rel(&path));
                     stack.push(path);
                 } else if name.ends_with(".md")
                     && let Ok(meta) = std::fs::metadata(&path)
                     && meta.is_file()
-                    && let Ok(rel) = path.strip_prefix(&self.root)
+                    && let Some(rel) = self.rel(&path)
                 {
-                    let rel = rel.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
                     found.insert(rel[..rel.len() - 3].to_string(), mtime(&meta));
                 }
             }
         }
-        found
+        (found, folders)
     }
 
     /// Sync with the disk. Returns ids of notes that were added, removed or changed.
     pub fn scan(&mut self) -> HashSet<String> {
-        let found = self.walk();
+        let (found, folders) = self.walk();
+        self.folders = folders;
         let mut changed: HashSet<String> = self.notes.keys().filter(|k| !found.contains_key(*k)).cloned().collect();
         for nid in &changed {
             self.notes.shift_remove(nid);
@@ -211,20 +307,169 @@ impl Vault {
 
     /// The note a link target points to, or None when it is unresolved.
     pub fn resolve(&self, target: &str) -> Option<String> {
-        let t = target.trim();
-        let t = t.strip_suffix(".md").unwrap_or(t).to_lowercase();
-        if !t.contains('/') {
-            return self.by_name.get(&t).and_then(|hits| hits.first().cloned());
+        resolve_in(&self.by_name, target)
+    }
+
+    // --- files and folders -----------------------------------------------------------------
+    fn add_folders_of(&mut self, id: &str) {
+        let mut folder = parent_of(id);
+        while !folder.is_empty() {
+            self.folders.insert(folder.to_string());
+            folder = parent_of(folder);
         }
-        let name = note_name(&t);
-        self.by_name
-            .get(name)?
+    }
+
+    fn taken(&self, id: &str, except: &str) -> bool {
+        // case-insensitively: on macOS "Idea" and "idea" are the same file
+        let low = id.to_lowercase();
+        self.notes.keys().any(|k| k != except && k.to_lowercase() == low)
+            || self.folders.iter().any(|f| f != except && f.to_lowercase() == low)
+    }
+
+    /// Create a folder (typed as a path, relative to the vault). Returns its id.
+    pub fn create_folder(&mut self, path: &str) -> std::io::Result<String> {
+        let id = clean_path(path).ok_or_else(|| Error::new(ErrorKind::InvalidInput, "type a name"))?;
+        if self.folders.contains(&id) || self.root.join(&id).exists() {
+            return Err(Error::new(ErrorKind::AlreadyExists, format!("“{id}” already exists")));
+        }
+        std::fs::create_dir_all(self.root.join(&id))?;
+        self.add_folders_of(&format!("{id}/x"));
+        Ok(id)
+    }
+
+    /// Create a note at a typed path (in `folder` unless the path has its own folders).
+    pub fn create_at(&mut self, folder: &str, input: &str) -> std::io::Result<String> {
+        let path = clean_path(input).ok_or_else(|| Error::new(ErrorKind::InvalidInput, "type a name"))?;
+        let id = if input.contains('/') { path } else { join_id(folder, &path) };
+        if self.taken(&id, "") || self.path(&id).exists() {
+            return Err(Error::new(ErrorKind::AlreadyExists, format!("“{id}” already exists")));
+        }
+        self.save(&id, "")?;
+        self.add_folders_of(&id);
+        Ok(id)
+    }
+
+    /// Point every link to a moved note at its new id, saving the notes that change.
+    /// Returns how many notes were rewritten.
+    fn rewrite_all(&mut self, old: &NameIndex, moved: &HashMap<String, String>) -> std::io::Result<usize> {
+        let changes: Vec<(String, String)> = self
+            .notes
             .iter()
-            .find(|nid| {
-                let low = nid.to_lowercase();
-                low == t || low.ends_with(&format!("/{t}"))
+            .filter_map(|(id, n)| {
+                let text = rewrite_links(&n.text, old, moved, self);
+                (text != n.text).then(|| (id.clone(), text))
             })
-            .cloned()
+            .collect();
+        for (id, text) in &changes {
+            self.save(id, text)?;
+        }
+        Ok(changes.len())
+    }
+
+    /// Rename (or move) a note. `input` is a new name, or a path when it contains "/".
+    /// Links to it are updated. Returns the new id and how many notes were rewritten.
+    pub fn rename_note(&mut self, old: &str, input: &str) -> std::io::Result<(String, usize)> {
+        let path = clean_path(input).ok_or_else(|| Error::new(ErrorKind::InvalidInput, "type a name"))?;
+        let new = if input.contains('/') { path } else { join_id(parent_of(old), &path) };
+        if new == old {
+            return Ok((new, 0));
+        }
+        if self.taken(&new, old) {
+            return Err(Error::new(ErrorKind::AlreadyExists, format!("“{new}” already exists")));
+        }
+        let before = self.by_name.clone();
+        let target = self.path(&new);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(self.path(old), &target)?;
+        let mut note = self.notes.shift_remove(old).ok_or_else(|| Error::from(ErrorKind::NotFound))?;
+        note.id = new.clone();
+        note.mtime = std::fs::metadata(&target).map(|m| mtime(&m)).unwrap_or(note.mtime);
+        self.notes.insert(new.clone(), note);
+        self.add_folders_of(&new);
+        self.index();
+        let moved = HashMap::from([(old.to_string(), new.clone())]);
+        Ok((new.clone(), self.rewrite_all(&before, &moved)?))
+    }
+
+    /// Rename (or move) a folder with everything in it; links into it are updated.
+    /// Returns the new folder id, the notes that moved (old id -> new id), and how many
+    /// notes were rewritten.
+    pub fn rename_folder(
+        &mut self,
+        old: &str,
+        input: &str,
+    ) -> std::io::Result<(String, HashMap<String, String>, usize)> {
+        let path = clean_path(input).ok_or_else(|| Error::new(ErrorKind::InvalidInput, "type a name"))?;
+        let new = if input.contains('/') { path } else { join_id(parent_of(old), &path) };
+        if new == old {
+            return Ok((new, HashMap::new(), 0));
+        }
+        if new.starts_with(&format!("{old}/")) {
+            return Err(Error::new(ErrorKind::InvalidInput, "a folder can't move into itself"));
+        }
+        if self.taken(&new, old) || (self.root.join(&new).exists() && new.to_lowercase() != old.to_lowercase()) {
+            return Err(Error::new(ErrorKind::AlreadyExists, format!("“{new}” already exists")));
+        }
+        let before = self.by_name.clone();
+        if let Some(parent) = self.root.join(&new).parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(self.root.join(old), self.root.join(&new))?;
+        let prefix = format!("{old}/");
+        let swap = |id: &str| -> Option<String> {
+            if id == old { Some(new.clone()) } else { id.strip_prefix(&prefix).map(|rest| format!("{new}/{rest}")) }
+        };
+        let mut moved = HashMap::new();
+        let notes = std::mem::take(&mut self.notes);
+        for (id, mut note) in notes {
+            if let Some(to) = swap(&id) {
+                moved.insert(id, to.clone());
+                note.id = to.clone();
+                self.notes.insert(to, note);
+            } else {
+                self.notes.insert(id, note);
+            }
+        }
+        self.folders = self.folders.iter().map(|f| swap(f).unwrap_or_else(|| f.clone())).collect();
+        self.add_folders_of(&format!("{new}/x"));
+        self.index();
+        let updated = self.rewrite_all(&before, &moved)?;
+        Ok((new, moved, updated))
+    }
+
+    /// Move a note or a folder into the vault's .trash folder (hidden from the app, and
+    /// where Obsidian keeps deleted files too). Returns the ids of the notes that went.
+    pub fn trash(&mut self, key: &str, folder: bool) -> std::io::Result<Vec<String>> {
+        let trash = self.root.join(".trash");
+        std::fs::create_dir_all(&trash)?;
+        let (from, name) = if folder {
+            (self.root.join(key), note_name(key).to_string())
+        } else {
+            (self.path(key), format!("{}.md", note_name(key)))
+        };
+        let mut to = trash.join(&name);
+        let mut n = 2;
+        while to.exists() {
+            to = trash.join(match name.strip_suffix(".md") {
+                Some(stem) => format!("{stem} {n}.md"),
+                None => format!("{name} {n}"),
+            });
+            n += 1;
+        }
+        std::fs::rename(&from, &to)?;
+        let prefix = format!("{key}/");
+        let gone: Vec<String> =
+            self.notes.keys().filter(|id| if folder { id.starts_with(&prefix) } else { *id == key }).cloned().collect();
+        for id in &gone {
+            self.notes.shift_remove(id);
+        }
+        if folder {
+            self.folders.retain(|f| f != key && !f.starts_with(&prefix));
+        }
+        self.index();
+        Ok(gone)
     }
 
     /// Node keys -> display names, and directed (source, target) edges between keys.
@@ -482,6 +727,70 @@ mod tests {
         assert!(fuzzy_score("zz", "crimson garden").is_none());
         assert!(fuzzy_score("dune", "domestic suspense").is_none()); // letters scattered inside words
         assert!(fuzzy_score("dsus", "domestic suspense").is_some()); // word starts + runs still match
+    }
+
+    #[test]
+    fn rename_note_updates_links_everywhere() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = make(
+            d.path(),
+            &[
+                ("Notes/Idea", "# Idea"),
+                ("Home", "[[Idea]] and [[Notes/Idea#Part|alias]] and ![[idea]] [md](Notes/Idea.md) `[[Idea]]`"),
+                ("Other", "```\n[[Idea]]\n```\n[[Unrelated]]"),
+            ],
+        );
+        let (new, updated) = v.rename_note("Notes/Idea", "Big Idea").unwrap();
+        assert_eq!((new.as_str(), updated), ("Notes/Big Idea", 1));
+        assert!(d.path().join("Notes/Big Idea.md").exists() && !d.path().join("Notes/Idea.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("Home.md")).unwrap(),
+            "[[Big Idea]] and [[Notes/Big Idea#Part|alias]] and ![[Big Idea]] [md](Notes/Big%20Idea.md) `[[Idea]]`"
+        );
+        assert_eq!(v.notes["Other"].text, "```\n[[Idea]]\n```\n[[Unrelated]]"); // code and other links untouched
+        assert_eq!(v.resolve("Big Idea").as_deref(), Some("Notes/Big Idea"));
+    }
+
+    #[test]
+    fn renamed_name_that_becomes_ambiguous_links_by_path() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = make(d.path(), &[("A/Plan", ""), ("B/Draft", ""), ("Home", "[[Draft]]")]);
+        let (new, _) = v.rename_note("B/Draft", "Plan").unwrap(); // now two notes are named Plan
+        assert_eq!(new, "B/Plan");
+        assert_eq!(v.notes["Home"].text, "[[B/Plan]]");
+        assert!(v.rename_note("B/Plan", "../A/Plan").is_err()); // taken
+    }
+
+    #[test]
+    fn rename_folder_moves_notes_and_path_links() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = make(d.path(), &[("Old/Sub/Deep", ""), ("Old/Top", ""), ("Home", "[[Old/Sub/Deep]] [[Top]]")]);
+        let (new, moved, updated) = v.rename_folder("Old", "Archive").unwrap();
+        assert_eq!((new.as_str(), moved.len(), updated), ("Archive", 2, 1));
+        assert_eq!(v.notes["Home"].text, "[[Archive/Sub/Deep]] [[Top]]");
+        assert!(v.folders.contains("Archive/Sub") && !v.folders.iter().any(|f| f.starts_with("Old")));
+        assert!(v.rename_folder("Archive", "Archive/Inside").is_err());
+    }
+
+    #[test]
+    fn folders_new_notes_and_trash() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = make(d.path(), &[("Home", "[[Gone]]"), ("Box/Gone", ""), ("Box/Keep", "")]);
+        assert_eq!(v.create_folder("Empty/Inner").unwrap(), "Empty/Inner");
+        assert!(v.folders.contains("Empty") && v.folders.contains("Empty/Inner"));
+        assert!(v.create_folder("Empty").is_err());
+        assert_eq!(v.create_at("Empty/Inner", "first: note?").unwrap(), "Empty/Inner/first note");
+        assert!(v.create_at("", "home").is_err()); // taken (case-insensitively)
+        assert_eq!(v.trash("Box/Gone", false).unwrap(), ["Box/Gone"]);
+        assert!(d.path().join(".trash/Gone.md").exists());
+        assert_eq!(v.resolve("Gone"), None); // its links are unresolved now
+        std::fs::write(d.path().join("Box/Gone.md"), "").unwrap();
+        v.scan();
+        assert_eq!(v.trash("Box", true).unwrap().len(), 2);
+        assert!(d.path().join(".trash/Box/Keep.md").exists());
+        v.scan();
+        assert!(!v.folders.contains("Box") && v.folders.contains("Empty/Inner"));
+        assert!(!v.notes.keys().any(|k| k.starts_with(".trash")));
     }
 
     #[test]

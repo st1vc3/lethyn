@@ -314,6 +314,24 @@ impl GraphView {
         changed
     }
 
+    /// Blur the graph (behind the cheatsheet); 0 for sharp.
+    pub fn set_blur(&mut self, sigma: f64) {
+        self.renderer.blur = sigma;
+        self.wake = true;
+    }
+
+    /// A note was renamed: its node keeps its place and links (no fade out and in).
+    pub fn rename_key(&mut self, old: &str, new: &str) {
+        if self.index.contains_key(old) && !self.index.contains_key(new) {
+            self.rename(old, new);
+            if self.active.as_deref() == Some(old) {
+                self.active = Some(new.to_string());
+            }
+            self.edges_dirty = true;
+            self.wake = true;
+        }
+    }
+
     fn rename(&mut self, old: &str, new: &str) {
         let i = self.index.remove(old).unwrap();
         self.keys[i] = new.to_string();

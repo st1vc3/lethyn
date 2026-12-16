@@ -73,6 +73,9 @@ pub fn encode_key(name: &str) -> Vec<u8> {
     if key == "f1" {
         return b"\x1bOP".to_vec();
     }
+    if key == "f2" {
+        return b"\x1bOQ".to_vec();
+    }
     if m == 1 {
         match key {
             "enter" => return b"\r".to_vec(),
@@ -94,6 +97,19 @@ pub fn encode_key(name: &str) -> Vec<u8> {
         k => panic!("unknown key {k:?}"),
     };
     if m > 1 { format!("\x1b[{cp};{m}u") } else { format!("\x1b[{cp}u") }.into_bytes()
+}
+
+/// The release of a key whose press `encode_key` gives, as kitty sends it with key event
+/// reporting on (flag 2). Keys sent as plain text or legacy bytes have no release.
+pub fn encode_release(press: &[u8]) -> Option<Vec<u8>> {
+    let s = std::str::from_utf8(press).ok()?.strip_prefix("\x1b[")?;
+    let (body, fin) = s.split_at(s.len() - 1);
+    if !matches!(fin, "u" | "~" | "A" | "B" | "C" | "D" | "H" | "F") {
+        return None;
+    }
+    let body = if body.is_empty() { "1" } else { body };
+    let with_mods = if body.contains(';') { format!("{body}:3") } else { format!("{body};1:3") };
+    Some(format!("\x1b[{with_mods}{fin}").into_bytes())
 }
 
 /// The latest graph frame: its placement keys and straight-alpha RGBA pixels.
@@ -120,6 +136,9 @@ struct State {
     parser: vt100::Parser,
     raw: Vec<u8>,
     image: Option<Image>,
+    /// the cheatsheet image (id 7803), while it is shown
+    overlay: Option<Image>,
+    key_events: bool,
     frames: usize,
     transports: BTreeSet<&'static str>,
     last_output: Instant,
@@ -141,12 +160,14 @@ pub struct Options {
     pub cell: (u16, u16),
     pub shm: bool,
     pub pixel_mouse: bool,
+    /// report key repeat and release (kitty keyboard protocol flag 2), as kitty does
+    pub key_events: bool,
     pub env: Vec<(String, String)>,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { cols: 120, rows: 40, cell: (10, 20), shm: true, pixel_mouse: true, env: vec![] }
+        Options { cols: 120, rows: 40, cell: (10, 20), shm: true, pixel_mouse: true, key_events: true, env: vec![] }
     }
 }
 
@@ -229,6 +250,9 @@ impl State {
             let reply = format!("\x1b[?1016;{}$y", if self.pixel_mouse { 1 } else { 0 });
             self.send(reply.as_bytes());
         }
+        if has(b"\x1b[?u") && self.key_events {
+            self.send(b"\x1b[?3u"); // kitty keyboard flags: disambiguate + report event types
+        }
         if has(b"\x1b[c") {
             self.send(b"\x1b[?62;22c"); // primary device attributes ends every query
         }
@@ -242,6 +266,12 @@ impl State {
             .collect();
         let get = |k: &str| keys.get(k).map(String::as_str);
         let name = || String::from_utf8(B64.decode(payload).unwrap()).unwrap();
+        if get("a") == Some("d") {
+            if get("i") == Some("7803") {
+                self.overlay = None;
+            }
+            return;
+        }
         if get("a") == Some("q") {
             let ok = get("t") != Some("s") || self.shm_ok;
             if get("t") == Some("s") {
@@ -274,6 +304,10 @@ impl State {
     }
 
     fn image(&mut self, keys: HashMap<String, String>, w: usize, h: usize, rgba: Vec<u8>, transport: &'static str) {
+        if keys.get("i").map(String::as_str) == Some("7803") {
+            self.overlay = Some(Image { keys, w, h, rgba });
+            return;
+        }
         self.image = Some(Image { keys, w, h, rgba }); // keep only the latest frame
         self.frames += 1;
         self.transports.insert(transport);
@@ -328,6 +362,8 @@ impl FakeKitty {
             parser: vt100::Parser::new(nz(o.rows), nz(o.cols), 0),
             raw: vec![],
             image: None,
+            overlay: None,
+            key_events: o.key_events,
             frames: 0,
             transports: BTreeSet::new(),
             last_output: Instant::now(),
@@ -374,11 +410,31 @@ impl FakeKitty {
         self.master.write_all(data).unwrap();
     }
 
+    /// Tap keys: press, and (with key event reporting) release.
     pub fn key(&mut self, names: &[&str]) {
+        let events = self.state.lock().unwrap().key_events;
         for n in names {
-            self.send(&encode_key(n));
+            let press = encode_key(n);
+            self.send(&press);
+            if events && let Some(release) = encode_release(&press) {
+                self.send(&release);
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Press a key without letting go (with key event reporting; see `key_up`).
+    pub fn key_down(&mut self, name: &str) {
+        self.send(&encode_key(name));
+    }
+
+    pub fn key_up(&mut self, name: &str) {
+        let release = encode_release(&encode_key(name)).expect("a key with a release event");
+        self.send(&release);
+    }
+
+    pub fn overlay(&self) -> Option<Image> {
+        self.state.lock().unwrap().overlay.clone()
     }
 
     pub fn type_text(&mut self, text: &str) {
