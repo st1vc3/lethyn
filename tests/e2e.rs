@@ -113,7 +113,7 @@ fn startup_layout_and_clean_exit() {
     assert_eq!((key("c"), key("r"), key("s"), key("v")), ("60".into(), "22".into(), "600".into(), "440".into()));
     assert!(img.pixels().all(|(_, _, p)| p[3] == 255)); // opaque frame
     assert!(k.line(22).contains("Files"));
-    assert!(k.status().contains("F1"));
+    assert!(k.status().contains("hold Esc for all keys")); // where to find every key
     assert_eq!(k.transports(), ["shm"]);
     assert_eq!(k.quit(), 0);
     let raw = k.raw();
