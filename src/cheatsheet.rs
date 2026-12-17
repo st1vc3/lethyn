@@ -24,6 +24,43 @@ const NAVIGATE: Section = Section {
     ],
 };
 
+/// With vim on, the app's shortcuts are on cmd and ctrl belongs to vim.
+const NAVIGATE_VIM: Section = Section {
+    title: "Move around",
+    rows: &[
+        ("cmd+p", "open or create a note"),
+        ("cmd+g", "graph (esc returns)"),
+        ("cmd+e", "file browser (esc returns)"),
+        ("gf  enter", "follow the link under the cursor"),
+        ("cmd+[  cmd+]", "back / forward"),
+        ("hold esc", "this sheet · F1 keeps it open"),
+    ],
+};
+
+const FILES_VIM: Section = Section {
+    title: "Notes and folders",
+    rows: &[
+        ("cmd+shift+n", "new note"),
+        ("F2  :rename", "rename this note"),
+        ("a", "files: new note in the folder"),
+        ("A", "files: new folder"),
+        ("r", "files: rename note or folder"),
+        ("d", "files: move to .trash"),
+    ],
+};
+
+const EDITING_VIM: Section = Section {
+    title: "Insert mode",
+    rows: &[
+        ("[[", "link to a note"),
+        ("ctrl+z  ctrl+shift+z", "undo / redo"),
+        ("ctrl+x  c  v", "cut / copy / paste"),
+        ("tab  shift+tab", "indent / outdent"),
+        ("cmd+s  :w", "save (notes also autosave)"),
+        ("ctrl+q  :q", "quit"),
+    ],
+};
+
 const FILES: Section = Section {
     title: "Notes and folders",
     rows: &[
@@ -73,16 +110,17 @@ const VIM: Section = Section {
         ("/ ?  n N", "search"),
         ("gf  ctrl+o ctrl+i", "follow link · back / forward"),
         ("ctrl+w h j k l", "switch panes"),
+        ("ctrl+e ctrl+y  ctrl+d ctrl+u", "scroll · half a page"),
         (":w :q :e :rename", "save · quit · open · rename"),
     ],
 };
 
 pub fn sections(vim: bool) -> Vec<&'static Section> {
-    let mut s = vec![&NAVIGATE, &FILES, &EDITING, &GRAPH];
     if vim {
-        s.push(&VIM);
+        vec![&NAVIGATE_VIM, &FILES_VIM, &EDITING_VIM, &GRAPH, &VIM]
+    } else {
+        vec![&NAVIGATE, &FILES, &EDITING, &GRAPH]
     }
-    s
 }
 
 fn rgba(c: Rgb, a: f64) -> Color {
@@ -254,8 +292,11 @@ mod tests {
     }
 
     #[test]
-    fn vim_keys_only_with_vim() {
+    fn vim_keys_only_with_vim_and_then_the_app_is_on_cmd() {
+        let keys = |vim| sections(vim).iter().flat_map(|s| s.rows.iter().map(|r| r.0)).collect::<Vec<_>>().join(" ");
         assert!(!sections(false).iter().any(|s| s.title.starts_with("Vim")));
         assert!(sections(true).iter().any(|s| s.title.starts_with("Vim")));
+        assert!(keys(false).contains("ctrl+p") && !keys(false).contains("cmd+"));
+        assert!(keys(true).contains("cmd+p") && !keys(true).contains("ctrl+p") && !keys(true).contains("ctrl+g"));
     }
 }

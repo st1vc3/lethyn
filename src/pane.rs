@@ -640,6 +640,9 @@ impl EditorPane {
             vec![&self.message]
         } else if self.focused && self.link_under_cursor().is_some() {
             link_hints.iter().map(String::as_str).collect()
+        } else if self.vim.is_some() {
+            // with vim, the app's shortcuts are on cmd and ctrl is vim's
+            vec!["cmd+p open · cmd+g graph · cmd+e files · hold esc: keys", "cmd+p open · hold esc: keys", "F1 keys"]
         } else {
             vec![
                 "ctrl+p open · ctrl+g graph · ctrl+e files · hold esc: keys",
@@ -1035,6 +1038,10 @@ impl EditorPane {
 
     /// A key in vim's normal, visual or command-line mode.
     fn vim_key(&mut self, vault: &Vault, key: &str) -> Vec<Out> {
+        if matches!(key, "ctrl+e" | "ctrl+y") && self.vim.as_ref().is_some_and(|v| v.cmdline.is_none()) {
+            self.scroll(if key == "ctrl+e" { 1 } else { -1 }); // the view moves, the cursor stays
+            return vec![];
+        }
         let page = self.text_rows();
         let v = self.vim.as_mut().unwrap();
         let actions = v.key(&mut self.doc, key, page);

@@ -89,7 +89,12 @@ path ("Archive/Old idea") to move a note or folder. `d` moves a note or folder i
 modes, counts, operators with motions and text objects (`dw`, `ciw`, `y$`, `3dd`), `p` `P` `u`
 `ctrl+r`, `/` `?` `n` `N` search, `gf` to follow a link, `ctrl+o` `ctrl+i` back and forward,
 `ctrl+w h j k l` between panes, and `:w` `:q` `:e name` `:rename name`. Yanks go to the system
-clipboard too. The cursor is a block in normal mode and a bar in insert mode, and the status bar
+clipboard too.
+
+With vim on, every ctrl key is vim's (`ctrl+o`, `ctrl+r`, `ctrl+d`, `ctrl+e`, `ctrl+w`...), so the
+app's own shortcuts move to cmd, like a Mac app: `cmd+p` open, `cmd+g` graph, `cmd+e` files,
+`cmd+s` save, `cmd+[` / `cmd+]` back / forward, `cmd+shift+n` new note (kitty keeps `cmd+n`),
+`cmd+/` keys. The function keys and `ctrl+q` stay as they are. The cursor is a block in normal mode and a bar in insert mode, and the status bar
 shows the mode. Hold `esc` for the full list.
 
 ## Settings

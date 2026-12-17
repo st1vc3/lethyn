@@ -570,7 +570,8 @@ impl Vim {
                     Motion::Pending => return None,
                     Motion::Invalid => {}
                     Motion::To(p, reach) => {
-                        let keep_goal = matches!(k.as_str(), "j" | "k" | "down" | "up" | "ctrl+d" | "ctrl+u");
+                        let keep_goal =
+                            matches!(k.as_str(), "j" | "k" | "down" | "up" | "ctrl+n" | "ctrl+p" | "ctrl+d" | "ctrl+u");
                         let p = if reach == Reach::Lines && !keep_goal { (p.0, first_non_blank(doc, p.0)) } else { p };
                         doc.move_to_keep(p, visual, keep_goal);
                     }
@@ -605,9 +606,9 @@ impl Vim {
                 }
                 to(p, Reach::Exclusive)
             }
-            "j" | "k" | "down" | "up" | "ctrl+d" | "ctrl+u" => {
-                let down = matches!(k.as_str(), "j" | "down" | "ctrl+d");
-                let lines = if k.starts_with("ctrl") { (page / 2).max(1) } else { n };
+            "j" | "k" | "down" | "up" | "ctrl+n" | "ctrl+p" | "ctrl+d" | "ctrl+u" => {
+                let down = matches!(k.as_str(), "j" | "down" | "ctrl+n" | "ctrl+d");
+                let lines = if matches!(k.as_str(), "ctrl+d" | "ctrl+u") { (page / 2).max(1) } else { n };
                 let target = if down { (r + lines).min(last) } else { r.saturating_sub(lines) };
                 if target == r && !operator {
                     return Motion::Invalid;

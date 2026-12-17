@@ -70,6 +70,64 @@ pub enum Region {
     Editor,
 }
 
+/// The app's own shortcuts (the editor's keys are the pane's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Command {
+    Open,
+    NewNote,
+    Keys,
+    Rename,
+    Graph,
+    Files,
+    Picture,
+    Record,
+    Save,
+    Back,
+    Forward,
+    Follow,
+}
+
+/// The app shortcut for `key`. With vim on they use cmd, like a Mac app, and every ctrl key
+/// belongs to vim (ctrl+o jumps back, ctrl+e scrolls, ctrl+w switches panes...). kitty keeps
+/// cmd+n, cmd+w, cmd+t, cmd+q and cmd+enter for itself, so new note is cmd+shift+n.
+fn command(key: &str, vim: bool) -> Option<Command> {
+    use Command::*;
+    let both = match key {
+        "f1" => Some(Keys),
+        "f2" => Some(Rename),
+        "f5" => Some(Picture),
+        "f6" => Some(Record),
+        "f12" | "alt+enter" => Some(Follow),
+        _ => None,
+    };
+    both.or(if vim {
+        match key {
+            "super+p" | "super+o" => Some(Open),
+            "shift+super+n" => Some(NewNote),
+            "super+/" => Some(Keys), // shift+cmd+/ is kitty's own
+            "super+g" => Some(Graph),
+            "super+e" => Some(Files),
+            "super+s" => Some(Save),
+            "super+[" => Some(Back),
+            "super+]" => Some(Forward),
+            _ => None,
+        }
+    } else {
+        match key {
+            "ctrl+p" | "ctrl+o" => Some(Open),
+            "ctrl+n" => Some(NewNote),
+            "ctrl+/" | "ctrl+?" => Some(Keys),
+            "ctrl+g" => Some(Graph),
+            "ctrl+e" | "ctrl+shift+e" => Some(Files),
+            "ctrl+s" => Some(Save),
+            "ctrl+alt+left" | "ctrl+-" => Some(Back),
+            "ctrl+alt+right" | "ctrl+shift+-" | "ctrl+_" => Some(Forward),
+            "ctrl+enter" | "ctrl+]" => Some(Follow),
+            _ => None,
+        }
+    })
+}
+
 /// An I/O error's message without Rust's " (os error N)" suffix.
 fn strerror(e: &std::io::Error) -> String {
     let s = e.to_string();
@@ -212,7 +270,11 @@ impl App {
         if let Some(start) = start {
             app.open(&start, true);
         }
-        app.pane.flash("F1 shows all keys · ctrl+p opens notes · [[ links them");
+        app.pane.flash(if app.pane.vim.is_some() {
+            "hold Esc for all keys · cmd+p opens notes · i to type"
+        } else {
+            "hold Esc for all keys · ctrl+p opens notes · [[ links them"
+        });
         app
     }
 
@@ -531,41 +593,60 @@ impl App {
             }
             return true;
         }
-        match key {
-            // In vim's normal mode ctrl+o is "jump back", as in vim.
-            "ctrl+o" if self.focus == Focus::Editor && self.pane.vim_command_mode() => self.go(-1),
-            "ctrl+p" | "ctrl+o" | "ctrl+n" => {
+        let cmd = command(key, self.pane.vim.is_some());
+        match cmd {
+            Some(Command::Open | Command::NewNote) => {
                 self.set_focus(Focus::Editor);
-                self.pane.open_switcher(&self.vault, key == "ctrl+n");
+                self.pane.open_switcher(&self.vault, cmd == Some(Command::NewNote));
+                return true;
             }
-            "f1" | "ctrl+/" | "ctrl+?" => self.sheet = Sheet::Open,
-            "f2" => {
+            Some(Command::Keys) => {
+                self.sheet = Sheet::Open;
+                return true;
+            }
+            Some(Command::Rename) => {
                 if let Some(note) = self.pane.note.clone() {
                     let title = format!("Rename “{}”", note_name(&note));
-                    self.pane.open_prompt(
-                        PromptKind::Rename { folder: false, key: note.clone() },
-                        &title,
-                        note_name(&note),
-                    );
+                    let kind = PromptKind::Rename { folder: false, key: note.clone() };
+                    self.pane.open_prompt(kind, &title, note_name(&note));
                 }
+                return true;
             }
-            "ctrl+g" => self.set_focus(if self.focus == Focus::Graph { Focus::Editor } else { Focus::Graph }),
-            "ctrl+e" | "ctrl+shift+e" => {
-                self.set_focus(if self.focus == Focus::Files { Focus::Editor } else { Focus::Files })
+            Some(Command::Graph) => {
+                self.set_focus(if self.focus == Focus::Graph { Focus::Editor } else { Focus::Graph });
+                return true;
             }
-            "f5" => {
+            Some(Command::Files) => {
+                self.set_focus(if self.focus == Focus::Files { Focus::Editor } else { Focus::Files });
+                return true;
+            }
+            Some(Command::Picture) => {
                 self.export_picture();
+                return true;
             }
-            "f6" => self.toggle_recording(),
-            "ctrl+s" => {
+            Some(Command::Record) => {
+                self.toggle_recording();
+                return true;
+            }
+            Some(Command::Save) => {
                 self.save();
                 self.pane.flash("Saved");
+                return true;
             }
-            "ctrl+alt+left" | "ctrl+-" => self.go(-1),
-            "ctrl+alt+right" | "ctrl+shift+-" | "ctrl+_" => self.go(1),
+            Some(Command::Back) => {
+                self.go(-1);
+                return true;
+            }
+            Some(Command::Forward) => {
+                self.go(1);
+                return true;
+            }
+            Some(Command::Follow) | None => {}
+        }
+        match key {
             _ if self.focus == Focus::Graph => self.graph_key(ev),
             _ if self.focus == Focus::Files => self.files_key(ev),
-            "ctrl+enter" | "ctrl+]" | "alt+enter" | "f12" => {
+            _ if cmd == Some(Command::Follow) => {
                 let target = self.pane.link_under_cursor();
                 self.follow(target);
             }
@@ -1347,6 +1428,57 @@ mod tests {
         for k in [":", "q", "enter"] {
             assert_eq!(ev(&mut app, k), k != "enter");
         }
+    }
+
+    #[test]
+    fn with_vim_the_app_keys_are_on_cmd_and_ctrl_is_vims() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("Home.md"), "one\ntwo\nthree").unwrap();
+        std::fs::write(d.path().join("Other.md"), "").unwrap();
+        let cfg = Config { vim: true, ..Config::default() };
+        let mut app = App::new(Vault::new(d.path()), Some("Home"), None, cfg);
+        app.layout(140, 40);
+        ev(&mut app, "G");
+        ev(&mut app, "ctrl+p"); // vim: up a line, not the switcher
+        assert!(app.pane.switcher.is_none());
+        assert_eq!(app.pane.doc.cur.0, 1);
+        ev(&mut app, "ctrl+g"); // vim's, not the graph
+        assert_eq!(app.focus, Focus::Editor);
+        ev(&mut app, "super+g");
+        assert_eq!(app.focus, Focus::Graph);
+        ev(&mut app, "super+e");
+        assert_eq!(app.focus, Focus::Files);
+        ev(&mut app, "super+e");
+        assert_eq!(app.focus, Focus::Editor);
+        ev(&mut app, "super+p");
+        assert!(app.pane.switcher.is_some());
+        for k in ["O", "t", "h", "enter"] {
+            ev(&mut app, k);
+        }
+        assert_eq!(app.pane.note.as_deref(), Some("Other"));
+        ev(&mut app, "ctrl+o"); // vim's jump back
+        assert_eq!(app.pane.note.as_deref(), Some("Home"));
+        ev(&mut app, "super+]");
+        assert_eq!(app.pane.note.as_deref(), Some("Other"));
+        ev(&mut app, "super+[");
+        assert_eq!(app.pane.note.as_deref(), Some("Home"));
+        for k in ["A", "!", "esc", "super+s"] {
+            ev(&mut app, k);
+        }
+        assert_eq!(std::fs::read_to_string(d.path().join("Home.md")).unwrap(), "one!\ntwo\nthree"); // reopened: cursor on line 1
+        ev(&mut app, "shift+super+n");
+        assert!(app.pane.switcher.as_ref().is_some_and(|s| s.create_first));
+    }
+
+    #[test]
+    fn without_vim_cmd_keys_do_nothing_and_ctrl_works() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = make_app(d.path(), &[("Home", "")]);
+        ev(&mut app, "super+g");
+        assert_eq!(app.focus, Focus::Editor);
+        assert!(app.pane.doc.text().is_empty()); // and typed nothing
+        ev(&mut app, "ctrl+g");
+        assert_eq!(app.focus, Focus::Graph);
     }
 
     #[test]

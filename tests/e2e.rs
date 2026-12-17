@@ -505,6 +505,10 @@ fn vim_mode_edits_saves_and_switches_panes() {
     k.key(&["enter"]);
     let home = c.vault.join("Home.md");
     k.wait_for("the save", 3.0, |_| read(&home) == "Top\n# Home\n\n");
+    k.key(&["super+g"]); // with vim, the app's shortcuts are on cmd
+    k.wait_text("GRAPH", 3.0);
+    k.key(&["super+g"]);
+    k.wait_for("back in the editor", 3.0, |k| k.status().contains("NORMAL"));
     k.key(&["ctrl+w"]);
     k.type_text("h");
     k.wait_text("FILES", 3.0);

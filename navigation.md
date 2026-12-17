@@ -164,7 +164,23 @@ With `editor: vim: true` the editor starts in normal mode (block cursor, `NORMAL
 operators `d c y > <` with a motion, a text object (`iw aw i" a( i[ i{ ...`) or doubled for whole
 lines, counts everywhere, `x X D C s S Y p P r J ~ u ctrl+r`, `v` and `V`, `/ ? n N`, `gf`,
 `ctrl+o ctrl+i`, `zz zt zb`, `ctrl+w h j k l` to move between the editor, file browser and graph,
-and `:w :q :wq :e name :rename name :12`. The global keys (`ctrl+p`, `ctrl+g`, `ctrl+e`, `F5`...) still work.
+and `:w :q :wq :e name :rename name :12`. `ctrl+e` / `ctrl+y` scroll a line, `ctrl+n` / `ctrl+p`
+move like `j` / `k`.
+
+Every ctrl key is vim's then, so the app's shortcuts are on cmd:
+
+| Without vim | With vim |
+|---|---|
+| `ctrl+p` / `ctrl+o` open | `cmd+p` / `cmd+o` |
+| `ctrl+n` new note | `cmd+shift+n` (kitty keeps `cmd+n` for a new window) |
+| `ctrl+g` graph, `ctrl+e` files | `cmd+g`, `cmd+e` (or `ctrl+w h j k l`) |
+| `ctrl+s` save | `cmd+s` or `:w` |
+| `ctrl+alt+←/→` back / forward | `cmd+[` / `cmd+]` or `ctrl+o` / `ctrl+i` |
+| `ctrl+enter` follow a link | `gf` or `enter` on the link |
+| `ctrl+/` keys | `cmd+/` |
+
+`F1` `F2` `F5` `F6` and `ctrl+q` are the same in both. These cmd keys are free in kitty's default
+configuration; a `map cmd+...` of your own in kitty.conf would take them first.
 
 ## Help and quitting
 
