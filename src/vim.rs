@@ -178,6 +178,8 @@ pub struct Vim {
     find: Option<(char, char)>,
     /// the unnamed register: text, and whether it holds whole lines
     pub register: (String, bool),
+    /// the command in progress was given a count (`1G` is line 1, `G` the last line)
+    counted: bool,
 }
 
 impl Default for Vim {
@@ -189,6 +191,7 @@ impl Default for Vim {
             search: None,
             find: None,
             register: (String::new(), false),
+            counted: false,
         }
     }
 }
@@ -357,6 +360,7 @@ impl Vim {
             i += 1;
         }
         let k = keys.get(i)?;
+        self.counted = count > 0;
         let visual = matches!(self.mode, Mode::Visual | Mode::VisualLine);
         let n = count.max(1);
         let rest = &keys[i + 1..];
@@ -377,6 +381,7 @@ impl Vim {
                 j += 1;
             }
             let total = count.max(1) * count2.max(1);
+            self.counted = count > 0 || count2 > 0;
             let m = rest.get(j)?;
             if m == k {
                 let r = doc.cur.0;
@@ -638,7 +643,7 @@ impl Vim {
                     if operator { Reach::Exclusive } else { Reach::Inclusive },
                 )
             }
-            "G" => to(((if n > 1 || keys.len() > 1 { n } else { last + 1 }).clamp(1, last + 1) - 1, 0), Reach::Lines),
+            "G" => to(((if self.counted { n } else { last + 1 }).clamp(1, last + 1) - 1, 0), Reach::Lines),
             "g" => match keys.get(1).map(String::as_str) {
                 None => Motion::Pending,
                 Some("g") => to(((n.max(1)).min(last + 1) - 1, 0), Reach::Lines),
@@ -1049,6 +1054,8 @@ mod tests {
         assert_eq!(d.cur, (0, 6));
         keys(&mut v, &mut d, "3 G");
         assert_eq!(d.cur, (2, 0));
+        keys(&mut v, &mut d, "1 G");
+        assert_eq!(d.cur, (0, 0)); // a count of 1 is line 1, not "no count"
     }
 
     #[test]
