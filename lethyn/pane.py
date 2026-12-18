@@ -9,6 +9,7 @@ from bisect import bisect_right
 from dataclasses import dataclass, field
 from functools import cache
 
+from . import plural
 from .editor import Document, Pos, col_at_x, text_width, wrap
 from .kitty import Mouse, Paste
 from .markdown import CODE, line_states, link_at
@@ -460,7 +461,8 @@ class EditorPane:
         r, c = self.doc.cur
         words = len(re.findall(r"\S+", self.doc.text))
         links = len(self.vault.notes[self.note].links) if self.note in self.vault.notes else 0
-        parts = [f"{self.backlinks} backlinks", f"{links} links", f"{words} words", f"Ln {r + 1}, Col {c + 1}"]
+        parts = [plural(self.backlinks, "backlink"), plural(links, "link"), plural(words, "word"),
+                 f"Ln {r + 1}, Col {c + 1}"]
         follow = "gf open link" if self.vim else "ctrl+enter open link"
         if recent:
             hints = [self.message]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 
+from . import plural
 from .editor import text_width
 from .kitty import Mouse
 from .screen import Style, Surface
@@ -157,7 +158,7 @@ class FileTree:
         s.fill(0, 0, s.w, rule, "─")
         title = Style(t.accent if self.focused else t.files_muted, base, bold=self.focused)
         x = s.put(2, 0, " Files ", title)
-        s.put(x, 0, f"{len(self.vault.notes)} notes ", Style(t.files_faint, base))
+        s.put(x, 0, f"{plural(len(self.vault.notes), 'note')} ", Style(t.files_faint, base))
         now = time.monotonic()
         for y in range(1, s.h):
             i = self.top + y - 1

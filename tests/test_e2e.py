@@ -132,8 +132,9 @@ def test_click_a_node_in_the_graph(run, vault):
     k = run()
     k.settle(quiet=0.6)
     _, img = k.image()
-    # The open note is drawn in the accent colour. With two notes the auto-fit centres their
-    # midpoint, so the other note sits mirrored through the centre of the image.
+    # The open note and its link to the other note are drawn in the accent colour: the link
+    # ends under the other note's disc, so the accent pixel farthest from the open note is on
+    # that disc's rim, and a little further along is its middle.
     near = np.abs(img[..., :3].astype(int) - ACCENT).sum(-1) < 40
     ys, xs = np.nonzero(near)
     h, w = img.shape[:2]
@@ -141,7 +142,9 @@ def test_click_a_node_in_the_graph(run, vault):
     bx, by = np.unravel_index(hist.argmax(), hist.shape)
     sel = (xs >= xe[bx]) & (xs < xe[bx + 1]) & (ys >= ye[by]) & (ys < ye[by + 1])
     ax, ay = xs[sel].mean(), ys[sel].mean()
-    ox, oy = round(w - ax), round(h - ay)
+    d = np.hypot(xs - ax, ys - ay)
+    far = d.argmax()
+    ox, oy = round(xs[far] + (xs[far] - ax) / d[far] * 4), round(ys[far] + (ys[far] - ay) / d[far] * 4)
     k.mouse(0, 0, "move", px=(ox, oy))
     k.mouse(0, 0, "click", px=(ox, oy))
     k.wait_for(lambda: "Other" in header(k), 3, "clicking the Other node")

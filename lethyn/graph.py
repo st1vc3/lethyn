@@ -15,6 +15,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from . import plural
 from .kitty import Mouse
 from .physics import Simulation
 from .render import Frame, Renderer
@@ -353,8 +354,15 @@ class GraphView:
             return np.zeros(2), 1.0
         lo, hi = self.sim.pos.min(0), self.sim.pos.max(0)
         span = np.maximum(hi - lo, 1.0)
-        zoom = min(self.w / span[0], self.h / span[1]) * 0.86 / self.dpr
-        return (lo + hi) / 2, min(zoom, 3.0)
+        w, h, dpr = self.w, self.h, self.dpr
+        # Keep clear of the title (top) and the HUD plus the lowest node's label (bottom), and
+        # leave room at the sides for labels; on a large graph the proportional margin rules
+        # (capped, so a small view still has room for the graph).
+        top, bottom, side = min(34 * dpr, h * 0.12), min(56 * dpr, h * 0.2), min(28 * dpr, w * 0.1)
+        fit = min(max(w - 2 * side, 1) / span[0], max(h - top - bottom, 1) / span[1])
+        scale = min(fit, min(w / span[0], h / span[1]) * 0.86, 3.0 * dpr)
+        centre = (lo + hi) / 2 + np.array([0.0, (bottom - top) / 2 / scale])  # in the band between them
+        return centre, scale / dpr
 
     def zoom_at(self, x: float, y: float, factor: float) -> None:
         before = self.to_world(x, y)
@@ -501,10 +509,11 @@ class GraphView:
         th = theme()
         accent, edge, white = (np.array(c, float) for c in (th.accent, th.graph_edge, th.graph_highlight))
         f = Frame(title="Graph view", title_rgb=th.accent if self.focused else th.graph_hud)
-        f.hud_left = f"{sum(1 for k in self.keys if not k.startswith(UNRESOLVED))} notes · {len(self.edges)} links"
+        notes = sum(1 for k in self.keys if not k.startswith(UNRESOLVED))
+        f.hud_left = f"{plural(notes, 'note')} · {plural(len(self.edges), 'link')}"
         focus, _ = self.focus()
         if focus is not None:
-            f.hud_right = f"{self.names[focus]}  ·  {len(self._nbrs[focus])} links"
+            f.hud_right = f"{self.names[focus]}  ·  {plural(len(self._nbrs[focus]), 'link')}"
         if n == 0:
             return self.renderer.render(self.w, self.h, dpr, f)
 
@@ -615,7 +624,11 @@ class GraphView:
         """Keep labels inside the view, and fade out each label that collides with a more
         important one."""
         pad, gap = 4 * self.dpr, 2 * self.dpr
-        placed: list[tuple[float, float, float, float]] = []
+        # The title and HUD come first: a label doesn't cover them.
+        placed: list[tuple[float, float, float, float]] = [
+            (x - gap, y - px * 0.8, x + self.renderer.text_width(s, px) + gap, y + px * 0.25)
+            for s, x, y, px, _ in self.renderer.hud_layout(f, self.w, self.h, self.dpr)
+        ]
         self.occluded = set()
         labels = list(f.labels)
         for k in sorted(range(len(labels)), key=lambda k: -nodes[k][1]):

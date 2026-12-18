@@ -172,15 +172,19 @@ class Renderer:
             c.drawString(s, cx - self._width(s, font) / 2, y, font, text)
 
         # --- HUD ---------------------------------------------------------------------------
-        hud = self._font(11 * dpr)
-        pad = 10 * dpr
-        text.setColor(_color(hud_rgb))
-        c.drawString(f.hud_left, pad, height - pad, hud, text)
+        for s, x, y, px, is_title in self.hud_layout(f, width, height, dpr):
+            text.setColor(_color(f.title_rgb if is_title else hud_rgb))
+            c.drawString(s, x, y, self._font(px), text)
+
+    def hud_layout(self, f: Frame, width: float, height: float,
+                   dpr: float) -> list[tuple[str, float, float, float, bool]]:
+        """Where the title and HUD texts go: (text, left, baseline, size, is the title)."""
+        hud, title, pad = 11 * dpr, 12 * dpr, 10 * dpr
+        out = []
+        if f.hud_left:
+            out.append((f.hud_left, pad, height - pad, hud, False))
         if f.hud_right:
-            w = self._width(f.hud_right, hud)
-            c.drawString(f.hud_right, width - pad - w, height - pad, hud, text)
+            out.append((f.hud_right, width - pad - self.text_width(f.hud_right, hud), height - pad, hud, False))
         if f.title:
-            title = self._font(12 * dpr)
-            text.setColor(_color(f.title_rgb))
-            w = self._width(f.title, title)
-            c.drawString(f.title, (width - w) / 2, pad + title.getSize(), title, text)
+            out.append((f.title, (width - self.text_width(f.title, title)) / 2, pad + title, title, True))
+        return out

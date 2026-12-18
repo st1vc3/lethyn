@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import cheatsheet, config
+from . import cheatsheet, config, plural
 from .config import Config, ConfigError
 from .export import Recorder, export_dir, save_png, stamp_path
 from .files import FileTree
@@ -686,8 +686,7 @@ class App:
 
 
 def _renamed(new: str, updated: int) -> str:
-    notes = "note" if updated == 1 else "notes"
-    return f"Renamed to “{new}” · links updated in {updated} {notes}" if updated else f"Renamed to “{new}”"
+    return f"Renamed to “{new}” · links updated in {plural(updated, 'note')}" if updated else f"Renamed to “{new}”"
 
 
 def _short(path: Path) -> str:
@@ -882,8 +881,10 @@ def snapshot(vault: Vault, args: argparse.Namespace, cfg: Config) -> None:
     view.cam, view.zoom = view.fit_target()
     if args.open:
         view.set_active(vault.resolve(args.open) or args.open)
-        for _ in range(60):
-            view.update(1 / 60)
+    # A second of animation, drawn like the app draws it, so colliding labels have faded.
+    for _ in range(60):
+        view.render()
+        view.update(1 / 60)
     t0 = time.perf_counter()
     for _ in range(10):
         buf = view.render()
