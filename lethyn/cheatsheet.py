@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import numpy as np
 import skia
 
-from .render import _typeface
+from .render import draw_text, measure
 from .theme import Rgb, Theme
 
 Section = tuple[str, tuple[tuple[str, str], ...]]  # title, (keys, what they do)
@@ -98,42 +98,79 @@ def _line_h(px: float) -> float:
     return px * 1.8
 
 
-def _section_h(s: Section, px: float) -> float:
-    return _line_h(px) * (len(s[1]) + 1) + px * SECTION_GAP
+def _wrap_h(px: float) -> float:
+    """The extra height of each wrapped line of a description."""
+    return px * 1.3
+
+
+def _section_h(descs: list[list[str]], px: float) -> float:
+    wrapped = sum(len(d) - 1 for d in descs)
+    return _line_h(px) * (len(descs) + 1) + _wrap_h(px) * wrapped + px * SECTION_GAP
 
 
 @dataclass
 class Layout:
     px: float
-    key_w: float
+    key_ws: list[float]  # per column: the width of its key caps (descriptions start after it)
     col_w: float
     gutter: float
     pad: float
     header: float
     columns: list[list[int]]
+    descs: list[list[list[str]]]  # per section, per row: the description's lines (more when wrapped)
     w: float
     h: float
 
 
-def _font(px: float) -> skia.Font:
-    f = skia.Font(_typeface(), px)
-    f.setEdging(skia.Font.Edging.kAntiAlias)
-    f.setSubpixel(True)
-    return f
+def _wrap_words(text: str, px: float, width: float) -> list[str]:
+    """Greedy word wrap to `width` pixels (a word wider than that gets a line of its own)."""
+    lines: list[str] = []
+    for word in text.split(" "):
+        if lines and measure(f"{lines[-1]} {word}", px) <= width:
+            lines[-1] += f" {word}"
+        else:
+            lines.append(word)
+    return lines
 
 
-def layout(secs: list[Section], px: float, max_w: float) -> Layout:
-    """Columns of sections at text size `px`, and the panel's size."""
-    font = _font(px)
+def layout(secs: list[Section], px: float, max_w: float, max_h: float) -> Layout:
+    """The layout that fits `max_w` x `max_h`, if any at this text size (else the shortest one).
+    As many columns as fit at full width; when that is too tall, more and narrower columns with
+    the descriptions wrapped."""
     cap = px * 0.55  # padding inside a key cap
     rows = [row for s in secs for row in s[1]]
-    key_w = max(font.measureText(k) for k, _ in rows) + 2 * cap
-    desc_w = max(font.measureText(d) for _, d in rows)
-    col_w = max(key_w + px * 1.1 + desc_w, max(font.measureText(s[0]) for s in secs))
+    key_w = max(measure(k, px) for k, _ in rows) + 2 * cap
+    desc_w = max(measure(d, px) for _, d in rows)
+    title_w = max(measure(s[0], px) for s in secs)
+    natural = max(key_w + px * 1.1 + desc_w, title_w)
     gutter, pad = px * 2.6, px * 2.0
-    n = max(1, min(3, int((max_w - 2 * pad + gutter) // (col_w + gutter)), len(secs)))
+    most = min(3, len(secs))
+    fit = max(1, min(most, int((max_w - 2 * pad + gutter) // (natural + gutter))))
+    best: Layout | None = None
+    for n in range(fit, most + 1):
+        col_w = natural if n == fit else (max_w - 2 * pad - (n - 1) * gutter) / n
+        if col_w < title_w:
+            break
+        lay = _arrange(secs, px, n, col_w, key_w, gutter, pad)
+        # too narrow for a few words next to a column's keys: more columns won't help
+        if n > fit and min(lay.key_ws) > col_w - px * 1.1 - px * 7:
+            break
+        if best is None or lay.h < best.h:
+            best = lay
+        if lay.h <= max_h:
+            break
+    return best or _arrange(secs, px, fit, natural, key_w, gutter, pad)
+
+
+def _arrange(secs: list[Section], px: float, n: int, col_w: float, key_w: float, gutter: float,
+             pad: float) -> Layout:
+    """Sections in `n` columns of width `col_w`."""
+    def wrap(s: Section, kw: float) -> list[list[str]]:
+        return [_wrap_words(d, px, col_w - kw - px * 1.1) for _, d in s[1]]
+
+    descs = [wrap(s, key_w) for s in secs]
     # Fill columns in order, starting the next one when this one would pass an even share.
-    heights = [_section_h(s, px) for s in secs]
+    heights = [_section_h(d, px) for d in descs]
     target = sum(heights) / n
     columns: list[list[int]] = [[]]
     col_h = 0.0
@@ -144,12 +181,32 @@ def layout(secs: list[Section], px: float, max_w: float) -> Layout:
             col_h = 0.0
         columns[-1].append(i)
         col_h += h
+    # Each column's keys only need room for its own key caps: rewrap with the space that frees
+    # (descriptions only get shorter, so the columns still fit).
+    cap = px * 0.55
+    key_ws = []
+    for column in columns:
+        kw = max(measure(k, px) for i in column for k, _ in secs[i][1]) + 2 * cap
+        key_ws.append(kw)
+        for i in column:
+            descs[i] = wrap(secs[i], kw)
+            heights[i] = _section_h(descs[i], px)
     # the gap after a column's last section is not part of the panel
     tallest = max(sum(heights[i] for i in c) for c in columns) - SECTION_GAP * px
     header = pad + TITLE * px + px * 1.2
     cols = len(columns)
-    return Layout(px, key_w, col_w, gutter, pad, header, columns,
+    return Layout(px, key_ws, col_w, gutter, pad, header, columns, descs,
                   cols * col_w + (cols - 1) * gutter + 2 * pad, header + tallest + pad * 0.8)
+
+
+def fit(secs: list[Section], w: float, h: float, dpr: float) -> Layout:
+    """The layout for a `w` x `h` window: full-size text if it fits, else smaller (down to 7 px)."""
+    px = 13 * dpr
+    lay = layout(secs, px, w * 0.94, h * 0.94)
+    while (lay.w > w * 0.96 or lay.h > h * 0.94) and px > 7:
+        px *= 0.92  # a small window: smaller text rather than a cut-off sheet
+        lay = layout(secs, px, w * 0.94, h * 0.94)
+    return lay
 
 
 def _rgba(c: Rgb, a: float = 1.0) -> int:
@@ -165,11 +222,7 @@ def render(theme: Theme, w: int, h: int, dpr: float, vim: bool, held: bool) -> n
     # The app behind, dimmed: what a terminal can do instead of a frosted blur of its text.
     c.clear(_rgba((8, 8, 10), 0.62))
     secs = sections(vim)
-    px = 13 * dpr
-    lay = layout(secs, px, w * 0.94)
-    while (lay.w > w * 0.96 or lay.h > h * 0.94) and px > 7:
-        px *= 0.92  # a small window: smaller text rather than a cut-off sheet
-        lay = layout(secs, px, w * 0.94)
+    lay = fit(secs, w, h, dpr)
     x0, y0 = max(0.0, (w - lay.w) / 2), max(0.0, (h - lay.h) / 2)
     radius = 12 * dpr
     shadow = skia.Paint(AntiAlias=True, Color=_rgba((0, 0, 0), 0.55),
@@ -180,17 +233,17 @@ def render(theme: Theme, w: int, h: int, dpr: float, vim: bool, held: bool) -> n
     c.drawRRect(panel, skia.Paint(AntiAlias=True, Style=skia.Paint.kStroke_Style, StrokeWidth=dpr,
                                   Color=_rgba(theme.divider, 0.9)))
 
-    font, title = _font(lay.px), _font(lay.px * TITLE)
+    px, title = lay.px, lay.px * TITLE
     text = skia.Paint(AntiAlias=True)
 
-    def draw(s: str, x: float, y: float, f: skia.Font, color: int) -> None:
+    def draw(s: str, x: float, y: float, size: float, color: int) -> None:
         text.setColor(color)
-        c.drawString(s, x, y, f, text)
+        draw_text(c, s, x, y, size, text)
 
     baseline = y0 + lay.pad + lay.px * TITLE * 0.8
     draw("Keys", x0 + lay.pad, baseline, title, _rgba(theme.accent))
     hint = "release Esc to close" if held else "press any key to close"
-    draw(hint, x0 + lay.w - lay.pad - font.measureText(hint), baseline, font, _rgba(theme.muted))
+    draw(hint, x0 + lay.w - lay.pad - measure(hint, px), baseline, px, _rgba(theme.muted))
     cap, cap_h = lay.px * 0.55, lay.px * 1.45
     keycap = skia.Paint(AntiAlias=True, Color=_rgba(theme.panel_highlight, 0.6))
     for col, column in enumerate(lay.columns):
@@ -198,16 +251,18 @@ def render(theme: Theme, w: int, h: int, dpr: float, vim: bool, held: bool) -> n
         y = y0 + lay.header
         for i in column:
             name, rows = secs[i]
-            draw(name, cx, y + lay.px, font, _rgba(theme.accent))
+            draw(name, cx, y + lay.px, px, _rgba(theme.accent))
             y += _line_h(lay.px)
-            for key, desc in rows:
+            for (key, _), desc in zip(rows, lay.descs[i], strict=True):
                 top = y + (_line_h(lay.px) - cap_h) / 2
-                kw = font.measureText(key) + 2 * cap
+                kw = measure(key, px) + 2 * cap
                 c.drawRRect(skia.RRect.MakeRectXY(skia.Rect.MakeXYWH(cx, top, kw, cap_h), 4 * dpr, 4 * dpr), keycap)
                 ty = top + cap_h / 2 + lay.px * 0.36
-                draw(key, cx + cap, ty, font, _rgba(theme.foreground))
-                draw(desc, cx + lay.key_w + lay.px * 1.1, ty, font, _rgba(theme.foreground, 0.72))
-                y += _line_h(lay.px)
+                draw(key, cx + cap, ty, px, _rgba(theme.foreground))
+                for k, line in enumerate(desc):
+                    draw(line, cx + lay.key_ws[col] + lay.px * 1.1, ty + k * _wrap_h(lay.px), px,
+                         _rgba(theme.foreground, 0.72))
+                y += _line_h(lay.px) + (len(desc) - 1) * _wrap_h(lay.px)
             y += lay.px * SECTION_GAP
     out = np.zeros_like(buf)
     surface.readPixels(skia.ImageInfo.Make(w, h, skia.kRGBA_8888_ColorType, skia.kUnpremul_AlphaType), out, w * 4, 0, 0)
