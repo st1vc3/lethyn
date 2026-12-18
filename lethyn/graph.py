@@ -569,9 +569,9 @@ class GraphView:
             f.rings.append((*xy[active], r[active] + 3.2 * dpr, 1.4 * dpr, (*th.accent, 230.0), 0.0))
         for rp in self.ripples:
             u = (now - rp.t0) / RIPPLE
-            if u < 0:
+            i = self.index.get(rp.key)
+            if u < 0 or i is None:  # not started, or its node is gone (removed since the last update)
                 continue
-            i = self.index[rp.key]
             rr = r[i] + (4 + 30 * _ease_out(u)) * dpr
             f.rings.append((*xy[i], rr, (2.2 - 1.4 * u) * dpr, (*rp.rgb, 255 * rp.strength * (1 - u) ** 1.6), 0.0))
         peek = self.index.get(self.peek) if self.peek else None

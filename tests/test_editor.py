@@ -63,6 +63,16 @@ def test_selection_replace_and_multiline_delete():
     assert d.text == "aXf"
 
 
+def test_backspace_and_delete_remove_the_selection():
+    for key in ("backspace", "delete"):
+        d = doc("abc\ndef", (0, 1))
+        d.move_to((1, 2), select=True)
+        d.backspace() if key == "backspace" else d.delete()
+        assert (d.text, d.cur) == ("af", (0, 1)), key
+        d.undo()
+        assert d.text == "abc\ndef"
+
+
 def test_word_motions():
     d = doc("foo bar_baz  qux", (0, 0))
     d.right(word=True)

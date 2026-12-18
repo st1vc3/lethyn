@@ -160,6 +160,15 @@ class EditorPane:
         self._clamp_top()
         self.follow = False
 
+    def replace_text(self, text: str) -> None:
+        """The note's text changed on disk: take the new text as the saved state, as one undoable
+        step. The link popup belonged to the old text."""
+        self.doc.set_text(text)
+        self.saved_text = text
+        self.completion, self._dismissed = None, None
+        if self.vim:
+            self.vim.settle(self.doc)
+
     @property
     def dirty(self) -> bool:
         return self.doc.text != self.saved_text
@@ -177,6 +186,9 @@ class EditorPane:
         if self.completion is None:
             return self.doc.text
         r, c = self.completion.start
+        # The popup belongs to the line it was opened on; anything else is not a link being typed.
+        if not (r < len(self.doc.lines) and 2 <= c <= len(self.doc.lines[r]) and self.doc.lines[r][:c].endswith("[[")):
+            return self.doc.text
         lines = list(self.doc.lines)
         line = lines[r]
         end = line.find("]]", c)
@@ -203,6 +215,11 @@ class EditorPane:
 
     def _advance(self, li: int, sub: int, n: int) -> tuple[int, int]:
         lines, tw = self.doc.lines, self.text_w
+        # A position from before the text changed (e.g. reloaded shorter) starts at its line's top.
+        if li >= len(lines):
+            li, sub = len(lines) - 1, 0
+        elif sub >= len(wrap(lines[li], tw)):
+            sub = 0
         while n > 0:
             if sub + 1 < len(wrap(lines[li], tw)):
                 sub += 1
@@ -283,6 +300,18 @@ class EditorPane:
         good = not q or (items and items[0] and q in self.vault.notes[items[0]].name.lower())
         self.completion = Completion(start, query, items, sel=0 if good else len(items) - 1)
 
+    def forget_missing(self) -> None:
+        """The vault changed: drop popup and switcher entries for notes that are gone."""
+        if comp := self.completion:
+            comp.items = [i for i in comp.items if not i or i in self.vault.notes] or [""]
+            comp.sel = min(comp.sel, len(comp.items) - 1)
+        if sw := self.switcher:
+            # keep the highlight on the same note, so a background rescan doesn't move it
+            picked = sw.items[sw.sel] if sw.sel < len(sw.items) else None
+            self._refresh_switcher()
+            if picked in sw.items:
+                sw.sel = sw.items.index(picked)
+
     def accept_completion(self) -> None:
         comp = self.completion
         if comp is None:
@@ -292,6 +321,9 @@ class EditorPane:
         nid = comp.items[comp.sel] if comp.items else None
         if not nid:
             name = comp.query.strip()
+        elif nid not in self.vault.notes:
+            self.completion = None  # the note was deleted meanwhile
+            return
         else:
             name = self.vault.notes[nid].name
             if self.vault.resolve(name) != nid:

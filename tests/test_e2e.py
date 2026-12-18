@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import os
+import subprocess
 import time
 from pathlib import Path
 
@@ -328,10 +329,14 @@ def test_holding_esc_shows_the_cheatsheet_until_it_is_let_go(run):
 
 def test_without_key_release_events_a_held_esc_still_shows_the_cheatsheet(run):
     k = run(key_events=False)
-    for _ in range(4):
-        k.send(b"\x1b[27u")  # key repeat: the same press, again and again
+    # Holding the key: the same press repeats (every 50 ms here) for as long as it is held. The
+    # sheet shows while they keep coming, so keep sending until it does (polling for a sheet
+    # that comes and goes after a fixed few could miss it on a slow machine).
+    start = time.monotonic()
+    while k.overlay() is None:
+        assert time.monotonic() - start < 5, "no cheatsheet after 5 s of Esc repeats"
+        k.send(b"\x1b[27u")
         time.sleep(0.05)
-    k.wait_for(lambda: k.overlay() is not None, 3, "the cheatsheet")
     k.wait_for(lambda: k.overlay() is None, 3, "the cheatsheet to close once the repeats stop")
 
 
@@ -399,3 +404,35 @@ def test_vim_mode_edits_saves_and_switches_panes(run, vault):
     k.key("ctrl+w")
     k.type("l")
     k.wait_for(lambda: "NORMAL" in k.status(), 3, "back in the editor")
+
+
+def cpu_seconds(pid: int) -> float:
+    out = subprocess.run(["ps", "-o", "time=", "-p", str(pid)], capture_output=True, text=True).stdout
+    total = 0.0
+    for part in out.strip().split(":"):  # [[hh:]mm:]ss.cc
+        total = total * 60 + float(part or 0)
+    return total
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write to a read-only folder")
+def test_edits_that_cannot_be_saved_are_never_lost(run, vault, tmp_path):
+    state = tmp_path / "state"
+    k = run(env={"XDG_STATE_HOME": str(state)})
+    vault.chmod(0o555)  # saving writes a temp file next to the note, then renames it
+    try:
+        k.key("ctrl+end")
+        k.type(" words nobody saved")
+        k.wait_text("Could not save", 5)
+        # While it waits to retry, the app is idle, not spinning on the failing save.
+        cpu = cpu_seconds(k.proc.pid)
+        time.sleep(1)
+        assert cpu_seconds(k.proc.pid) - cpu < 0.3
+        code = k.quit()
+    finally:
+        vault.chmod(0o755)
+    assert code != 0, "quitting with edits that could not be saved is not a clean exit"
+    assert (vault / "Home.md").read_text() == "# Home\n\nSee [[Other]].\n"
+    rescued = list((state / "lethyn" / "unsaved").iterdir())
+    assert len(rescued) == 1 and rescued[0].read_text().endswith("words nobody saved\n")
+    time.sleep(0.1)  # the reader thread takes the last bytes
+    assert str(rescued[0]) in bytes(k.raw).decode(errors="replace"), "the user is told where the text is"

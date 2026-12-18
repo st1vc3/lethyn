@@ -156,3 +156,15 @@ def test_ctrl_n_p_move_by_lines():
     assert d.cur == (1, 0)
     keys(v, d, "<ctrl+n>")
     assert d.cur == (2, 0)
+
+
+def test_text_objects_on_empty_and_multibyte_text():
+    for text, cur in [("", (0, 0)), ("é", (0, 0)), ('a"é"b', (0, 2)), ("日(本)", (0, 3))]:
+        for ks in ['d i "', "d a '", "c i (", "y a b", "d i {", "v i ["]:
+            v, d = setup(text, cur)
+            keys(v, d, ks)
+            r, c = d.cur
+            assert r < len(d.lines) and c <= len(d.lines[r]), (text, ks)
+    v, d = setup('a"é"b', (0, 2))
+    keys(v, d, 'd i "')
+    assert d.text == 'a""b'

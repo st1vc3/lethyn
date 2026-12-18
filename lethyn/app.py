@@ -31,6 +31,7 @@ from .vim import Action
 
 LINK_SYNC_DELAY = 0.25  # s after the last keystroke before links are re-read
 RESCAN_EVERY = 2.0
+SAVE_RETRY = 2.0  # s: after a failed save, try again this much later (the edits stay in the editor)
 MIN_GRAPH_COLS, MIN_EDITOR_COLS = 16, 30
 MIN_GRAPH_ROWS, MIN_FILES_ROWS = 4, 4
 HOLD = 0.4  # s: holding Esc this long shows the cheatsheet
@@ -113,6 +114,7 @@ class App:
         """The vault's notes or links changed: update the graph (animated) and the file tree."""
         self.graph.sync(*self.vault.graph(), origin=origin)
         self.files.refresh()
+        self.pane.forget_missing()
 
     def open(self, nid: str, record: bool = True) -> None:
         if nid == self.pane.note:
@@ -164,11 +166,35 @@ class App:
         try:
             self.vault.save(p.note, text)
         except OSError as e:
-            p.flash(f"Could not save: {e.strerror}")
+            p.flash(f"Could not save: {e.strerror} · your edits are kept, retrying")
+            self.save_due = self.now + SAVE_RETRY
             return
         p.saved_text = text
         self.save_due = None
         self.sync_links()
+
+    def save_or_rescue(self) -> str | None:
+        """The last chance before exiting: save, and if that fails, put the text where the user
+        can find it. Returns what to tell them, if anything."""
+        self.save()
+        p = self.pane
+        if p.note is None or not p.dirty:
+            return None
+        text = p.doc.text
+        try:
+            self.vault.save(p.note, text)
+            return None
+        except OSError as e:
+            why = e.strerror
+        folder = config.xdg_dir("XDG_STATE_HOME", ".local/state") / "unsaved"
+        path = folder / f"{p.note.replace('/', ' - ')} {time.strftime('%Y-%m-%d %H%M%S')}.md"
+        text = text if text.endswith("\n") else text + "\n"
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        except OSError as e:
+            return f"could not save “{p.note}” ({why}), nor keep a copy ({e.strerror}). Your text:\n\n{text}"
+        return f"could not save “{p.note}” ({why}). Your text is in {path}"
 
     def sync_links(self) -> None:
         """Push the editor's text into the vault model and animate any link changes."""
@@ -189,8 +215,7 @@ class App:
         if p.note in changed:
             disk = self.vault.notes.get(p.note)
             if disk is not None and not p.dirty and disk.text != p.doc.text:
-                p.doc.set_text(disk.text)
-                p.saved_text = disk.text
+                p.replace_text(disk.text)
                 self._seen_version = p.doc.version
                 p.flash("Reloaded: changed on disk")
             elif disk is not None and p.dirty:
@@ -687,6 +712,17 @@ def interactive(vault: Vault, args: argparse.Namespace, cfg: Config) -> None:
         raise SystemExit("Needs an interactive terminal (try --snapshot out.png for headless).")
 
     app = App(vault, args.open, args.export_dir, cfg)
+    unsaved: list[str] = []  # what to say once the terminal is back to normal
+    try:
+        _interactive(app, args, unsaved)
+    finally:
+        for msg in unsaved:
+            print(f"lethyn: {msg}", file=sys.stderr)
+    if unsaved:
+        raise SystemExit(1)
+
+
+def _interactive(app: App, args: argparse.Namespace, unsaved: list[str]) -> None:
     with Terminal() as term:
         caps = probe(term)
         if not caps.graphics:
@@ -733,7 +769,7 @@ def interactive(vault: Vault, args: argparse.Namespace, cfg: Config) -> None:
         cursor_shape = 5  # blinking bar cursor, like a GUI editor (a block in vim's normal mode)
         term.write(b"\x1b[5 q")
         overlay = False  # the cheatsheet image is up
-        frame_dt = 1 / (args.fps or cfg.fps)
+        frame_dt = 1 / (args.fps or app.config.fps)
         last_frame = time.perf_counter() - frame_dt
         last_split = (app.graph_cols, app.graph_rows)
         moving, pending, full = True, b"", True
@@ -814,7 +850,8 @@ def interactive(vault: Vault, args: argparse.Namespace, cfg: Config) -> None:
                 full = False
         finally:
             signal.set_wakeup_fd(-1)
-            app.save()
+            if msg := app.save_or_rescue():
+                unsaved.append(msg)
             term.write(b"\x1b]22;default\x1b\\")
 
 
@@ -866,8 +903,7 @@ def _version() -> str:
 
 
 def default_demo_dir() -> Path:
-    cache = Path(os.environ.get("XDG_CACHE_HOME", "~/.cache")).expanduser()
-    return cache / "lethyn" / "demo-vault"
+    return config.xdg_dir("XDG_CACHE_HOME", ".cache") / "demo-vault"
 
 
 def main(argv: list[str] | None = None) -> None:

@@ -38,9 +38,13 @@ class Config:
     path: Path | None = None  # the file this came from
 
 
+def xdg_dir(var: str, fallback: str) -> Path:
+    """lethyn's folder under an XDG base directory: `$VAR/lethyn`, or `~/<fallback>/lethyn`."""
+    return Path(os.environ.get(var) or Path("~") / fallback).expanduser() / "lethyn"
+
+
 def default_path() -> Path:
-    base = Path(os.environ.get("XDG_CONFIG_HOME") or "~/.config").expanduser()
-    folder = base / "lethyn"
+    folder = xdg_dir("XDG_CONFIG_HOME", ".config")
     for name in ("lethyn.yml", "lethyn.yaml"):
         if (folder / name).exists():
             return folder / name

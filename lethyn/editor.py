@@ -204,7 +204,7 @@ class Document:
 
     def backspace(self, word: bool = False) -> None:
         if sel := self.selection():
-            self.replace(*sel)
+            self.replace(*sel, "")
             return
         r, c = self.cur
         line = self.lines[r]
@@ -217,7 +217,7 @@ class Document:
 
     def delete(self, word: bool = False) -> None:
         if sel := self.selection():
-            self.replace(*sel)
+            self.replace(*sel, "")
             return
         end = self._word_right(self.cur) if word else self._next(self.cur)
         if end != self.cur:
