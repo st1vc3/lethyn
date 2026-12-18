@@ -176,6 +176,34 @@ fn click_a_file_in_the_browser() {
 }
 
 #[test]
+fn edits_that_cannot_be_saved_are_never_lost() {
+    use std::os::unix::fs::PermissionsExt;
+    let c = ctx();
+    let state = c.config.with_file_name("state");
+    let env = vec![("XDG_STATE_HOME".to_string(), state.to_string_lossy().into_owned())];
+    let mut k = c.run_with(Options { env, ..Options::default() });
+    let mode = |m| std::fs::set_permissions(&c.vault, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555); // saving writes a temp file next to the note, then renames it
+    k.key(&["ctrl+end"]);
+    k.type_text(" words nobody saved");
+    k.wait_for("the save error", 5.0, |k| k.text().contains("Could not save"));
+    // While it waits to retry, the app is idle, not spinning on the failing save.
+    let cpu = k.cpu_seconds();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(k.cpu_seconds() - cpu < 0.3, "busy while the save fails: {:.2}s", k.cpu_seconds() - cpu);
+    let code = k.quit();
+    mode(0o755);
+    assert_ne!(code, 0, "quitting with edits that could not be saved is not a clean exit");
+    assert_eq!(std::fs::read_to_string(c.vault.join("Home.md")).unwrap(), "# Home\n\nSee [[Other]].\n");
+    let rescued: Vec<PathBuf> =
+        std::fs::read_dir(state.join("lethyn/unsaved")).unwrap().flatten().map(|e| e.path()).collect();
+    assert_eq!(rescued.len(), 1, "{rescued:?}");
+    assert!(std::fs::read_to_string(&rescued[0]).unwrap().ends_with("words nobody saved\n"));
+    let said = String::from_utf8_lossy(&k.raw()).into_owned();
+    assert!(said.contains(&*rescued[0].to_string_lossy()), "the user is told where the text is");
+}
+
+#[test]
 fn click_a_node_in_the_graph() {
     let c = ctx();
     std::fs::remove_file(c.vault.join("Notes/Idea.md")).unwrap(); // exactly two notes: see below

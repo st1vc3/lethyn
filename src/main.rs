@@ -125,11 +125,7 @@ fn main() -> ExitCode {
 }
 
 fn default_demo_dir() -> PathBuf {
-    let cache = match std::env::var("XDG_CACHE_HOME") {
-        Ok(s) if !s.is_empty() => config::expand_user(Path::new(&s)),
-        _ => config::home().join(".cache"),
-    };
-    cache.join("lethyn").join("demo-vault")
+    config::xdg_dir("XDG_CACHE_HOME", ".cache").join("demo-vault")
 }
 
 fn run(args: Args) -> Result<(), Fail> {
@@ -207,12 +203,20 @@ fn interactive(vault: Vault, args: &Args, cfg: Config) -> Result<(), Fail> {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         main_loop(&mut app, &term, caps, transport, args, fps)
     }));
-    app.save();
+    let unsaved = app.save_or_rescue();
     term.write(b"\x1b]22;default\x1b\\");
     drop(term);
     match result {
-        Ok(r) => r,
-        Err(panic) => std::panic::resume_unwind(panic),
+        Err(panic) => {
+            if let Some(msg) = unsaved {
+                eprintln!("lethyn: {msg}");
+            }
+            std::panic::resume_unwind(panic)
+        }
+        Ok(r) => match unsaved {
+            Some(msg) => r.and(Err(Fail(format!("lethyn: {msg}")))),
+            None => r,
+        },
     }
 }
 

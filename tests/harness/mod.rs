@@ -603,6 +603,16 @@ impl FakeKitty {
         None
     }
 
+    /// CPU time the app has used so far, in seconds.
+    pub fn cpu_seconds(&self) -> f64 {
+        let out = Command::new("ps").args(["-o", "time=", "-p", &self.child.id().to_string()]).output().unwrap();
+        // [[hh:]mm:]ss.cc
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .split(':')
+            .fold(0.0, |acc, p| acc * 60.0 + p.parse::<f64>().unwrap_or(0.0))
+    }
+
     /// Quit with ctrl+q; returns the exit code.
     pub fn quit(&mut self) -> i32 {
         self.expect_exit = true;

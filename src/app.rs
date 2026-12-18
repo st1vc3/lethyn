@@ -24,6 +24,8 @@ use crate::vim;
 /// s after the last keystroke before links are re-read
 pub const LINK_SYNC_DELAY: f64 = 0.25;
 pub const RESCAN_EVERY: f64 = 2.0;
+/// After a failed save, try again this much later (the edits stay in the editor meanwhile).
+const SAVE_RETRY: f64 = 2.0;
 const MIN_GRAPH_COLS: i32 = 16;
 const MIN_EDITOR_COLS: i32 = 30;
 const MIN_GRAPH_ROWS: i32 = 4;
@@ -371,12 +373,39 @@ impl App {
         }
         let text = self.pane.doc.text();
         if let Err(e) = self.vault.save(&note, &text) {
-            self.pane.flash(&format!("Could not save: {}", strerror(&e)));
+            self.pane.flash(&format!("Could not save: {} · your edits are kept, retrying", strerror(&e)));
+            self.save_due = Some(self.now + SAVE_RETRY);
             return;
         }
         self.pane.saved_text = text;
         self.save_due = None;
         self.sync_links();
+    }
+
+    /// The last chance before exiting: save, and if that fails, put the text where the user can
+    /// find it. Returns what to tell them, if anything.
+    pub fn save_or_rescue(&mut self) -> Option<String> {
+        self.save();
+        let note = self.pane.note.clone().filter(|_| self.pane.dirty())?;
+        let text = self.pane.doc.text();
+        let why = match self.vault.save(&note, &text) {
+            Ok(()) => return None,
+            Err(e) => strerror(&e),
+        };
+        let dir = crate::config::xdg_dir("XDG_STATE_HOME", ".local/state").join("unsaved");
+        let file = format!("{} {}.md", note.replace('/', " - "), chrono::Local::now().format("%Y-%m-%d %H%M%S"));
+        let path = dir.join(file);
+        let mut text = text;
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &text)) {
+            Ok(()) => Some(format!("could not save “{note}” ({why}). Your text is in {}", path.display())),
+            Err(e) => Some(format!(
+                "could not save “{note}” ({why}), nor keep a copy ({}). Your text:\n\n{text}",
+                strerror(&e)
+            )),
+        }
     }
 
     /// Push the editor's text into the vault model and animate any link changes.
@@ -1478,6 +1507,22 @@ mod tests {
         assert!(app.pane.doc.text().is_empty()); // and typed nothing
         ev(&mut app, "ctrl+g");
         assert_eq!(app.focus, Focus::Graph);
+    }
+
+    #[test]
+    fn a_failed_save_is_retried_later_not_every_frame() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let mut app = make_app(d.path(), &[("Home", "text")]);
+        let mode = |m| std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o555);
+        typed(&mut app, "x");
+        app.save();
+        assert!(app.pane.message.contains("Could not save") && app.pane.dirty());
+        assert!(app.save_due.is_some_and(|t| t >= app.now + 1.0));
+        mode(0o755);
+        assert_eq!(app.save_or_rescue(), None); // writable again: saved, nothing to rescue
+        assert!(!app.pane.dirty());
     }
 
     #[test]

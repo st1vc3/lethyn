@@ -74,12 +74,17 @@ pub fn expand_user(path: &Path) -> PathBuf {
     }
 }
 
-pub fn default_path() -> PathBuf {
-    let base = match std::env::var("XDG_CONFIG_HOME") {
-        Ok(s) if !s.is_empty() => PathBuf::from(s),
-        _ => home().join(".config"),
+/// lethyn's folder under an XDG base directory: `$VAR/lethyn`, or `~/<fallback>/lethyn`.
+pub fn xdg_dir(var: &str, fallback: &str) -> PathBuf {
+    let base = match std::env::var(var) {
+        Ok(s) if !s.is_empty() => expand_user(Path::new(&s)),
+        _ => home().join(fallback),
     };
-    let folder = base.join("lethyn");
+    base.join("lethyn")
+}
+
+pub fn default_path() -> PathBuf {
+    let folder = xdg_dir("XDG_CONFIG_HOME", ".config");
     for name in ["lethyn.yml", "lethyn.yaml"] {
         if folder.join(name).exists() {
             return folder.join(name);
