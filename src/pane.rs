@@ -10,6 +10,7 @@ use crate::clock;
 use crate::editor::{Document, EditKind, Pos, col_at_x, prev_boundary, row_of, text_width, wrap};
 use crate::kitty::{Event, Mouse};
 use crate::markdown::{BlockState, Kind, highlight, line_states, link_at};
+use crate::plural;
 use crate::screen::{Style, Surface};
 use crate::theme::Theme;
 use crate::vault::Vault;
@@ -676,9 +677,9 @@ impl EditorPane {
         let links = self.note.as_ref().and_then(|n| vault.notes.get(n)).map_or(0, |n| n.links.len());
         let col = self.doc.lines[r][..c].chars().count();
         let mut parts = vec![
-            format!("{} backlinks", self.backlinks),
-            format!("{links} links"),
-            format!("{words} words"),
+            plural(self.backlinks, "backlink"),
+            plural(links, "link"),
+            plural(words, "word"),
             format!("Ln {}, Col {}", r + 1, col + 1),
         ];
         let follow = if self.vim.is_some() { "gf open link" } else { "ctrl+enter open link" };

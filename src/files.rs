@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::clock;
 use crate::kitty::Mouse;
+use crate::plural;
 use crate::screen::{Style, Surface};
 use crate::theme::{Rgb, Theme};
 use crate::vault::{Vault, note_name};
@@ -227,7 +228,7 @@ impl FileTree {
         s.fill(0, 0, s.w, rule, '─');
         let title = Style::new(if self.focused { t.accent } else { t.files_muted }, base).bold(self.focused);
         let x = s.put(2, 0, " Files ", title, None);
-        s.put(x, 0, &format!("{} notes ", vault.notes.len()), Style::new(t.files_faint, base), None);
+        s.put(x, 0, &format!("{} ", plural(vault.notes.len(), "note")), Style::new(t.files_faint, base), None);
         let now = clock::now();
         for y in 1..s.h {
             let i = self.top + y as usize - 1;

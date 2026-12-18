@@ -59,7 +59,13 @@ static FENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(```|~~~)").un
 static HEADING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(#{1,6})(\s+)").unwrap());
 static QUOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\s*>+\s?)").unwrap());
 static LIST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\s*)([-*+]|\d+[.)])(\s+)(\[([ xX])\](\s|$))?").unwrap());
-static HR: LazyLock<FancyRegex> = LazyLock::new(|| FancyRegex::new(r"^\s*([-*_])(\s*\1){2,}\s*$").unwrap());
+
+/// A horizontal rule: three or more of the same `-`, `*` or `_`, maybe spaced out.
+fn is_rule(line: &str) -> bool {
+    let t = line.trim();
+    let Some(c) = t.chars().next().filter(|c| matches!(c, '-' | '*' | '_')) else { return false };
+    t.chars().all(|ch| ch == c || ch.is_whitespace()) && t.chars().filter(|&ch| ch == c).count() >= 3
+}
 static INLINE: LazyLock<FancyRegex> = LazyLock::new(|| {
     FancyRegex::new(concat!(
         r"(?P<code>`[^`]+`)",
@@ -118,7 +124,7 @@ pub fn highlight(line: &str, state: BlockState, resolved: &mut dyn FnMut(&str) -
         }
         BlockState::Plain => {}
     }
-    if !line.trim().is_empty() && HR.is_match(line).unwrap_or(false) {
+    if is_rule(line) {
         return vec![(0, line.len(), Kind::Hr)];
     }
 
@@ -284,6 +290,17 @@ mod tests {
         use BlockState::*;
         assert_eq!(line_states(&lines), [FrontMatter, FrontMatter, FrontMatter, Plain, Code, Code, Code, Plain]);
         assert_eq!(styles("- - -", true), [("- - -", Kind::Hr)]);
+    }
+
+    #[test]
+    fn horizontal_rules() {
+        for line in ["---", "***", "___", " - - - ", "*  *  *  *", "-\t-\t-"] {
+            assert!(is_rule(line), "{line:?}");
+        }
+        for line in ["", "--", "-*-", "--- x", "- - a", "==="] {
+            assert!(!is_rule(line), "{line:?}");
+        }
+        assert!(is_rule(&"- ".repeat(500_000))); // no backtracking blow-up on a huge line
     }
 
     #[test]

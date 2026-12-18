@@ -14,6 +14,7 @@ use indexmap::IndexMap;
 
 use crate::kitty::Mouse;
 use crate::physics::{Simulation, Vec2};
+use crate::plural;
 use crate::pyrandom::PyRandom;
 use crate::render::{Frame, Renderer, Rgba, rgb_f};
 use crate::theme::Theme;
@@ -597,8 +598,16 @@ impl GraphView {
             }
         }
         let span = [(hi[0] - lo[0]).max(1.0), (hi[1] - lo[1]).max(1.0)];
-        let zoom = (self.w as f64 / span[0]).min(self.h as f64 / span[1]) * 0.86 / self.dpr;
-        ([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0], zoom.min(3.0))
+        let (w, h, dpr) = (self.w as f64, self.h as f64, self.dpr);
+        // Keep clear of the title (top) and the HUD plus the lowest node's label (bottom), and
+        // leave room at the sides for labels; on a large graph the proportional margin rules.
+        // (capped, so a small view still has room for the graph)
+        let (top, bottom, side) = ((34.0 * dpr).min(h * 0.12), (56.0 * dpr).min(h * 0.2), (28.0 * dpr).min(w * 0.1));
+        let fit = ((w - 2.0 * side).max(1.0) / span[0]).min((h - top - bottom).max(1.0) / span[1]);
+        let scale = fit.min((w / span[0]).min(h / span[1]) * 0.86).min(3.0 * dpr);
+        // centre the nodes in the band between title and HUD
+        let shift = (bottom - top) / 2.0 / scale;
+        ([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0 + shift], scale / dpr)
     }
 
     pub fn zoom_at(&mut self, x: f64, y: f64, factor: f64) {
@@ -803,7 +812,13 @@ impl GraphView {
         let (pad, gap, w) = (4.0 * self.dpr, 2.0 * self.dpr, self.w as f64);
         let mut order: Vec<usize> = (0..f.labels.len()).collect();
         order.sort_by(|&a, &b| nodes[b].1.total_cmp(&nodes[a].1));
-        let mut placed: Vec<[f64; 4]> = Vec::with_capacity(order.len());
+        // The title and HUD come first: a label doesn't cover them.
+        let (h, dpr) = (self.h as f64, self.dpr);
+        let mut placed: Vec<[f64; 4]> = (self.renderer.hud_layout(f, w, h, dpr).into_iter())
+            .map(|(text, x, y, px, _)| {
+                [x - gap, y - px * 0.8, x + self.renderer.text_width(text, px) + gap, y + px * 0.25]
+            })
+            .collect();
         self.occluded.clear();
         for k in order {
             let (node, priority) = nodes[k];
@@ -833,15 +848,15 @@ impl GraphView {
             title: "Graph view".into(),
             title_rgb: if self.focused { th.accent } else { th.graph_hud },
             hud_left: format!(
-                "{} notes · {} links",
-                self.keys.iter().filter(|k| !is_unresolved(k)).count(),
-                self.edges.len()
+                "{} · {}",
+                plural(self.keys.iter().filter(|k| !is_unresolved(k)).count(), "note"),
+                plural(self.edges.len(), "link")
             ),
             ..Frame::default()
         };
         let (focus, _) = self.focus();
         if let Some(i) = focus {
-            f.hud_right = format!("{}  ·  {} links", self.names[i], self.nbrs.get(i).map_or(0, Vec::len));
+            f.hud_right = format!("{}  ·  {}", self.names[i], plural(self.nbrs.get(i).map_or(0, Vec::len), "link"));
         }
         let mut label_nodes = vec![];
         if n == 0 {

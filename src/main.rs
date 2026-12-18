@@ -109,6 +109,11 @@ impl<E: std::fmt::Display> From<E> for Fail {
     }
 }
 
+/// "1 note", "3 notes": a count with its noun.
+pub fn plural(n: usize, noun: &str) -> String {
+    if n == 1 { format!("1 {noun}") } else { format!("{n} {noun}s") }
+}
+
 fn main() -> ExitCode {
     match run(Args::parse()) {
         Ok(()) => ExitCode::SUCCESS,

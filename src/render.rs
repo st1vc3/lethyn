@@ -538,20 +538,34 @@ impl Renderer {
         }
 
         // --- HUD ---------------------------------------------------------------------------
-        let hud = 11.0 * dpr;
-        let pad = 10.0 * dpr;
-        let hud_color = color([hud_rgb[0] as f64, hud_rgb[1] as f64, hud_rgb[2] as f64, 255.0], None);
-        self.draw_text(pm, &f.hud_left, pad, height - pad, hud, hud_color);
+        for (text, x, y, px, title) in self.hud_layout(f, width, height, dpr) {
+            let c = rgb_f(if title { f.title_rgb } else { hud_rgb });
+            self.draw_text(pm, text, x, y, px, color([c[0], c[1], c[2], 255.0], None));
+        }
+    }
+
+    /// Where the title and HUD texts go: (text, left, baseline, size, is the title).
+    pub fn hud_layout<'f>(
+        &mut self,
+        f: &'f Frame,
+        width: f64,
+        height: f64,
+        dpr: f64,
+    ) -> Vec<(&'f str, f64, f64, f64, bool)> {
+        let (hud, title, pad) = (11.0 * dpr, 12.0 * dpr, 10.0 * dpr);
+        let mut out = vec![];
+        if !f.hud_left.is_empty() {
+            out.push((f.hud_left.as_str(), pad, height - pad, hud, false));
+        }
         if !f.hud_right.is_empty() {
             let w = self.text_width(&f.hud_right, hud);
-            self.draw_text(pm, &f.hud_right, width - pad - w, height - pad, hud, hud_color);
+            out.push((f.hud_right.as_str(), width - pad - w, height - pad, hud, false));
         }
         if !f.title.is_empty() {
-            let title = 12.0 * dpr;
-            let c = rgb_f(f.title_rgb);
             let w = self.text_width(&f.title, title);
-            self.draw_text(pm, &f.title, (width - w) / 2.0, pad + title, title, color([c[0], c[1], c[2], 255.0], None));
+            out.push((f.title.as_str(), (width - w) / 2.0, pad + title, title, true));
         }
+        out
     }
 }
 

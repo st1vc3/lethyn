@@ -182,8 +182,9 @@ fn click_a_node_in_the_graph() {
     let mut k = c.run();
     k.settle(0.6);
     let img = k.image();
-    // The open note is drawn in the accent colour. With two notes the auto-fit centres their
-    // midpoint, so the other note sits mirrored through the centre of the image.
+    // The open note and its link to the other note are drawn in the accent colour: the link
+    // ends under the other note's disc, so the accent pixel farthest from the open note is on
+    // that disc's rim, and a little further along is its middle.
     let near: Vec<(usize, usize)> = img
         .pixels()
         .filter(|(_, _, p)| (0..3).map(|i| (p[i] as i32 - ACCENT[i]).abs()).sum::<i32>() < 40)
@@ -201,7 +202,13 @@ fn click_a_node_in_the_graph() {
     let blob: Vec<&(usize, usize)> = near.iter().filter(|&&(x, y)| bin(x, y) == (bx, by)).collect();
     let ax = blob.iter().map(|p| p.0 as f64).sum::<f64>() / blob.len() as f64;
     let ay = blob.iter().map(|p| p.1 as f64).sum::<f64>() / blob.len() as f64;
-    let (ox, oy) = ((img.w as f64 - ax).round() as i64, (img.h as f64 - ay).round() as i64);
+    let d = |&&(x, y): &&(usize, usize)| (x as f64 - ax).hypot(y as f64 - ay);
+    let far = near.iter().max_by(|a, b| d(a).total_cmp(&d(b))).unwrap();
+    let len = d(&far);
+    let (ox, oy) = (
+        (far.0 as f64 + (far.0 as f64 - ax) / len * 4.0) as i64,
+        (far.1 as f64 + (far.1 as f64 - ay) / len * 4.0) as i64,
+    );
     k.mouse_with(0.0, 0.0, "move", false, false, Some((ox, oy)));
     k.mouse_with(0.0, 0.0, "click", false, false, Some((ox, oy)));
     k.wait_for("clicking the Other node", 3.0, |k| header(k).contains("Other"));

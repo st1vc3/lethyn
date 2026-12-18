@@ -10,11 +10,9 @@ use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use fancy_regex::Regex as FancyRegex;
 use indexmap::IndexMap;
 use regex::Regex;
 
-static FENCE: LazyLock<FancyRegex> = LazyLock::new(|| FancyRegex::new(r"(?ms)^(\s*)(```|~~~).*?^\1\2[^\n]*$").unwrap());
 static INLINE_CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`[^`\n]*`").unwrap());
 pub static WIKILINK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"!?\[\[([^\[\]|#^\n]*)([#^][^\[\]|\n]*)?(\|[^\[\]\n]*)?\]\]").unwrap());
@@ -29,9 +27,54 @@ pub fn unquote(s: &str) -> String {
     percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned()
 }
 
+/// Byte ranges of fenced code blocks: from a line opening with ``` or ~~~ to the next line that
+/// starts with the same indentation and fence, without the final newline. A fence that is never
+/// closed is not a block. O(n log n), so a note of any size is fine.
+pub fn fences(text: &str) -> Vec<(usize, usize)> {
+    // Every line that could open or close a block: (start, end, indentation + fence).
+    let mut lines: Vec<(usize, usize, &str)> = vec![];
+    let mut at = 0;
+    for line in text.split('\n') {
+        let indent = line.len() - line.trim_start().len();
+        if let Some(f) = ["```", "~~~"].into_iter().find(|f| line[indent..].starts_with(f)) {
+            lines.push((at, at + line.len(), &line[..indent + f.len()]));
+        }
+        at += line.len() + 1;
+    }
+    let mut by_key: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (k, l) in lines.iter().enumerate() {
+        by_key.entry(l.2).or_default().push(k);
+    }
+    let mut out = vec![];
+    let mut k = 0;
+    while k < lines.len() {
+        let same = &by_key[lines[k].2];
+        match same.get(same.partition_point(|&m| m <= k)) {
+            Some(&close) => {
+                out.push((lines[k].0, lines[close].1));
+                k = close + 1;
+            }
+            None => k += 1,
+        }
+    }
+    out
+}
+
+/// `text` without the given (sorted, disjoint) byte ranges.
+fn without(text: &str, ranges: &[(usize, usize)]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for &(a, b) in ranges {
+        out.push_str(&text[at..a]);
+        at = b;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
 /// Link targets in order of appearance, ignoring code blocks and inline code.
 pub fn link_targets(text: &str) -> Vec<String> {
-    let text = FENCE.replace_all(text, "");
+    let text = without(text, &fences(text));
     let text = INLINE_CODE.replace_all(&text, "");
     let mut found: Vec<(usize, String)> =
         WIKILINK.captures_iter(&text).map(|c| (c.get(0).unwrap().start(), c[1].trim().to_string())).collect();
@@ -129,7 +172,7 @@ fn join_id(folder: &str, name: &str) -> String {
 
 /// Byte ranges of fenced code blocks and inline code, where links are not links.
 fn code_ranges(text: &str) -> Vec<(usize, usize)> {
-    let mut out: Vec<(usize, usize)> = FENCE.find_iter(text).flatten().map(|m| (m.start(), m.end())).collect();
+    let mut out = fences(text);
     out.extend(INLINE_CODE.find_iter(text).map(|m| (m.start(), m.end())));
     out
 }
@@ -657,6 +700,38 @@ mod tests {
     fn link_targets_cover_wikilinks_aliases_headings_embeds_and_md_links() {
         let text = "[[A]] [[B|alias]] [[C#Head]] ![[D]] [x](Sub/E%20F.md) [web](https://x.y/a.md)";
         assert_eq!(link_targets(text), ["A", "B", "C", "D", "Sub/E F"]);
+    }
+
+    #[test]
+    fn fences_pair_like_the_old_regex() {
+        let text = "a\n```\nx\n```\nb";
+        assert_eq!(fences(text), [(2, 11)]);
+        // a different fence or indentation doesn't close; the closing line may carry text
+        let text = "```\n~~~\n  ```\n``` end\nz";
+        assert_eq!(&text[fences(text)[0].0..fences(text)[0].1], "```\n~~~\n  ```\n``` end");
+        // an unclosed fence is no block, and doesn't hide a later one
+        let text = "```\nopen\n  ~~~\n[[in]]\n  ~~~\n[[out]]";
+        assert_eq!(link_targets(text), ["out"]);
+        assert!(fences("```\nnever closed [[x]]").is_empty());
+        assert_eq!(link_targets("```\nnever closed [[x]]"), ["x"]);
+        assert_eq!(fences("``` \r\nx\r\n```\r\n"), [(0, 13)]); // the \r stays on the line, as with $
+    }
+
+    #[test]
+    fn huge_notes_are_fine() {
+        let text = "word [[ok]] `[[code]]` ".repeat(50).add_line().repeat(40_000) + "```\n[[hidden]]\n```";
+        let links = link_targets(&text);
+        assert_eq!(links.len(), 2_000_000);
+        assert!(links.iter().all(|l| l == "ok"));
+    }
+
+    trait AddLine {
+        fn add_line(self) -> String;
+    }
+    impl AddLine for String {
+        fn add_line(self) -> String {
+            self + "\n"
+        }
     }
 
     #[test]
