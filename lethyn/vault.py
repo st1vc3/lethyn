@@ -12,6 +12,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import quote, unquote
 
 _FENCE = re.compile(r"^(\s*)(```|~~~).*?^\1\2[^\n]*$", re.M | re.S)
@@ -34,11 +35,25 @@ def safe_name(name: str) -> str:
     return _BAD_NAME.sub("", name).strip().strip(".") or "Untitled"
 
 
+class Stamp(NamedTuple):
+    """What a note's file looked like. Any difference means it changed: the modification time
+    alone misses a write within the file system's clock tick (milliseconds on Linux), the size
+    and inode catch nearly all of those, including editors that save by replacing the file."""
+
+    mtime: float = 0.0
+    size: int = 0
+    ino: int = 0
+
+    @staticmethod
+    def of(st: os.stat_result) -> Stamp:
+        return Stamp(st.st_mtime, st.st_size, st.st_ino)
+
+
 @dataclass
 class Note:
     id: str  # relative path without .md, "/" separated
     text: str
-    mtime: float = 0.0
+    stamp: Stamp = Stamp()  # the file as last read or written
     links: list[str] = field(default_factory=list)  # raw link targets
 
     @property
@@ -127,9 +142,9 @@ class Vault:
     def path(self, note_id: str) -> Path:
         return self.root / f"{note_id}.md"
 
-    def _walk(self) -> tuple[dict[str, float], set[str]]:
-        """Notes (id -> mtime) and folders on disk."""
-        found: dict[str, float] = {}
+    def _walk(self) -> tuple[dict[str, Stamp], set[str]]:
+        """Notes (id -> file stamp) and folders on disk."""
+        found: dict[str, Stamp] = {}
         folders: set[str] = set()
         stack = [self.root]
         while stack:
@@ -145,8 +160,11 @@ class Vault:
                         folders.add(Path(e.path).relative_to(self.root).as_posix())
                         stack.append(Path(e.path))
                     elif e.name.endswith(".md") and e.is_file():
-                        rel = Path(e.path).relative_to(self.root).as_posix()[:-3]
-                        found[rel] = e.stat().st_mtime
+                        try:
+                            st = e.stat()
+                        except OSError:
+                            continue  # deleted since the listing
+                        found[Path(e.path).relative_to(self.root).as_posix()[:-3]] = Stamp.of(st)
         return found, folders
 
     def scan(self) -> set[str]:
@@ -155,14 +173,14 @@ class Vault:
         changed = set(self.notes) - set(found)
         for nid in changed:
             del self.notes[nid]
-        for nid, mtime in found.items():
+        for nid, stamp in found.items():
             note = self.notes.get(nid)
-            if note is None or note.mtime != mtime:
+            if note is None or note.stamp != stamp:
                 try:
                     text = self.path(nid).read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     continue
-                self.notes[nid] = Note(nid, text, mtime, link_targets(text))
+                self.notes[nid] = Note(nid, text, stamp, link_targets(text))
                 changed.add(nid)
         if changed:
             self._index()
@@ -175,7 +193,7 @@ class Vault:
         tmp.write_text(text, encoding="utf-8")
         os.replace(tmp, path)
         self.set_text(note_id, text)
-        self.notes[note_id].mtime = path.stat().st_mtime
+        self.notes[note_id].stamp = Stamp.of(path.stat())
 
     def create(self, name: str, folder: str = "") -> str:
         """Create an empty note (or return the existing one) and return its id."""
@@ -246,7 +264,7 @@ class Vault:
         target.parent.mkdir(parents=True, exist_ok=True)
         os.replace(self.path(old), target)
         note = self.notes.pop(old)
-        note.id, note.mtime = new, target.stat().st_mtime
+        note.id, note.stamp = new, Stamp.of(target.stat())
         self.notes[new] = note
         self._add_folders_of(new)
         self._index()
@@ -348,7 +366,7 @@ class Vault:
         """Note ids ranked by a simple fuzzy match on the name (then the path)."""
         q = query.lower().strip()
         if not q:
-            return sorted(self.notes, key=lambda i: -self.notes[i].mtime)[:limit]
+            return sorted(self.notes, key=lambda i: -self.notes[i].stamp.mtime)[:limit]
         scored = []
         for nid, note in self.notes.items():
             s = fuzzy_score(q, note.name.lower())

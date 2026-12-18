@@ -94,7 +94,7 @@ class App:
         self.resync()
         if start is None or start not in vault.notes:
             hit = vault.resolve(start) if start else None
-            start = hit or max(vault.notes, key=lambda i: vault.notes[i].mtime)
+            start = hit or max(vault.notes, key=lambda i: vault.notes[i].stamp.mtime)
         self.open(start)
         self.pane.flash("hold Esc for all keys · cmd+p opens notes · i to type" if cfg.vim
                         else "hold Esc for all keys · ctrl+p opens notes · [[ links them")

@@ -423,7 +423,9 @@ def test_edits_that_cannot_be_saved_are_never_lost(run, vault, tmp_path):
         k.key("ctrl+end")
         k.type(" words nobody saved")
         k.wait_text("Could not save", 5)
-        # While it waits to retry, the app is idle, not spinning on the failing save.
+        # While it waits to retry, the app is idle, not spinning on the failing save (measured
+        # once the graph has settled, so its animation doesn't count).
+        k.settle(0.5)
         cpu = cpu_seconds(k.proc.pid)
         time.sleep(1)
         assert cpu_seconds(k.proc.pid) - cpu < 0.3

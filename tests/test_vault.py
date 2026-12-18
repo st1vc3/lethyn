@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 from lethyn.vault import UNRESOLVED, Vault, fuzzy_score, link_targets, write_demo_vault
@@ -44,6 +45,16 @@ def test_scan_picks_up_external_changes(tmp_path):
     (tmp_path / "a.md").unlink()
     assert v.scan() == {"a"}
     assert set(v.notes) == {"b"}
+
+
+def test_an_edit_in_the_same_clock_tick_is_noticed(tmp_path):
+    v = Vault(tmp_path)
+    v.save("Note", "one")
+    path = tmp_path / "Note.md"
+    before = path.stat()
+    path.write_text("two [[x]]")
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))  # as if it happened in the same tick
+    assert v.scan() == {"Note"} and v.notes["Note"].text == "two [[x]]"
 
 
 def test_save_and_create(tmp_path):

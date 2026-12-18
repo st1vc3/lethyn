@@ -1,6 +1,9 @@
 """Headless end-to-end flows through App (everything but the terminal)."""
 
+import os
 import time as _time
+
+import pytest
 
 from lethyn.app import HOLD, App
 from lethyn.config import Config
@@ -302,3 +305,19 @@ def test_leaving_the_window_clears_every_hover(tmp_path):
     app.on_mouse(Mouse(10, 10, 3, True, True, 0, leave=True), 10, 10, 50, 50)
     assert app.graph.hover is None and app.files.hover is None and app.pane.hover_link is None
     assert app.pane.note == "Home"  # and nothing was clicked or dragged
+
+
+def test_a_failed_save_is_retried_later_not_every_frame(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root can write to a read-only folder")
+    app = make_app(tmp_path, {"Home": "text"})
+    tmp_path.chmod(0o555)
+    try:
+        type_keys(app, "x")
+        app.save()
+        assert "Could not save" in app.pane.message and app.pane.dirty
+        assert app.save_due is not None and app.save_due >= app.now + 1
+    finally:
+        tmp_path.chmod(0o755)
+    assert app.save_or_rescue() is None  # writable again: saved, nothing to rescue
+    assert not app.pane.dirty
