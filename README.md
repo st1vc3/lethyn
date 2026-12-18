@@ -155,6 +155,12 @@ Options: `--open NOTE`, `--config FILE`, `--init-config`, `--[no-]transparent`, 
 `--dpr` (graph UI scale). Set `LETHYN_INPUT_LOG=file` to log raw input bytes.
 
 ```sh
-uv run pytest      # tests
+uv run pytest      # unit and end-to-end tests
 uv run ruff check  # lint
+LETHYN_STRESS_SEEDS=200 uv run pytest tests/test_stress.py   # deeper random-input run
 ```
+
+CI (`.github/workflows/ci.yml`) runs all of these on macOS and Linux for every push.
+
+If a note can't be saved (read-only folder, full disk), the editor keeps the text and retries;
+quitting then writes it to `~/.local/state/lethyn/unsaved/` and says where.
