@@ -192,11 +192,14 @@ fn layout(r: &mut Renderer, secs: &[&Section], px: f64, max_w: f64, max_h: f64) 
     let mut best: Option<Layout> = None;
     for n in fit..=most {
         let col_w = if n == fit { natural } else { (max_w - 2.0 * pad - (n - 1) as f64 * gutter) / n as f64 };
-        // too narrow for a few words next to the keys: more columns won't help
-        if col_w < title_w || col_w - key_w - px * 1.1 < px * 7.0 {
+        if col_w < title_w {
             break;
         }
         let l = arrange(r, secs, px, n, col_w, key_w, gutter, pad);
+        // too narrow for a few words next to a column's keys: more columns won't help
+        if n > fit && l.key_ws.iter().fold(f64::INFINITY, |a, &b| a.min(b)) > col_w - px * 1.1 - px * 7.0 {
+            break;
+        }
         let fits = l.h <= max_h;
         if best.as_ref().is_none_or(|b| l.h < b.h) {
             best = Some(l);
