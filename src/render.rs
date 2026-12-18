@@ -9,6 +9,7 @@ use std::sync::{Arc, OnceLock};
 
 use tiny_skia::{Color, FillRule, LineCap, Mask, Paint, Path, PathBuilder, Pixmap, Stroke, StrokeDash, Transform};
 
+use crate::raster::Coverage;
 use crate::theme::{Rgb, Theme};
 
 /// Colours are 0..255 floats: r, g, b, a.
@@ -313,6 +314,8 @@ pub struct Renderer {
     masks: HashMap<(usize, u16, u32, u8), Option<GlyphMask>>,
     /// blur the whole frame by this sigma (0: sharp), e.g. behind the cheatsheet
     pub blur: f64,
+    /// where the static edges of one paint are drawn before they are painted
+    coverage: Coverage,
 }
 
 impl Renderer {
@@ -325,6 +328,7 @@ impl Renderer {
             outlines: HashMap::new(),
             masks: HashMap::new(),
             blur: 0.0,
+            coverage: Coverage::default(),
         }
     }
 
@@ -467,25 +471,24 @@ impl Renderer {
 
         // --- edges -------------------------------------------------------------------------
         if !f.edges.is_empty() {
-            // One path per paint: (rgba, width) -> segments, drawn in order of alpha.
-            let mut batches: Vec<(Rgba, f64, PathBuilder)> = vec![];
+            // One paint per (colour, width), drawn in order of alpha; see raster.rs.
+            let mut batches: Vec<(Rgba, f64, Vec<[f64; 4]>)> = vec![];
             let mut index: HashMap<[u64; 5], usize> = HashMap::new();
             for (s, col, w) in &f.edges {
                 let key = [col[0].to_bits(), col[1].to_bits(), col[2].to_bits(), col[3].to_bits(), w.to_bits()];
                 let i = *index.entry(key).or_insert_with(|| {
-                    batches.push((*col, *w, PathBuilder::new()));
+                    batches.push((*col, *w, vec![]));
                     batches.len() - 1
                 });
-                let pb = &mut batches[i].2;
-                pb.move_to(s[0] as f32, s[1] as f32);
-                pb.line_to(s[2] as f32, s[3] as f32);
+                batches[i].2.push(*s);
             }
             batches.sort_by(|a, b| a.0[3].total_cmp(&b.0[3]));
-            for (col, w, pb) in batches {
-                if let Some(path) = pb.finish() {
-                    let stroke = Stroke { width: w as f32, line_cap: LineCap::Butt, ..Stroke::default() };
-                    pm.stroke_path(&path, &paint(color(col, None)), &stroke, Transform::identity(), None);
+            self.coverage.reset(pm.width() as usize, pm.height() as usize);
+            for (col, w, segments) in batches {
+                for [x0, y0, x1, y1] in segments {
+                    self.coverage.segment(x0, y0, x1, y1, w);
                 }
+                self.coverage.paint(pm, color(col, None));
             }
         }
         for ([x0, y0, x1, y1], col, w, glow) in &f.strokes {
@@ -504,9 +507,7 @@ impl Renderer {
             if r <= 0.05 || rgba[3] < 1.0 {
                 continue;
             }
-            if let Some(path) = circle(f.nodes_xy[i][0], f.nodes_xy[i][1], r) {
-                pm.fill_path(&path, &paint(color(rgba, None)), FillRule::Winding, Transform::identity(), None);
-            }
+            crate::raster::disc(pm, f.nodes_xy[i][0], f.nodes_xy[i][1], r, color(rgba, None));
         }
         for &(x, y, r, col, glow) in &f.dots {
             if glow > 0.0

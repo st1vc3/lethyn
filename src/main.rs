@@ -14,6 +14,7 @@ mod mock;
 mod pane;
 mod physics;
 mod pyrandom;
+mod raster;
 mod render;
 mod screen;
 mod theme;

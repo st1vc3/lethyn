@@ -897,8 +897,11 @@ fn text_object(doc: &Document, around: bool, obj: &str) -> Option<(Pos, Pos)> {
             Some((f.pos[a], f.pos[b]))
         }
         "\"" | "'" | "`" => {
-            let q = obj.chars().next().unwrap();
-            let before = line[..=c.min(line.len().saturating_sub(1))].rfind(q)?;
+            let q = obj.chars().next()?;
+            // up to and including the character under the cursor
+            let c = c.min(line.len());
+            let upto = line[c..].chars().next().map_or(line.len(), |ch| c + ch.len_utf8());
+            let before = line[..upto].rfind(q)?;
             let after = line[before + 1..].find(q).map(|i| before + 1 + i)?;
             if around { Some(((r, before), (r, after + 1))) } else { Some(((r, before + 1), (r, after))) }
         }
@@ -910,6 +913,9 @@ fn text_object(doc: &Document, around: bool, obj: &str) -> Option<(Pos, Pos)> {
                 _ => ('{', '}'),
             };
             let f = Flat::new(doc);
+            if f.len() == 0 {
+                return None;
+            }
             let i = f.index((r, c));
             let mut depth = 0;
             let mut a = None;
@@ -1123,6 +1129,21 @@ mod tests {
         assert_eq!(d.text(), "one three");
         keys(&mut v, &mut d, "y i w");
         assert_eq!(v.register, ("three".into(), false));
+    }
+
+    #[test]
+    fn text_objects_on_empty_and_multibyte_text() {
+        for (text, cur) in [("", (0, 0)), ("é", (0, 0)), ("a\"é\"b", (0, 2)), ("日(本)", (0, 3))] {
+            for ks in ["d i \"", "d a '", "c i (", "y a b", "d i {", "v i ["] {
+                let (mut v, mut d) = setup(text, cur);
+                keys(&mut v, &mut d, ks);
+                let (r, c) = d.cur;
+                assert!(r < d.lines.len() && d.lines[r].is_char_boundary(c), "{text:?} {ks}");
+            }
+        }
+        let (mut v, mut d) = setup("a\"é\"b", (0, 2));
+        keys(&mut v, &mut d, "d i \"");
+        assert_eq!(d.text(), "a\"\"b");
     }
 
     #[test]

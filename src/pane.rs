@@ -283,6 +283,17 @@ impl EditorPane {
         self.follow = false;
     }
 
+    /// The note's text changed on disk (or its links were rewritten): take the new text as the
+    /// saved state, as one undoable step. The link popup belonged to the old text.
+    pub fn replace_text(&mut self, text: &str) {
+        self.doc.set_text(text);
+        self.saved_text = text.to_string();
+        (self.completion, self.dismissed) = (None, None);
+        if let Some(v) = self.vim.as_mut() {
+            v.settle(&mut self.doc);
+        }
+    }
+
     pub fn dirty(&self) -> bool {
         self.doc.text() != self.saved_text
     }
@@ -302,6 +313,15 @@ impl EditorPane {
     pub fn text_for_links(&self) -> String {
         let Some(comp) = &self.completion else { return self.doc.text() };
         let (r, c) = comp.start;
+        // The popup belongs to the line it was opened on; anything else is not a link being typed.
+        let valid = self
+            .doc
+            .lines
+            .get(r)
+            .is_some_and(|l| c >= 2 && c <= l.len() && l.is_char_boundary(c) && l[..c].ends_with("[["));
+        if !valid {
+            return self.doc.text();
+        }
         let mut lines = self.doc.lines.clone();
         let line = &lines[r];
         let rest = match line[c..].find("]]") {
@@ -338,6 +358,12 @@ impl EditorPane {
 
     fn advance(&self, (mut li, mut sub): (usize, usize), mut n: isize) -> (usize, usize) {
         let lines = self.doc.lines.len();
+        // A position from before the text changed (e.g. reloaded shorter) starts at its line's top.
+        if li >= lines {
+            (li, sub) = (lines - 1, 0);
+        } else if sub >= self.rows_of(li) {
+            sub = 0;
+        }
         while n > 0 {
             if sub + 1 < self.rows_of(li) {
                 sub += 1;
@@ -447,6 +473,26 @@ impl EditorPane {
         self.completion = Some(Completion { start, query, items, sel, rows: (0, 0, 0) });
     }
 
+    /// The vault changed: drop popup and switcher entries for notes that are gone.
+    pub fn forget_missing(&mut self, vault: &Vault) {
+        if let Some(comp) = self.completion.as_mut() {
+            comp.items.retain(|i| i.is_empty() || vault.notes.contains_key(i));
+            if comp.items.is_empty() {
+                comp.items.push(String::new());
+            }
+            comp.sel = comp.sel.min(comp.items.len() - 1);
+        }
+        if let Some(sw) = self.switcher.as_ref() {
+            // keep the highlight on the same note, so a background rescan doesn't move it
+            let picked = sw.items.get(sw.sel).cloned();
+            self.refresh_switcher(vault);
+            let sw = self.switcher.as_mut().expect("checked above");
+            if let Some(i) = picked.and_then(|p| sw.items.iter().position(|i| *i == p)) {
+                sw.sel = i;
+            }
+        }
+    }
+
     pub fn accept_completion(&mut self, vault: &Vault) {
         let Some(comp) = self.completion.take() else { return };
         let (r, c) = self.doc.cur;
@@ -454,7 +500,8 @@ impl EditorPane {
         let name = match comp.items.get(comp.sel).filter(|n| !n.is_empty()) {
             None => comp.query.trim().to_string(),
             Some(nid) => {
-                let name = vault.notes[nid].name().to_string();
+                let Some(note) = vault.notes.get(nid) else { return };
+                let name = note.name().to_string();
                 if vault.resolve(&name).as_ref() != Some(nid) { nid.clone() } else { name } // ambiguous: by path
             }
         };

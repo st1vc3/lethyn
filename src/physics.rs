@@ -7,6 +7,138 @@ use std::collections::HashMap;
 
 pub type Vec2 = [f64; 2];
 
+/// From this many nodes on, repulsion is approximated with a Barnes-Hut quadtree (as d3-force
+/// does), O(n log n) instead of O(n²). Smaller graphs keep the exact sum.
+const BARNES_HUT_FROM: usize = 600;
+/// A cell counts as one far-away mass when its size / distance is below this (d3's theta).
+const THETA: f64 = 0.9;
+
+/// A quadtree over node positions: each cell knows how many nodes it holds and their centre.
+struct QuadTree {
+    cells: Vec<Cell>,
+}
+
+struct Cell {
+    /// left, top and side length
+    x: f64,
+    y: f64,
+    size: f64,
+    count: f64,
+    cx: f64,
+    cy: f64,
+    /// child cells (0: none), or the node in a leaf
+    children: [u32; 4],
+    node: Option<usize>,
+}
+
+impl QuadTree {
+    fn new(pos: &[Vec2]) -> QuadTree {
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for p in pos.iter().filter(|p| p[0].is_finite() && p[1].is_finite()) {
+            for k in 0..2 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        let size = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(1.0) * 1.0001;
+        let root = Cell { x: lo[0], y: lo[1], size, count: 0.0, cx: 0.0, cy: 0.0, children: [0; 4], node: None };
+        let mut t = QuadTree { cells: vec![root] };
+        for (i, p) in pos.iter().enumerate() {
+            if p[0].is_finite() && p[1].is_finite() {
+                t.insert(0, i, *p, pos, 0);
+            }
+        }
+        t
+    }
+
+    fn quadrant(c: &Cell, p: Vec2) -> usize {
+        let half = c.size / 2.0;
+        (p[0] >= c.x + half) as usize + 2 * (p[1] >= c.y + half) as usize
+    }
+
+    fn child(&mut self, cell: usize, q: usize) -> usize {
+        if self.cells[cell].children[q] == 0 {
+            let c = &self.cells[cell];
+            let half = c.size / 2.0;
+            let (x, y) = (c.x + half * (q % 2) as f64, c.y + half * (q / 2) as f64);
+            self.cells.push(Cell { x, y, size: half, count: 0.0, cx: 0.0, cy: 0.0, children: [0; 4], node: None });
+            let id = (self.cells.len() - 1) as u32;
+            self.cells[cell].children[q] = id;
+        }
+        self.cells[cell].children[q] as usize
+    }
+
+    fn insert(&mut self, cell: usize, i: usize, p: Vec2, pos: &[Vec2], depth: u32) {
+        let c = &mut self.cells[cell];
+        c.cx = (c.cx * c.count + p[0]) / (c.count + 1.0);
+        c.cy = (c.cy * c.count + p[1]) / (c.count + 1.0);
+        c.count += 1.0;
+        let leaf = c.children == [0; 4];
+        if leaf && c.count == 1.0 {
+            c.node = Some(i);
+            return;
+        }
+        // Nodes at (nearly) the same spot stay together in one leaf rather than splitting forever.
+        if depth >= 48 {
+            return;
+        }
+        if let Some(other) = c.node.take() {
+            let q = Self::quadrant(&self.cells[cell], pos[other]);
+            let ch = self.child(cell, q);
+            self.insert(ch, other, pos[other], pos, depth + 1);
+        }
+        let q = Self::quadrant(&self.cells[cell], p);
+        let ch = self.child(cell, q);
+        self.insert(ch, i, p, pos, depth + 1);
+    }
+
+    /// The repulsion on node `i` (velocity change), d3-style: `strength / d²` per node.
+    fn force(&self, pos: &[Vec2], i: usize, strength: f64, max2: f64) -> Vec2 {
+        let [xi, yi] = pos[i];
+        let mut f = [0.0, 0.0];
+        let mut stack = vec![0usize];
+        while let Some(id) = stack.pop() {
+            let c = &self.cells[id];
+            if c.count == 0.0 {
+                continue;
+            }
+            let (dx, dy) = (c.cx - xi, c.cy - yi);
+            let d2 = dx * dx + dy * dy;
+            let leaf = c.children == [0; 4];
+            if !leaf && c.size * c.size / THETA / THETA < d2 {
+                // far enough: the whole cell as one mass at its centre
+                if d2 < max2 {
+                    let w = strength * c.count / d2.max(1.0);
+                    f[0] += w * dx;
+                    f[1] += w * dy;
+                }
+                continue;
+            }
+            if leaf {
+                if c.node == Some(i) {
+                    continue;
+                }
+                // A leaf: its node(s), less this one when it is among them.
+                let (count, cx, cy) = if c.node.is_none() && (xi - c.cx).abs() < 1e-9 && (yi - c.cy).abs() < 1e-9 {
+                    (c.count - 1.0, c.cx, c.cy) // a crowded leaf this node is in
+                } else {
+                    (c.count, c.cx, c.cy)
+                };
+                let (dx, dy) = (cx - xi, cy - yi);
+                let d2 = (dx * dx + dy * dy).max(1.0);
+                if count > 0.0 && d2 <= max2 {
+                    let w = strength * count / d2;
+                    f[0] += w * dx;
+                    f[1] += w * dy;
+                }
+                continue;
+            }
+            stack.extend(c.children.iter().filter(|&&ch| ch != 0).map(|&ch| ch as usize));
+        }
+        f
+    }
+}
+
 pub struct Simulation {
     pub n: usize,
     pub link_distance: f64,
@@ -137,26 +269,35 @@ impl Simulation {
             vel[s][1] += p[1] * (1.0 - self.bias[e]);
         }
 
-        // Many-body repulsion, from the positions at the start of the step. Each pair pushes
-        // both nodes equally and oppositely, so it is computed once.
+        // Many-body repulsion, from the positions at the start of the step.
         let strength = self.charge * a;
-        for i in 0..self.n {
-            let [xi, yi] = pos[i];
-            let (mut fx, mut fy) = (0.0, 0.0);
-            for j in i + 1..self.n {
-                let (dx, dy) = (pos[j][0] - xi, pos[j][1] - yi);
-                let d2 = (dx * dx + dy * dy).max(1.0);
-                if d2 > self.distance_max2 {
-                    continue;
-                }
-                let w = strength / d2;
-                fx += w * dx;
-                fy += w * dy;
-                vel[j][0] -= w * dx;
-                vel[j][1] -= w * dy;
+        if self.n >= BARNES_HUT_FROM {
+            let tree = QuadTree::new(pos);
+            for (i, v) in vel.iter_mut().enumerate() {
+                let [fx, fy] = tree.force(pos, i, strength, self.distance_max2);
+                v[0] += fx;
+                v[1] += fy;
             }
-            vel[i][0] += fx;
-            vel[i][1] += fy;
+        } else {
+            // Exact: each pair pushes both nodes equally and oppositely, so it is computed once.
+            for i in 0..self.n {
+                let [xi, yi] = pos[i];
+                let (mut fx, mut fy) = (0.0, 0.0);
+                for j in i + 1..self.n {
+                    let (dx, dy) = (pos[j][0] - xi, pos[j][1] - yi);
+                    let d2 = (dx * dx + dy * dy).max(1.0);
+                    if d2 > self.distance_max2 {
+                        continue;
+                    }
+                    let w = strength / d2;
+                    fx += w * dx;
+                    fy += w * dy;
+                    vel[j][0] -= w * dx;
+                    vel[j][1] -= w * dy;
+                }
+                vel[i][0] += fx;
+                vel[i][1] += fy;
+            }
         }
 
         // Gravity towards the origin (forceX/forceY).
@@ -188,6 +329,58 @@ mod tests {
         let d = (sim.pos[0][0] - sim.pos[1][0]).hypot(sim.pos[0][1] - sim.pos[1][1]);
         assert!((30.0..80.0).contains(&d), "{d}");
         assert!(!sim.active());
+    }
+
+    #[test]
+    fn barnes_hut_matches_the_exact_sum_closely() {
+        let mut rng = crate::pyrandom::PyRandom::new(3);
+        let pos: Vec<Vec2> = (0..800).map(|_| [rng.uniform(-400.0, 400.0), rng.uniform(-300.0, 300.0)]).collect();
+        let tree = QuadTree::new(&pos);
+        let max2 = 450.0f64 * 450.0;
+        let (mut err, mut norm) = (0.0, 0.0);
+        for i in (0..pos.len()).step_by(37) {
+            let mut exact = [0.0, 0.0];
+            for (j, p) in pos.iter().enumerate() {
+                if j == i {
+                    continue;
+                }
+                let (dx, dy) = (p[0] - pos[i][0], p[1] - pos[i][1]);
+                let d2 = (dx * dx + dy * dy).max(1.0);
+                if d2 <= max2 {
+                    exact[0] += -110.0 / d2 * dx; // as in step(): a negative charge pushes apart
+                    exact[1] += -110.0 / d2 * dy;
+                }
+            }
+            let approx = tree.force(&pos, i, -110.0, max2);
+            err += (approx[0] - exact[0]).hypot(approx[1] - exact[1]);
+            norm += exact[0].hypot(exact[1]);
+        }
+        // d3's theta trades accuracy for speed; on scattered points the pushes mostly cancel, so
+        // the small net force carries most of the error. The layout looks the same.
+        assert!(err / norm < 0.2, "relative error {}", err / norm);
+    }
+
+    #[test]
+    fn a_large_graph_settles_and_stays_finite() {
+        let edges: Vec<(usize, usize)> = (1..1500).map(|i| (i, i / 3)).collect();
+        let mut sim = Simulation::new(1500, &edges);
+        for _ in 0..300 {
+            sim.step();
+        }
+        assert!(sim.pos.iter().all(|p| p[0].is_finite() && p[1].is_finite()));
+        // Repulsion keeps the nodes apart: the closest pairs are not on top of each other.
+        let mut close = 0;
+        for i in (0..1500).step_by(10) {
+            let nearest = (0..1500)
+                .filter(|&j| j != i)
+                .map(|j| (sim.pos[i][0] - sim.pos[j][0]).hypot(sim.pos[i][1] - sim.pos[j][1]))
+                .fold(f64::INFINITY, f64::min);
+            close += (nearest < 2.0) as usize;
+        }
+        assert!(close < 5, "{close} of 150 nodes sit on another one: the layout collapsed");
+        let mut same = Simulation::new(3, &[]);
+        same.pos = vec![[1.0, 1.0]; 3]; // all on one spot must not blow up the tree
+        same.step();
     }
 
     #[test]

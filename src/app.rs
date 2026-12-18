@@ -295,6 +295,7 @@ impl App {
         let (nodes, edges) = self.vault.graph();
         self.graph.sync(&nodes, &edges, origin);
         self.files.refresh(&self.vault);
+        self.pane.forget_missing(&self.vault);
     }
 
     pub fn open(&mut self, nid: &str, record: bool) {
@@ -399,8 +400,7 @@ impl App {
             && let Some(disk) = self.vault.notes.get(note).map(|n| n.text.clone())
         {
             if !self.pane.dirty() && disk != self.pane.doc.text() {
-                self.pane.doc.set_text(&disk);
-                self.pane.saved_text = disk;
+                self.pane.replace_text(&disk);
                 self.seen_version = Some(self.pane.doc.version);
                 self.pane.flash("Reloaded: changed on disk");
             } else if self.pane.dirty() {
@@ -830,8 +830,7 @@ impl App {
             && let Some(text) = self.vault.notes.get(&note).map(|n| n.text.clone())
             && text != self.pane.doc.text()
         {
-            self.pane.doc.set_text(&text);
-            self.pane.saved_text = text;
+            self.pane.replace_text(&text);
             self.seen_version = Some(self.pane.doc.version);
         }
         self.resync(self.pane.note.clone().as_deref());
@@ -1482,6 +1481,22 @@ mod tests {
     }
 
     #[test]
+    fn a_note_changed_on_disk_while_the_link_popup_is_open() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = make_app(d.path(), &[("Home", "first line\nsecond line"), ("Other", "")]);
+        key(&mut app, "ctrl+end");
+        typed(&mut app, " [[Oth");
+        assert!(app.pane.completion.is_some());
+        flush(&mut app); // autosaved: the buffer is clean, the popup still open
+        std::fs::write(d.path().join("Home.md"), "x").unwrap(); // shorter than where the popup started
+        app.rescan();
+        assert_eq!(app.pane.doc.text(), "x");
+        assert!(app.pane.completion.is_none()); // the popup belonged to the old text
+        flush(&mut app); // used to slice the new text at the old position
+        typed(&mut app, "y");
+    }
+
+    #[test]
     fn usability_details() {
         let d = tempfile::tempdir().unwrap();
         let mut app = make_app(d.path(), &[("Home", "[[Other]]")]);
@@ -1615,5 +1630,265 @@ mod tests {
         assert_eq!((rec.fps, rec.max_width, rec.max_seconds), (10, 100, 5.0));
         rec.add(crate::export::Image { w: 300, h: 50, rgb: vec![255; 300 * 50 * 3] }, clock::now());
         assert_eq!(rec.frames[0].w, 100);
+    }
+}
+
+/// Random input against the whole app: whatever happens, it must not panic, and the editor's
+/// cursor must stay inside its text.
+#[cfg(test)]
+mod stress {
+    use super::*;
+    use crate::pyrandom::PyRandom;
+
+    const KEYS: &[&str] = &[
+        "a",
+        "b",
+        "é",
+        "日",
+        "🙂",
+        " ",
+        "[",
+        "]",
+        "#",
+        "-",
+        "*",
+        "`",
+        "|",
+        "enter",
+        "backspace",
+        "delete",
+        "tab",
+        "shift+tab",
+        "left",
+        "right",
+        "up",
+        "down",
+        "home",
+        "end",
+        "pageup",
+        "pagedown",
+        "ctrl+home",
+        "ctrl+end",
+        "shift+left",
+        "shift+right",
+        "shift+up",
+        "shift+down",
+        "ctrl+left",
+        "ctrl+right",
+        "alt+backspace",
+        "ctrl+z",
+        "ctrl+shift+z",
+        "ctrl+a",
+        "ctrl+c",
+        "ctrl+x",
+        "ctrl+v",
+        "ctrl+p",
+        "ctrl+n",
+        "esc",
+        "f1",
+        "f2",
+        "ctrl+g",
+        "ctrl+e",
+        "ctrl+s",
+        "ctrl+enter",
+        "ctrl+alt+left",
+        "ctrl+alt+right",
+        "f5",
+        "y",
+        "n",
+        "A",
+        "r",
+        "d",
+        "c",
+        "p",
+        "u",
+        "v",
+        "V",
+        ":",
+        "/",
+        "?",
+        "g",
+        "G",
+        "x",
+        "J",
+        "~",
+        "w",
+        "e",
+        "o",
+        "O",
+        "i",
+        "I",
+        "$",
+        "0",
+        "2",
+        "f",
+        "t",
+        "%",
+        "ctrl+w",
+        "ctrl+o",
+        "ctrl+i",
+        "ctrl+r",
+        "ctrl+d",
+        "ctrl+u",
+        "ctrl+e",
+        "ctrl+y",
+        "super+g",
+        "super+e",
+        "super+p",
+        "super+s",
+        "super+[",
+        "super+]",
+        "shift+super+n",
+        "z",
+        "h",
+        "j",
+        "k",
+        "l",
+    ];
+
+    fn run(seed: u32, vim: bool, events: usize) {
+        let d = tempfile::tempdir().unwrap();
+        let files = [
+            ("Home", "# Home\n\nSee [[Other]] and [[Notes/Idea]].\n- item\n```\ncode\n```\n"),
+            ("Other", "back to [[Home]]\n日本語 [[ghost]]"),
+            ("Notes/Idea", "# Idea\n\n1. one\n2. two"),
+        ];
+        for (name, text) in files {
+            let p = d.path().join(format!("{name}.md"));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        let out = d.path().join("out");
+        let cfg = Config { vim, ..Config::default() };
+        let mut app = App::new(Vault::new(d.path()), Some("Home"), Some(&out), cfg);
+        app.layout(120, 40);
+        app.graph.resize(300, 200, 1.0);
+        let mut rng = PyRandom::new(seed);
+        for step in 0..events {
+            match rng.randbelow(100) {
+                0..70 => {
+                    let k = KEYS[rng.randbelow(KEYS.len())];
+                    if !app.on_event(&Event::Key(k.into())) {
+                        // quit asked for: carry on as a fresh app on the same vault
+                        app = App::new(Vault::new(d.path()), None, Some(&out), Config { vim, ..Config::default() });
+                        app.layout(120, 40);
+                    }
+                    if k == "esc" && rng.random() < 0.5 {
+                        app.on_event(&Event::Release("esc".into()));
+                    }
+                }
+                70..80 => {
+                    let (col, row) = (rng.randbelow(130) as i32 - 5, rng.randbelow(45) as i32 - 2);
+                    let m = Mouse {
+                        x: col,
+                        y: row,
+                        button: [0, 0, 0, 2, 3, 8, 9][rng.randbelow(7)],
+                        press: rng.random() < 0.6,
+                        motion: rng.random() < 0.4,
+                        wheel: [0, 0, 0, 1, -1][rng.randbelow(5)],
+                        ctrl: rng.random() < 0.1,
+                        shift: rng.random() < 0.1,
+                        leave: rng.random() < 0.03,
+                        ..Mouse::default()
+                    };
+                    app.on_mouse(m, col, row, col * 3, row * 5);
+                }
+                80..85 => {
+                    let text = ["x\ny", "[[Pasted]]", "", "日本\n\n", "  - [ ] task\n"][rng.randbelow(5)];
+                    app.on_event(&Event::Paste(text.into()));
+                }
+                85..88 => app.layout(rng.randint(1, 200) as i32, rng.randint(1, 60) as i32),
+                88..91 => {
+                    // Someone else edits, creates or deletes notes on disk.
+                    let name = ["Home", "Other", "Notes/Idea", "Fresh"][rng.randbelow(4)];
+                    let path = d.path().join(format!("{name}.md"));
+                    if rng.random() < 0.3 {
+                        let _ = std::fs::remove_file(&path);
+                    } else {
+                        let _ = std::fs::write(&path, ["", "short", "[[Home]]\n\n\nend", "日本\n[["][rng.randbelow(4)]);
+                    }
+                    let _ = path.parent().map(std::fs::create_dir_all);
+                    app.rescan();
+                }
+                _ => {
+                    app.tick();
+                    (app.sync_due, app.save_due) = (Some(0.0), Some(0.0));
+                    app.tick();
+                    app.graph.update(1.0 / 60.0);
+                }
+            }
+            app.draw_text();
+            if step % 50 == 0 {
+                app.graph.render();
+                app.sheet_image(200, 120, 1.0);
+            }
+            let doc = &app.pane.doc;
+            let (r, c) = doc.cur;
+            assert!(
+                r < doc.lines.len() && doc.lines[r].is_char_boundary(c),
+                "seed {seed} step {step}: cursor {:?}",
+                doc.cur
+            );
+        }
+    }
+
+    /// How many seeds to try: 3 by default, more with LETHYN_STRESS_SEEDS for a deep run.
+    fn seeds() -> u32 {
+        std::env::var("LETHYN_STRESS_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(3)
+    }
+
+    #[test]
+    fn random_input_never_breaks_the_app() {
+        for seed in 1..=seeds() {
+            run(seed, false, 4000);
+        }
+    }
+
+    #[test]
+    fn random_input_never_breaks_the_app_in_vim_mode() {
+        for seed in 1..=seeds() {
+            run(seed + 1000, true, 4000);
+        }
+    }
+}
+
+/// How the non-drawing work scales with a large vault (10k notes). Run on demand:
+/// `cargo test --release print_scale_costs -- --ignored --nocapture`
+#[cfg(test)]
+mod scale_timing {
+    #[test]
+    #[ignore]
+    fn print_scale_costs() {
+        let d = tempfile::tempdir().unwrap();
+        crate::vault::write_demo_vault(d.path(), 7, 10_000).unwrap();
+        let t = std::time::Instant::now();
+        let mut v = crate::vault::Vault::new(d.path());
+        eprintln!("first scan {:?} ({} notes)", t.elapsed(), v.notes.len());
+        let t = std::time::Instant::now();
+        v.scan();
+        eprintln!("rescan (nothing changed) {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        let (n, e) = v.graph();
+        eprintln!("vault.graph {:?} ({} nodes, {} edges)", t.elapsed(), n.len(), e.len());
+        let t = std::time::Instant::now();
+        let mut tree = crate::files::FileTree::default();
+        tree.refresh(&v);
+        eprintln!("file tree refresh {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        let mut app = crate::app::App::new(v, None, None, crate::config::Config::default());
+        eprintln!("App::new {:?}", t.elapsed());
+        app.layout(200, 60);
+        let t = std::time::Instant::now();
+        for _ in 0..10 {
+            app.draw_text();
+        }
+        eprintln!("draw_text {:?} per frame", t.elapsed() / 10);
+        let t = std::time::Instant::now();
+        app.pane.doc.insert("[[New link]] ");
+        app.sync_links();
+        eprintln!("typing a new link: sync {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        app.tick();
+        eprintln!("tick {:?}", t.elapsed());
     }
 }
