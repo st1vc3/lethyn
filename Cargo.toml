@@ -2,6 +2,7 @@
 name = "lethyn"
 version = "0.2.0"
 edition = "2024"
+rust-version = "1.88"
 description = "Markdown vault editor for the terminal with a live, animated link graph (Kitty graphics)"
 authors = ["st1vc3"]
 keywords = ["markdown", "notes", "zettelkasten", "graph", "kitty"]

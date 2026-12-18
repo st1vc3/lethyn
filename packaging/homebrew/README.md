@@ -6,15 +6,20 @@ ones in `Cargo.lock`. Nothing is needed at runtime.
 
 ## Cutting a release
 
+Set the version in `Cargo.toml`, then push a tag for it:
+
 ```sh
-git tag v0.2.0
-git archive --format=tar.gz --prefix=lethyn-0.2.0/ -o dist/lethyn-0.2.0.tar.gz v0.2.0
-shasum -a 256 dist/lethyn-0.2.0.tar.gz     # -> sha256 in lethyn.rb
+git tag v0.2.0 && git push origin v0.2.0
 ```
 
-Then attach the tarball to the GitHub release `v0.2.0` of `st1vc3/lethyn`, update `url`/`sha256`
-in `lethyn.rb`, and copy it to `Formula/lethyn.rb` in `st1vc3/homebrew-tap`. The tarball is
-attached rather than taken from GitHub's automatic source archives so its checksum never changes.
+`.github/workflows/release.yml` checks that the tag matches `Cargo.toml`, tests, and publishes
+the GitHub release with `lethyn-0.2.0.tar.gz` (made by `git archive`), prebuilt binaries, and a
+`.sha256` file for each. Put the tarball's sum into `sha256` in `lethyn.rb` and copy the formula
+to `Formula/lethyn.rb` in `st1vc3/homebrew-tap`. The tarball is attached rather than taken from
+GitHub's automatic source archives so its checksum never changes.
+
+Homebrew downloads the tarball without credentials, so the repository (or at least its
+releases) must be public for `brew install` to work.
 
 ## Testing locally (no GitHub needed)
 

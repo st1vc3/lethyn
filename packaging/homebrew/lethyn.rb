@@ -16,7 +16,7 @@ class Lethyn < Formula
       lethyn draws its graph with the Kitty graphics protocol. Run it in kitty, Ghostty
       or WezTerm (not inside tmux/screen):
         lethyn ~/path/to/vault
-      Without a vault it opens a generated demo vault. Press F1 inside for all keys.
+      Without a vault it opens a generated demo vault. Hold Esc inside for all keys.
       Colours and transparency: `lethyn --init-config` writes ~/.config/lethyn/lethyn.yml.
     EOS
   end
