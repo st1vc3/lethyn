@@ -484,11 +484,15 @@ fn holding_esc_shows_the_cheatsheet_until_it_is_let_go() {
 fn without_key_release_events_a_held_esc_still_shows_the_cheatsheet() {
     let c = ctx();
     let mut k = c.run_with(Options { key_events: false, ..Options::default() });
-    for _ in 0..4 {
-        k.send(b"\x1b[27u"); // key repeat: the same press, again and again
+    // Holding the key: the same press repeats (every 50 ms here) for as long as it is held. The
+    // sheet shows while they keep coming, so keep sending until it does (polling for a sheet
+    // that comes and goes after a fixed few could miss it on a slow machine).
+    let start = std::time::Instant::now();
+    while k.overlay().is_none() {
+        assert!(start.elapsed().as_secs_f64() < 5.0, "no cheatsheet after 5 s of Esc repeats");
+        k.send(b"\x1b[27u");
         sleep(0.05);
     }
-    k.wait_for("the cheatsheet", 3.0, |k| k.overlay().is_some());
     k.wait_for("the cheatsheet to close once the repeats stop", 3.0, |k| k.overlay().is_none());
 }
 
