@@ -178,6 +178,9 @@ fn click_a_file_in_the_browser() {
 #[test]
 fn edits_that_cannot_be_saved_are_never_lost() {
     use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() {
+        return eprintln!("skipped: root can write to a read-only folder");
+    }
     let c = ctx();
     let state = c.config.with_file_name("state");
     let env = vec![("XDG_STATE_HOME".to_string(), state.to_string_lossy().into_owned())];

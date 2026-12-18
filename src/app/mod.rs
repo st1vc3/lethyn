@@ -182,8 +182,8 @@ impl App {
         let start = start.or_else(|| {
             let mut best: Option<(&String, f64)> = None;
             for (id, n) in &app.vault.notes {
-                if best.is_none_or(|(_, m)| n.mtime > m) {
-                    best = Some((id, n.mtime));
+                if best.is_none_or(|(_, m)| n.stamp.mtime > m) {
+                    best = Some((id, n.stamp.mtime));
                 }
             }
             best.map(|(id, _)| id.clone())
@@ -916,6 +916,9 @@ mod tests {
     #[test]
     fn a_failed_save_is_retried_later_not_every_frame() {
         use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            return eprintln!("skipped: root can write to a read-only folder");
+        }
         let d = tempfile::tempdir().unwrap();
         let mut app = make_app(d.path(), &[("Home", "text")]);
         let mode = |m| std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(m)).unwrap();

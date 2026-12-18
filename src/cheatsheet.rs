@@ -131,12 +131,15 @@ fn rgba(c: Rgb, a: f64) -> Color {
 /// The layout at text size `px`: columns of sections, and the panel size.
 struct Layout {
     px: f64,
-    key_w: f64,
+    /// per column: the width of its key caps (descriptions start after it)
+    key_ws: Vec<f64>,
     col_w: f64,
     gutter: f64,
     pad: f64,
     header: f64,
     columns: Vec<Vec<usize>>,
+    /// per section, per row: the description's lines (more than one when it had to wrap)
+    descs: Vec<Vec<Vec<String>>>,
     w: f64,
     h: f64,
 }
@@ -149,20 +152,80 @@ fn line_h(px: f64) -> f64 {
     px * 1.8
 }
 
-fn section_h(s: &Section, px: f64) -> f64 {
-    line_h(px) * (s.rows.len() as f64 + 1.0) + px * SECTION_GAP
+/// The extra height of each wrapped line of a description.
+fn wrap_h(px: f64) -> f64 {
+    px * 1.3
 }
 
-fn layout(r: &mut Renderer, secs: &[&Section], px: f64, max_w: f64) -> Layout {
+fn section_h(descs: &[Vec<String>], px: f64) -> f64 {
+    let wrapped: usize = descs.iter().map(|d| d.len().saturating_sub(1)).sum();
+    line_h(px) * (descs.len() as f64 + 1.0) + wrap_h(px) * wrapped as f64 + px * SECTION_GAP
+}
+
+/// Greedy word wrap to `width` pixels (a word wider than that gets a line of its own).
+fn wrap_words(r: &mut Renderer, text: &str, px: f64, width: f64) -> Vec<String> {
+    let mut lines: Vec<String> = vec![];
+    for word in text.split(' ') {
+        match lines.last_mut() {
+            Some(line) if r.text_width(&format!("{line} {word}"), px) <= width => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.to_string()),
+        }
+    }
+    lines
+}
+
+/// The layout that fits `max_w` x `max_h`, if any at this text size (else the shortest one).
+/// As many columns as fit at full width; when that is too tall, more and narrower columns with
+/// the descriptions wrapped.
+fn layout(r: &mut Renderer, secs: &[&Section], px: f64, max_w: f64, max_h: f64) -> Layout {
     let cap = px * 0.55; // padding inside a key cap
     let key_w = secs.iter().flat_map(|s| s.rows).map(|(k, _)| r.text_width(k, px)).fold(0.0, f64::max) + 2.0 * cap;
     let desc_w = secs.iter().flat_map(|s| s.rows).map(|(_, d)| r.text_width(d, px)).fold(0.0, f64::max);
     let title_w = secs.iter().map(|s| r.text_width(s.title, px)).fold(0.0, f64::max);
-    let col_w = (key_w + px * 1.1 + desc_w).max(title_w);
+    let natural = (key_w + px * 1.1 + desc_w).max(title_w);
     let (gutter, pad) = (px * 2.6, px * 2.0);
-    let n = (((max_w - 2.0 * pad + gutter) / (col_w + gutter)).floor() as usize).clamp(1, 3).min(secs.len());
+    let most = secs.len().min(3);
+    let fit = (((max_w - 2.0 * pad + gutter) / (natural + gutter)).floor() as usize).clamp(1, most);
+    let mut best: Option<Layout> = None;
+    for n in fit..=most {
+        let col_w = if n == fit { natural } else { (max_w - 2.0 * pad - (n - 1) as f64 * gutter) / n as f64 };
+        // too narrow for a few words next to the keys: more columns won't help
+        if col_w < title_w || col_w - key_w - px * 1.1 < px * 7.0 {
+            break;
+        }
+        let l = arrange(r, secs, px, n, col_w, key_w, gutter, pad);
+        let fits = l.h <= max_h;
+        if best.as_ref().is_none_or(|b| l.h < b.h) {
+            best = Some(l);
+        }
+        if fits {
+            break;
+        }
+    }
+    best.unwrap_or_else(|| arrange(r, secs, px, fit, natural, key_w, gutter, pad))
+}
+
+/// Sections in `n` columns of width `col_w`.
+#[allow(clippy::too_many_arguments)]
+fn arrange(
+    r: &mut Renderer,
+    secs: &[&Section],
+    px: f64,
+    n: usize,
+    col_w: f64,
+    key_w: f64,
+    gutter: f64,
+    pad: f64,
+) -> Layout {
+    let wrap = |r: &mut Renderer, s: &Section, key_w: f64| -> Vec<Vec<String>> {
+        s.rows.iter().map(|(_, d)| wrap_words(r, d, px, col_w - key_w - px * 1.1)).collect()
+    };
+    let mut descs: Vec<Vec<Vec<String>>> = secs.iter().map(|s| wrap(r, s, key_w)).collect();
     // Fill columns in order, starting the next one when this one would pass an even share.
-    let heights: Vec<f64> = secs.iter().map(|s| section_h(s, px)).collect();
+    let mut heights: Vec<f64> = descs.iter().map(|d| section_h(d, px)).collect();
     let target = heights.iter().sum::<f64>() / n as f64;
     let mut columns: Vec<Vec<usize>> = vec![vec![]];
     let mut col_h = 0.0;
@@ -178,6 +241,18 @@ fn layout(r: &mut Renderer, secs: &[&Section], px: f64, max_w: f64) -> Layout {
         columns.last_mut().unwrap().push(i);
         col_h += h;
     }
+    // Each column's keys only need room for its own key caps: rewrap with the space that frees
+    // (descriptions only get shorter, so the columns still fit).
+    let cap = px * 0.55;
+    let mut key_ws = vec![];
+    for column in &columns {
+        let kw = column.iter().flat_map(|&i| secs[i].rows).map(|(k, _)| r.text_width(k, px)).fold(0.0, f64::max);
+        key_ws.push(kw + 2.0 * cap);
+        for &i in column {
+            descs[i] = wrap(r, secs[i], kw + 2.0 * cap);
+            heights[i] = section_h(&descs[i], px);
+        }
+    }
     // the gap after a column's last section is not part of the panel
     let tallest =
         columns.iter().map(|c| c.iter().map(|&i| heights[i]).sum::<f64>()).fold(0.0, f64::max) - SECTION_GAP * px;
@@ -185,7 +260,18 @@ fn layout(r: &mut Renderer, secs: &[&Section], px: f64, max_w: f64) -> Layout {
     let cols = columns.len() as f64;
     let w = cols * col_w + (cols - 1.0) * gutter + 2.0 * pad;
     let h = header + tallest + pad * 0.8;
-    Layout { px, key_w, col_w, gutter, pad, header, columns, w, h }
+    Layout { px, key_ws, col_w, gutter, pad, header, columns, descs, w, h }
+}
+
+/// The layout for a `w` x `h` window: full-size text if it fits, else smaller (down to 7 px).
+fn fit(r: &mut Renderer, secs: &[&Section], w: f64, h: f64, dpr: f64) -> Layout {
+    let mut px = 13.0 * dpr;
+    let mut l = layout(r, secs, px, w * 0.94, h * 0.94);
+    while (l.w > w * 0.96 || l.h > h * 0.94) && px > 7.0 {
+        px *= 0.92; // a small window: smaller text rather than a cut-off sheet
+        l = layout(r, secs, px, w * 0.94, h * 0.94);
+    }
+    l
 }
 
 /// The cheatsheet over a `w` x `h` pixel window, as straight-alpha RGBA.
@@ -198,12 +284,7 @@ pub fn render(r: &mut Renderer, t: &Theme, w: u32, h: u32, dpr: f64, vim: bool, 
     pm.fill(rgba([8, 8, 10], 0.62));
 
     let secs = sections(vim);
-    let mut px = 13.0 * dpr;
-    let mut l = layout(r, &secs, px, wf * 0.94);
-    while (l.w > wf * 0.96 || l.h > hf * 0.94) && px > 7.0 {
-        px *= 0.92; // a small window: smaller text rather than a cut-off sheet
-        l = layout(r, &secs, px, wf * 0.94);
-    }
+    let l = fit(r, &secs, wf, hf, dpr);
     let (x0, y0) = (((wf - l.w) / 2.0).max(0.0), ((hf - l.h) / 2.0).max(0.0));
     let radius = (12.0 * dpr) as f32;
     if let Some(shadow) = rounded_rect(x0 as f32, (y0 + 6.0 * dpr) as f32, l.w as f32, l.h as f32, radius) {
@@ -231,7 +312,7 @@ pub fn render(r: &mut Renderer, t: &Theme, w: u32, h: u32, dpr: f64, vim: bool, 
             let s = secs[i];
             r.draw_text(&mut pm, s.title, cx, y + l.px, l.px, rgba(t.accent, 1.0));
             y += line_h(l.px);
-            for (key, desc) in s.rows {
+            for ((key, _), desc) in s.rows.iter().zip(&l.descs[i]) {
                 let kw = r.text_width(key, l.px) + 2.0 * cap;
                 let cap_h = l.px * 1.45;
                 let top = y + (line_h(l.px) - cap_h) / 2.0;
@@ -246,8 +327,11 @@ pub fn render(r: &mut Renderer, t: &Theme, w: u32, h: u32, dpr: f64, vim: bool, 
                 }
                 let text_y = top + cap_h / 2.0 + l.px * 0.36;
                 r.draw_text(&mut pm, key, cx + cap, text_y, l.px, rgba(t.foreground, 1.0));
-                r.draw_text(&mut pm, desc, cx + l.key_w + l.px * 1.1, text_y, l.px, rgba(t.foreground, 0.72));
-                y += line_h(l.px);
+                for (k, line) in desc.iter().enumerate() {
+                    let ly = text_y + k as f64 * wrap_h(l.px);
+                    r.draw_text(&mut pm, line, cx + l.key_ws[c] + l.px * 1.1, ly, l.px, rgba(t.foreground, 0.72));
+                }
+                y += line_h(l.px) + desc.len().saturating_sub(1) as f64 * wrap_h(l.px);
             }
             y += l.px * SECTION_GAP;
         }
@@ -265,15 +349,11 @@ mod tests {
     fn sheet_fits_wide_and_narrow_windows() {
         let t = Theme::default();
         let mut r = Renderer::new(Arc::new(t.clone()));
-        for (w, h, vim) in [(1600, 1000, true), (900, 1400, false), (500, 400, true)] {
+        for (w, h, vim) in
+            [(1600, 1000, true), (900, 1400, false), (500, 400, true), (500, 400, false), (380, 620, true)]
+        {
             let secs = sections(vim);
-            let px = 13.0;
-            let mut l = layout(&mut r, &secs, px, w as f64 * 0.94);
-            let mut px2 = px;
-            while (l.w > w as f64 * 0.96 || l.h > h as f64 * 0.94) && px2 > 7.0 {
-                px2 *= 0.92;
-                l = layout(&mut r, &secs, px2, w as f64 * 0.94);
-            }
+            let l = fit(&mut r, &secs, w as f64, h as f64, 1.0);
             assert!(l.w <= w as f64 && l.h <= h as f64, "{w}x{h}: panel {}x{}", l.w, l.h);
             let placed: usize = l.columns.iter().map(Vec::len).sum();
             assert_eq!(placed, secs.len()); // every section is on the sheet

@@ -107,7 +107,8 @@ pub struct Note {
     /// relative path without .md, "/" separated
     pub id: String,
     pub text: String,
-    pub mtime: f64,
+    /// the file as last read or written
+    pub stamp: Stamp,
     /// raw link targets
     pub links: Vec<String>,
 }
@@ -218,8 +219,23 @@ fn rewrite_links(text: &str, old: &NameIndex, moved: &HashMap<String, String>, v
     out
 }
 
-fn mtime(meta: &std::fs::Metadata) -> f64 {
-    meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_secs_f64())
+/// What a note's file looked like. Any difference means it changed: the modification time alone
+/// misses a write within the file system's clock tick (milliseconds on Linux), the size and inode
+/// catch nearly all of those, including editors that save by replacing the file.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Stamp {
+    /// seconds since the epoch
+    pub mtime: f64,
+    pub len: u64,
+    pub ino: u64,
+}
+
+impl Stamp {
+    fn of(meta: &std::fs::Metadata) -> Stamp {
+        use std::os::unix::fs::MetadataExt;
+        let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        Stamp { mtime: mtime.map_or(0.0, |d| d.as_secs_f64()), len: meta.len(), ino: meta.ino() }
+    }
 }
 
 impl Vault {
@@ -241,8 +257,8 @@ impl Vault {
         Some(rel.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"))
     }
 
-    /// Notes (id -> mtime) and folders on disk.
-    fn walk(&self) -> (IndexMap<String, f64>, BTreeSet<String>) {
+    /// Notes (id -> file stamp) and folders on disk.
+    fn walk(&self) -> (IndexMap<String, Stamp>, BTreeSet<String>) {
         let mut found = IndexMap::new();
         let mut folders = BTreeSet::new();
         let mut stack = vec![self.root.clone()];
@@ -263,7 +279,7 @@ impl Vault {
                     && meta.is_file()
                     && let Some(rel) = self.rel(&path)
                 {
-                    found.insert(rel[..rel.len() - 3].to_string(), mtime(&meta));
+                    found.insert(rel[..rel.len() - 3].to_string(), Stamp::of(&meta));
                 }
             }
         }
@@ -278,13 +294,13 @@ impl Vault {
         for nid in &changed {
             self.notes.shift_remove(nid);
         }
-        for (nid, mtime) in found {
-            if self.notes.get(&nid).is_some_and(|n| n.mtime == mtime) {
+        for (nid, stamp) in found {
+            if self.notes.get(&nid).is_some_and(|n| n.stamp == stamp) {
                 continue;
             }
             let Ok(text) = read_text(&self.path(&nid)) else { continue };
             let links = link_targets(&text);
-            self.notes.insert(nid.clone(), Note { id: nid.clone(), text, mtime, links });
+            self.notes.insert(nid.clone(), Note { id: nid.clone(), text, stamp, links });
             changed.insert(nid);
         }
         if !changed.is_empty() {
@@ -303,8 +319,8 @@ impl Vault {
         std::fs::write(&tmp, text)?;
         std::fs::rename(&tmp, &path)?;
         self.set_text(note_id, text);
-        let m = std::fs::metadata(&path).map(|m| mtime(&m)).unwrap_or(0.0);
-        self.notes.get_mut(note_id).unwrap().mtime = m;
+        let stamp = std::fs::metadata(&path).map(|m| Stamp::of(&m)).unwrap_or_default();
+        self.notes.get_mut(note_id).unwrap().stamp = stamp;
         Ok(())
     }
 
@@ -325,7 +341,7 @@ impl Vault {
     /// Update a note's text (e.g. from the editor). Returns true if its links changed.
     pub fn set_text(&mut self, note_id: &str, text: &str) -> bool {
         if !self.notes.contains_key(note_id) {
-            let note = Note { id: note_id.into(), text: String::new(), mtime: 0.0, links: vec![] };
+            let note = Note { id: note_id.into(), text: String::new(), stamp: Stamp::default(), links: vec![] };
             self.notes.insert(note_id.into(), note);
             self.index();
         }
@@ -428,7 +444,7 @@ impl Vault {
         std::fs::rename(self.path(old), &target)?;
         let mut note = self.notes.shift_remove(old).ok_or_else(|| Error::from(ErrorKind::NotFound))?;
         note.id = new.clone();
-        note.mtime = std::fs::metadata(&target).map(|m| mtime(&m)).unwrap_or(note.mtime);
+        note.stamp = std::fs::metadata(&target).map(|m| Stamp::of(&m)).unwrap_or(note.stamp);
         self.notes.insert(new.clone(), note);
         self.add_folders_of(&new);
         self.index();
@@ -553,7 +569,7 @@ impl Vault {
     pub fn search(&self, query: &str, limit: usize) -> Vec<String> {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
-            let mut ids: Vec<(&String, f64)> = self.notes.iter().map(|(k, n)| (k, n.mtime)).collect();
+            let mut ids: Vec<(&String, f64)> = self.notes.iter().map(|(k, n)| (k, n.stamp.mtime)).collect();
             ids.sort_by(|a, b| b.1.total_cmp(&a.1)); // stable: ties keep vault order
             return ids.into_iter().take(limit).map(|(k, _)| k.clone()).collect();
         }
