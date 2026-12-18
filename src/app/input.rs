@@ -1,0 +1,495 @@
+//! Keys and the mouse: the app's command table, focus and pane switching, the hold-Esc
+//! cheatsheet, and routing everything else to the graph, the file tree or the editor.
+
+use crate::clock;
+use crate::graph::is_unresolved;
+use crate::kitty::{Event, Mouse, osc52_copy};
+use crate::pane::{Action, Choice, Copied, Out, PromptKind};
+use crate::vault::note_name;
+use crate::vim;
+
+use super::{App, Focus};
+
+/// s: holding Esc this long shows the cheatsheet
+pub const HOLD: f64 = 0.4;
+
+/// s: without key release events, a held Esc shows up as repeats at least this close together
+pub(super) const REPEAT_GAP: f64 = 0.15;
+
+/// The cheatsheet: hidden, shown while Esc is held, or open until a key (F1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sheet {
+    Closed,
+    Held,
+    Open,
+}
+
+/// The part of the window under the pointer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Region {
+    /// the vertical divider
+    Cols,
+    /// the divider between graph and files
+    Rows,
+    Graph,
+    Files,
+    Editor,
+}
+
+/// The app's own shortcuts (the editor's keys are the pane's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Command {
+    Open,
+    NewNote,
+    Keys,
+    Rename,
+    Graph,
+    Files,
+    Picture,
+    Record,
+    Save,
+    Back,
+    Forward,
+    Follow,
+}
+
+/// The app shortcut for `key`. With vim on they use cmd, like a Mac app, and every ctrl key
+/// belongs to vim (ctrl+o jumps back, ctrl+e scrolls, ctrl+w switches panes...). kitty keeps
+/// cmd+n, cmd+w, cmd+t, cmd+q and cmd+enter for itself, so new note is cmd+shift+n.
+fn command(key: &str, vim: bool) -> Option<Command> {
+    use Command::*;
+    let both = match key {
+        "f1" => Some(Keys),
+        "f2" => Some(Rename),
+        "f5" => Some(Picture),
+        "f6" => Some(Record),
+        "f12" | "alt+enter" => Some(Follow),
+        _ => None,
+    };
+    both.or(if vim {
+        match key {
+            "super+p" | "super+o" => Some(Open),
+            "shift+super+n" => Some(NewNote),
+            "super+/" => Some(Keys), // shift+cmd+/ is kitty's own
+            "super+g" => Some(Graph),
+            "super+e" => Some(Files),
+            "super+s" => Some(Save),
+            "super+[" => Some(Back),
+            "super+]" => Some(Forward),
+            _ => None,
+        }
+    } else {
+        match key {
+            "ctrl+p" | "ctrl+o" => Some(Open),
+            "ctrl+n" => Some(NewNote),
+            "ctrl+/" | "ctrl+?" => Some(Keys),
+            "ctrl+g" => Some(Graph),
+            "ctrl+e" | "ctrl+shift+e" => Some(Files),
+            "ctrl+s" => Some(Save),
+            "ctrl+alt+left" | "ctrl+-" => Some(Back),
+            "ctrl+alt+right" | "ctrl+shift+-" | "ctrl+_" => Some(Forward),
+            "ctrl+enter" | "ctrl+]" => Some(Follow),
+            _ => None,
+        }
+    })
+}
+
+impl App {
+    /// A key, repeat, release or paste from the terminal. Returns false to quit.
+    ///
+    /// Esc is held back until it is released: a tap does what Esc does, holding it shows the
+    /// cheatsheet until it is let go. Another key while Esc is down counts the Esc as a tap.
+    pub fn on_event(&mut self, ev: &Event) -> bool {
+        let now = clock::now();
+        match ev {
+            Event::Release(k) if k == "esc" => {
+                if self.esc_down.take().is_some() {
+                    if self.sheet == Sheet::Held {
+                        self.sheet = Sheet::Closed;
+                    } else {
+                        return self.on_key(&Event::Key("esc".into()));
+                    }
+                }
+                true
+            }
+            Event::Release(_) => true,
+            Event::Repeat(k) if k == "esc" => true,
+            Event::Repeat(k) => self.on_event(&Event::Key(k.clone())),
+            Event::Key(k) if k == "esc" => {
+                if self.sheet == Sheet::Open {
+                    self.sheet = Sheet::Closed;
+                    return true;
+                }
+                if self.key_events {
+                    self.esc_down = Some(now);
+                    return true;
+                }
+                // No release events: a held Esc arrives as a quick run of Escs.
+                self.esc_run = if now - self.last_esc < REPEAT_GAP { self.esc_run + 1 } else { 1 };
+                self.last_esc = now;
+                if self.esc_run >= 3 {
+                    self.sheet = Sheet::Held;
+                    return true;
+                }
+                if self.sheet == Sheet::Held {
+                    return true;
+                }
+                self.on_key(ev)
+            }
+            _ => {
+                if self.esc_down.take().is_some() && self.sheet != Sheet::Held {
+                    self.on_key(&Event::Key("esc".into())); // Esc tapped, then this key before Esc came up
+                }
+                if self.sheet != Sheet::Closed {
+                    self.sheet = Sheet::Closed; // any key closes the sheet
+                    return true;
+                }
+                self.on_key(ev)
+            }
+        }
+    }
+
+    /// Returns false to quit.
+    pub fn on_key(&mut self, ev: &Event) -> bool {
+        let key = match ev {
+            Event::Key(k) => k.as_str(),
+            _ => "",
+        };
+        if key == "ctrl+q" {
+            return false;
+        }
+        if self.pane.prompt.is_some() {
+            if let Some((kind, input)) = self.pane.prompt_key(ev) {
+                self.answer(kind, &input);
+            }
+            return true;
+        }
+        if self.pane.switcher.is_some() {
+            match self.pane.switcher_key(&self.vault, ev) {
+                Some(Choice::Open(nid)) => self.open(&nid, true),
+                Some(Choice::Create(name)) => self.create(&name),
+                None => {}
+            }
+            return true;
+        }
+        if self.pane_prefix {
+            self.pane_prefix = false;
+            if let Some(c) = key.chars().next().filter(|_| key.len() == 1) {
+                self.switch_pane(c);
+            }
+            return true;
+        }
+        let cmd = command(key, self.pane.vim.is_some());
+        match cmd {
+            Some(Command::Open | Command::NewNote) => {
+                self.set_focus(Focus::Editor);
+                self.pane.open_switcher(&self.vault, cmd == Some(Command::NewNote));
+                return true;
+            }
+            Some(Command::Keys) => {
+                self.sheet = Sheet::Open;
+                return true;
+            }
+            Some(Command::Rename) => {
+                if let Some(note) = self.pane.note.clone() {
+                    let title = format!("Rename “{}”", note_name(&note));
+                    let kind = PromptKind::Rename { folder: false, key: note.clone() };
+                    self.pane.open_prompt(kind, &title, note_name(&note));
+                }
+                return true;
+            }
+            Some(Command::Graph) => {
+                self.set_focus(if self.focus == Focus::Graph { Focus::Editor } else { Focus::Graph });
+                return true;
+            }
+            Some(Command::Files) => {
+                self.set_focus(if self.focus == Focus::Files { Focus::Editor } else { Focus::Files });
+                return true;
+            }
+            Some(Command::Picture) => {
+                self.export_picture();
+                return true;
+            }
+            Some(Command::Record) => {
+                self.toggle_recording();
+                return true;
+            }
+            Some(Command::Save) => {
+                self.save();
+                self.pane.flash("Saved");
+                return true;
+            }
+            Some(Command::Back) => {
+                self.go(-1);
+                return true;
+            }
+            Some(Command::Forward) => {
+                self.go(1);
+                return true;
+            }
+            Some(Command::Follow) | None => {}
+        }
+        match key {
+            _ if self.focus == Focus::Graph => self.graph_key(ev),
+            _ if self.focus == Focus::Files => self.files_key(ev),
+            _ if cmd == Some(Command::Follow) => {
+                let target = self.pane.link_under_cursor();
+                self.follow(target);
+            }
+            _ => {
+                for out in self.pane.on_key(&self.vault, ev) {
+                    match out {
+                        Out::Copied(copied) => {
+                            self.clipboard_out.extend(osc52_copy(&self.pane.clipboard));
+                            // ctrl+c quits in most terminal apps; say what happened instead
+                            self.pane.flash(match copied {
+                                Copied::Selection => "Copied",
+                                Copied::Line => "Copied the line · ctrl+q quits",
+                            });
+                        }
+                        Out::Vim(action) => {
+                            if !self.vim_action(action) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Carry out what a vim key asked for. Returns false to quit.
+    fn vim_action(&mut self, action: vim::Action) -> bool {
+        match action {
+            vim::Action::Save => {
+                self.save();
+                self.pane.flash("Saved");
+            }
+            vim::Action::Quit | vim::Action::SaveQuit => return false, // quitting always saves
+            vim::Action::Open(name) => match self.vault.resolve(&name) {
+                Some(nid) => self.open(&nid, true),
+                None => self.create(&name),
+            },
+            vim::Action::Rename(name) => {
+                if let Some(note) = self.pane.note.clone() {
+                    self.answer(PromptKind::Rename { folder: false, key: note }, &name);
+                    if let Some(p) = self.pane.prompt.take() {
+                        self.pane.flash(&p.error); // :rename has no box to show an error in
+                    }
+                }
+            }
+            vim::Action::Follow => {
+                let target = self.pane.link_under_cursor();
+                self.follow(target);
+            }
+            vim::Action::Back => self.go(-1),
+            vim::Action::Forward => self.go(1),
+            vim::Action::Pane(c) => self.switch_pane(c),
+            vim::Action::Yanked => self.clipboard_out.extend(osc52_copy(&self.pane.clipboard)),
+            vim::Action::Scroll(_) | vim::Action::Message(_) => {}
+        }
+        true
+    }
+
+    /// ctrl+w h j k l: the pane in that direction (files are left and below the graph).
+    fn switch_pane(&mut self, dir: char) {
+        let to = match (self.focus, dir) {
+            (_, 'l') => Focus::Editor,
+            (Focus::Editor, 'h') | (Focus::Graph, 'j') => Focus::Files,
+            (Focus::Files, 'k') => Focus::Graph,
+            (Focus::Editor, 'w') => Focus::Files,
+            (Focus::Files, 'w') => Focus::Graph,
+            (Focus::Graph, 'w') => Focus::Editor,
+            (f, _) => f,
+        };
+        self.set_focus(to);
+    }
+
+    fn graph_key(&mut self, ev: &Event) {
+        let Event::Key(key) = ev else { return };
+        if key == "ctrl+w" && self.pane.vim.is_some() {
+            self.pane_prefix = true;
+            return;
+        }
+        match key.as_str() {
+            "esc" | "tab" | "i" => self.set_focus(Focus::Editor),
+            "enter" if self.graph.hover.is_some() => {
+                let nid = self.graph.keys[self.graph.hover.unwrap()].clone();
+                self.open(&nid, true);
+            }
+            "p" => {
+                self.export_picture();
+            }
+            "g" => self.toggle_recording(),
+            k => {
+                self.graph.on_key(k);
+            }
+        }
+    }
+
+    fn files_key(&mut self, ev: &Event) {
+        let Event::Key(key) = ev else { return };
+        if key == "esc" || key == "tab" {
+            return self.set_focus(Focus::Editor);
+        }
+        if key == "ctrl+w" && self.pane.vim.is_some() {
+            self.pane_prefix = true;
+            return;
+        }
+        if matches!(key.as_str(), "a" | "A" | "r" | "d" | "f2" | "delete") {
+            let op = match key.as_str() {
+                "f2" => 'r',
+                "delete" => 'd',
+                k => k.chars().next().unwrap(),
+            };
+            return self.ask(op);
+        }
+        if let Some(nid) = self.files.on_key(&self.vault, key) {
+            self.open(&nid, true);
+            if key == "enter" {
+                self.set_focus(Focus::Editor);
+            }
+        }
+    }
+
+    pub fn set_focus(&mut self, focus: Focus) {
+        self.focus = focus;
+        self.pane.focused = focus == Focus::Editor;
+        self.pane.mode = focus.name().into();
+        self.graph.focused = focus == Focus::Graph;
+        self.files.focused = focus == Focus::Files;
+        self.pane.update_completion(&self.vault);
+    }
+
+    pub fn region(&self, col: i32, row: i32) -> Region {
+        if col == self.graph_cols {
+            Region::Cols
+        } else if col > self.graph_cols {
+            Region::Editor
+        } else if row < self.graph_rows {
+            Region::Graph
+        } else if row == self.graph_rows {
+            Region::Rows
+        } else {
+            Region::Files
+        }
+    }
+
+    /// col/row: cell under the pointer; gx/gy: pointer in graph render pixels.
+    pub fn on_mouse(&mut self, m: Mouse, col: i32, row: i32, gx: i32, gy: i32) {
+        if m.leave {
+            // The pointer left the window: nothing is under it any more (a drag keeps going).
+            if self.dragging.is_none() && self.graph.drag.is_none() && !self.pane.dragging {
+                self.graph.hover = None;
+                self.files.hover = None;
+                self.pane.hover_link = None;
+            }
+            return;
+        }
+        let click = m.press && !m.motion && m.button == 0 && m.wheel == 0;
+        if self.sheet != Sheet::Closed {
+            if m.press && !m.motion {
+                self.sheet = Sheet::Closed; // a click closes the sheet, and does nothing else
+            }
+            return;
+        }
+        if m.press && !m.motion && (m.button == 8 || m.button == 9) {
+            // mouse back / forward buttons
+            return self.go(if m.button == 8 { -1 } else { 1 });
+        }
+        if let Some(divider) = self.dragging {
+            if m.motion && divider == Region::Cols {
+                self.split = (col as f64 + 0.5) / self.cols.max(1) as f64;
+            } else if m.motion {
+                self.vsplit = (row as f64 + 0.5) / self.rows.max(1) as f64;
+            } else if !m.press {
+                self.dragging = None;
+            }
+            return self.layout(self.cols, self.rows);
+        }
+        let mut region = if self.graph.drag.is_some() { Region::Graph } else { self.region(col, row) };
+        if self.pane.dragging {
+            region = Region::Editor;
+        }
+        if region != Region::Graph {
+            self.graph.hover = None;
+        }
+        if region != Region::Files {
+            self.files.hover = None;
+        }
+        if region != Region::Editor {
+            self.pane.hover_link = None;
+        }
+
+        match region {
+            Region::Cols | Region::Rows => {
+                if click {
+                    self.dragging = Some(region);
+                }
+            }
+            Region::Graph => {
+                let (_, clicked) = self.graph.on_mouse(Mouse { x: gx, y: gy, ..m });
+                if let Some(clicked) = clicked {
+                    if is_unresolved(&clicked) {
+                        let name = self.graph.names[self.graph.index[&clicked]].clone();
+                        self.follow(Some(name));
+                    } else {
+                        self.open(&clicked, true);
+                    }
+                    self.set_focus(Focus::Editor);
+                }
+            }
+            Region::Files => {
+                if let Some(nid) = self.files.on_mouse(&self.vault, m, row - self.graph_rows) {
+                    self.open(&nid, true);
+                    self.set_focus(Focus::Editor);
+                }
+            }
+            Region::Editor => {
+                if click && self.focus != Focus::Editor {
+                    self.set_focus(Focus::Editor);
+                }
+                match self.pane.on_mouse(&self.vault, m, col - self.pane.x0, row) {
+                    Some(Action::Back) => self.go(-1),
+                    Some(Action::Forward) => self.go(1),
+                    Some(Action::Follow) => {
+                        let target = self.pane.link_under_cursor();
+                        self.follow(target);
+                    }
+                    Some(Action::Choose(Choice::Open(nid))) => self.open(&nid, true),
+                    Some(Action::Choose(Choice::Create(name))) => self.create(&name),
+                    None => {}
+                }
+            }
+        }
+    }
+
+    pub fn pointer_shape(&self, col: i32, row: i32) -> &'static str {
+        match self.dragging.unwrap_or_else(|| self.region(col, row)) {
+            Region::Cols => "ew-resize",
+            Region::Rows => "ns-resize",
+            Region::Graph => {
+                if self.graph.hover.is_some() && self.graph.drag.is_none() {
+                    "pointer"
+                } else {
+                    "default"
+                }
+            }
+            Region::Files => {
+                let i = self.files.top as i32 + row - self.graph_rows - 1;
+                if i >= 0 && (i as usize) < self.files.rows.len() { "pointer" } else { "default" }
+            }
+            Region::Editor => {
+                let p = &self.pane;
+                if p.hover_link.is_some() || (row == 0 && matches!(col - p.x0, 2 | 3)) {
+                    "pointer"
+                } else if (2..self.rows - 1).contains(&row) && p.switcher.is_none() {
+                    "text"
+                } else {
+                    "default"
+                }
+            }
+        }
+    }
+}
