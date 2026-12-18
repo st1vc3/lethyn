@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import numpy as np
 
+REPULSION_BLOCK = 1 << 21  # entries of the distance matrix computed at once (16 MB of doubles)
+
 
 class Simulation:
     def __init__(
@@ -93,14 +95,23 @@ class Simulation:
             np.add.at(vel, self.dst, -d * self.bias)
             np.add.at(vel, self.src, d * (1 - self.bias))
 
-        # Many-body repulsion. diff[i, j] = pos[j] - pos[i]
-        diff = pos[None, :, :] - pos[:, None, :]
-        d2 = np.einsum("ijk,ijk->ij", diff, diff)
-        np.maximum(d2, 1.0, out=d2)
-        w = self.charge * a / d2
-        w[d2 > self.distance_max2] = 0.0
-        np.fill_diagonal(w, 0.0)
-        vel += np.einsum("ij,ijk->ik", w, diff)
+        # Many-body repulsion: vel[i] += sum_j w[i, j] * (pos[j] - pos[i]), with w = charge / d²,
+        # from the positions at the start of the step. Written as matrix products (d² from the dot
+        # products, the sum as w @ pos - sum(w) * pos[i]) and done in blocks of rows, so memory
+        # stays small however many notes there are.
+        n = len(pos)
+        start = pos.copy()
+        sq = np.einsum("ij,ij->i", start, start)
+        block = max(1, REPULSION_BLOCK // max(n, 1))
+        for lo in range(0, n, block):
+            hi = min(n, lo + block)
+            p = start[lo:hi]
+            d2 = sq[lo:hi, None] + sq[None, :] - 2.0 * (p @ start.T)
+            np.maximum(d2, 1.0, out=d2)
+            w = (self.charge * a) / d2
+            w[d2 > self.distance_max2] = 0.0
+            w[np.arange(hi - lo), np.arange(lo, hi)] = 0.0  # no node pushes itself
+            vel[lo:hi] += w @ start - w.sum(1)[:, None] * p
 
         # Gravity towards the origin (forceX/forceY).
         vel -= pos * (self.gravity * a)
