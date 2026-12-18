@@ -734,6 +734,20 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_in_the_same_clock_tick_is_noticed() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = Vault::new(d.path());
+        v.save("Note", "one").unwrap();
+        let path = d.path().join("Note.md");
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, "two [[x]]").unwrap();
+        // as if it happened in the same tick
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(before).unwrap();
+        assert_eq!(v.scan(), HashSet::from(["Note".to_string()]));
+        assert_eq!(v.notes["Note"].text, "two [[x]]");
+    }
+
+    #[test]
     fn huge_notes_are_fine() {
         let text = "word [[ok]] `[[code]]` ".repeat(50).add_line().repeat(40_000) + "```\n[[hidden]]\n```";
         let links = link_targets(&text);

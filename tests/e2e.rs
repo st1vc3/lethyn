@@ -190,7 +190,9 @@ fn edits_that_cannot_be_saved_are_never_lost() {
     k.key(&["ctrl+end"]);
     k.type_text(" words nobody saved");
     k.wait_for("the save error", 5.0, |k| k.text().contains("Could not save"));
-    // While it waits to retry, the app is idle, not spinning on the failing save.
+    // While it waits to retry, the app is idle, not spinning on the failing save (measured once
+    // the graph has settled, so its animation doesn't count).
+    k.settle(0.5);
     let cpu = k.cpu_seconds();
     std::thread::sleep(std::time::Duration::from_secs(1));
     assert!(k.cpu_seconds() - cpu < 0.3, "busy while the save fails: {:.2}s", k.cpu_seconds() - cpu);
