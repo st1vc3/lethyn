@@ -38,7 +38,7 @@ def test_full_example_is_parsed():
     cfg = parse({
         "transparent": True,
         "colors": {"accent": "#ff0000", "link": "#0f0", "status_bar": "none", "foreground": [1, 2, 3]},
-        "editor": {"max_width": 120, "autosave": 0.5},
+        "editor": {"max_width": 120, "autosave": 0.5, "vim": True},
         "graph": {"fps": 30, "labels": False, "color_folders": False, "folder_colors": ["#000000", [9, 9, 9]]},
         "export": {"folder": "~/Desktop", "gif_fps": 15, "gif_max_width": 640, "gif_max_seconds": 10},
     })
@@ -46,6 +46,7 @@ def test_full_example_is_parsed():
     assert t.transparent and t.accent == (255, 0, 0) and t.link == (0, 255, 0) and t.foreground == (1, 2, 3)
     assert t.status_bar is None and t.folder_colors == ((0, 0, 0), (9, 9, 9))
     assert (cfg.max_width, cfg.autosave, cfg.fps, cfg.labels, cfg.color_folders) == (120, 0.5, 30, False, False)
+    assert cfg.vim
     assert cfg.export_dir == Path.home() / "Desktop"
     assert (cfg.gif_fps, cfg.gif_max_width, cfg.gif_max_seconds) == (15, 640, 10)
 
@@ -70,7 +71,7 @@ def test_every_problem_is_reported_with_its_place():
         "graph.labels: expected true or false",
         "graph.folder_colors: item 2: expected a colour",
         "editor.max_width: expected a whole number",
-        "editor.wrap: unknown setting (known: max_width, autosave)",
+        "editor.wrap: unknown setting (known: max_width, autosave, vim)",
     ]:
         assert expected in msg
     assert "export: expected a section of settings, got 3" in msg

@@ -17,21 +17,42 @@ from pathlib import Path
 
 import numpy as np
 
-from . import config
+from . import cheatsheet, config
 from .config import Config, ConfigError
 from .export import Recorder, export_dir, save_png, stamp_path
 from .files import FileTree
 from .graph import GraphView
-from .kitty import KittyCanvas, Mouse, Paste, Terminal, TermSize, osc52_copy, parse_input, probe
+from .kitty import KittyCanvas, Mouse, Paste, Release, Repeat, Terminal, TermSize, osc52_copy, parse_input, probe
 from .pane import EditorPane
 from .screen import ScreenDiff, Style, Surface
 from .theme import set_theme, theme
 from .vault import UNRESOLVED, Vault, write_demo_vault
+from .vim import Action
 
 LINK_SYNC_DELAY = 0.25  # s after the last keystroke before links are re-read
 RESCAN_EVERY = 2.0
 MIN_GRAPH_COLS, MIN_EDITOR_COLS = 16, 30
 MIN_GRAPH_ROWS, MIN_FILES_ROWS = 4, 4
+HOLD = 0.4  # s: holding Esc this long shows the cheatsheet
+REPEAT_GAP = 0.15  # s: without key release events, a held Esc shows up as repeats this close together
+
+# The app's own shortcuts. With vim on they use cmd, like a Mac app, and every ctrl key belongs to
+# vim (ctrl+o jumps back, ctrl+e scrolls, ctrl+w switches panes...). kitty keeps cmd+n, cmd+w,
+# cmd+t, cmd+q and cmd+enter for itself, so new note is cmd+shift+n.
+_BOTH = {"f1": "keys", "f2": "rename", "f5": "picture", "f6": "record", "f12": "follow", "alt+enter": "follow"}
+_PLAIN = {"ctrl+p": "open", "ctrl+o": "open", "ctrl+n": "new", "ctrl+/": "keys", "ctrl+?": "keys",
+          "ctrl+g": "graph", "ctrl+e": "files", "ctrl+shift+e": "files", "ctrl+s": "save",
+          "ctrl+alt+left": "back", "ctrl+-": "back", "ctrl+alt+right": "forward", "ctrl+shift+-": "forward",
+          "ctrl+_": "forward", "ctrl+enter": "follow", "ctrl+]": "follow"}
+_VIM = {"super+p": "open", "super+o": "open", "shift+super+n": "new", "super+/": "keys",  # shift+cmd+/ is kitty's
+        "super+g": "graph", "super+e": "files", "super+s": "save", "super+[": "back", "super+]": "forward"}
+
+
+def command(key: object, vim: bool) -> str | None:
+    """The app shortcut for `key`, if it is one."""
+    if not isinstance(key, str):
+        return None
+    return _BOTH.get(key) or (_VIM if vim else _PLAIN).get(key)
 
 
 class App:
@@ -45,7 +66,7 @@ class App:
         self._exported: list[Path | Exception] = []  # results handed over by encoder threads
         self.graph = GraphView(1, 1, 1.0)
         self.graph.show_labels, self.graph.color_groups = cfg.labels, cfg.color_folders
-        self.pane = EditorPane(vault, cfg.max_width)
+        self.pane = EditorPane(vault, cfg.max_width, cfg.vim)
         self.files = FileTree(vault)
         self.focus = "editor"  # editor | graph | files
         self.history: list[str] = []
@@ -61,6 +82,11 @@ class App:
         self.sync_due = self.save_due = None
         self.scan_due = self.now + RESCAN_EVERY
         self._seen_version = -1
+        self.sheet = "closed"  # the cheatsheet: closed, held (while Esc is down) or open (F1, until a key)
+        self.key_events = False  # the terminal reports key release (Esc can be held); else repeats are watched
+        self.esc_down: float | None = None  # when Esc went down, while it is held and not yet acted on
+        self.last_esc, self.esc_run = -1.0, 0  # without release events: the last Esc, and how many came quickly
+        self.pane_prefix = False  # vim's ctrl+w was pressed outside the editor; the next key picks a pane
 
         if not vault.notes:
             vault.save("Welcome", "# Welcome\n\nStart writing. Type [[ to link to another note.\n")
@@ -69,7 +95,8 @@ class App:
             hit = vault.resolve(start) if start else None
             start = hit or max(vault.notes, key=lambda i: vault.notes[i].mtime)
         self.open(start)
-        self.pane.flash("F1 shows all keys · ctrl+p opens notes · [[ links them")
+        self.pane.flash("hold Esc for all keys · cmd+p opens notes · i to type" if cfg.vim
+                        else "hold Esc for all keys · ctrl+p opens notes · [[ links them")
 
     # --- layout --------------------------------------------------------------------------
     def layout(self, cols: int, rows: int) -> None:
@@ -237,55 +264,221 @@ class App:
                 self.pane.flash(f"Saved {_short(result)}")
 
     # --- input ---------------------------------------------------------------------------
+    def on_event(self, ev: str | Paste | Repeat | Release) -> bool:
+        """A key, repeat, release or paste from the terminal. Returns False to quit.
+
+        Esc is held back until it is released: a tap does what Esc does, holding it shows the
+        cheatsheet until it is let go. Another key while Esc is down counts the Esc as a tap."""
+        now = time.monotonic()
+        if isinstance(ev, Release):
+            if ev.key == "esc" and self.esc_down is not None:
+                self.esc_down = None
+                if self.sheet == "held":
+                    self.sheet = "closed"
+                else:
+                    return self.on_key("esc")
+            return True
+        if isinstance(ev, Repeat):
+            return True if ev.key == "esc" else self.on_event(ev.key)
+        if ev == "esc":
+            if self.sheet == "open":
+                self.sheet = "closed"
+                return True
+            if self.key_events:
+                self.esc_down = now
+                return True
+            # No release events: a held Esc arrives as a quick run of Escs.
+            self.esc_run = self.esc_run + 1 if now - self.last_esc < REPEAT_GAP else 1
+            self.last_esc = now
+            if self.esc_run >= 3:
+                self.sheet = "held"
+                return True
+            return True if self.sheet == "held" else self.on_key(ev)
+        if self.esc_down is not None:
+            self.esc_down = None
+            if self.sheet != "held":
+                self.on_key("esc")  # Esc tapped, then this key before Esc came up
+        if self.sheet != "closed":
+            self.sheet = "closed"  # any key closes the sheet
+            return True
+        return self.on_key(ev)
+
     def on_key(self, key: str | Paste) -> bool:
         """Returns False to quit."""
         p = self.pane
         if key == "ctrl+q":
             return False
+        if p.prompt is not None:
+            answer = p.prompt_key(key)
+            if answer:
+                self.answer(answer)
+            return True
         if p.switcher is not None:
             result = p.switcher_key(key)
             if result:
                 self.open(result[1]) if result[0] == "open" else self.create(result[1])
             return True
-        if p.help:
-            p.help = False  # any key just closes the help
+        if self.pane_prefix:
+            self.pane_prefix = False
+            if isinstance(key, str) and len(key) == 1:
+                self.switch_pane(key)
             return True
-        if key in ("ctrl+p", "ctrl+o", "ctrl+n"):
+        cmd = command(key, p.vim is not None)
+        if cmd in ("open", "new"):
             self.set_focus("editor")
-            p.open_switcher(create=key == "ctrl+n")
-        elif key in ("f1", "ctrl+/", "ctrl+?"):
-            p.help = True
-        elif key == "ctrl+g":
+            p.open_switcher(create=cmd == "new")
+        elif cmd == "keys":
+            self.sheet = "open"
+        elif cmd == "rename":
+            if p.note:
+                name = p.note.rsplit("/", 1)[-1]
+                p.open_prompt("rename", p.note, f"Rename “{name}”", name)
+        elif cmd == "graph":
             self.set_focus("editor" if self.focus == "graph" else "graph")
-        elif key in ("ctrl+e", "ctrl+shift+e"):
+        elif cmd == "files":
             self.set_focus("editor" if self.focus == "files" else "files")
-        elif key == "f5":
+        elif cmd == "picture":
             self.export_picture()
-        elif key == "f6":
+        elif cmd == "record":
             self.toggle_recording()
-        elif key == "ctrl+s":
+        elif cmd == "save":
             self.save()
             p.flash("Saved")
-        elif key in ("ctrl+alt+left", "ctrl+-"):
-            self.go(-1)
-        elif key in ("ctrl+alt+right", "ctrl+shift+-", "ctrl+_"):
-            self.go(1)
+        elif cmd in ("back", "forward"):
+            self.go(-1 if cmd == "back" else 1)
         elif self.focus == "graph":
             self.graph_key(key)
         elif self.focus == "files":
             self.files_key(key)
-        elif key in ("ctrl+enter", "ctrl+]", "alt+enter", "f12"):
+        elif cmd == "follow":
             self.follow(p.link_under_cursor())
         else:
-            copied = p.on_key(key)
-            if copied:
-                self.clipboard_out += osc52_copy(p.clipboard)
-                # ctrl+c quits in most terminal apps; say what happened instead
-                p.flash("Copied" if copied == "copy" else "Copied the line · ctrl+q quits")
+            for out in p.on_key(key):
+                if isinstance(out, Action):
+                    if not self.vim_action(out):
+                        return False
+                else:
+                    self.clipboard_out += osc52_copy(p.clipboard)
+                    # ctrl+c quits in most terminal apps; say what happened instead
+                    p.flash("Copied" if out == "copy" else "Copied the line · ctrl+q quits")
         return True
 
+    def vim_action(self, a: Action) -> bool:
+        """Carry out what a vim key asked for. Returns False to quit."""
+        if a.kind == "save":
+            self.save()
+            self.pane.flash("Saved")
+        elif a.kind in ("quit", "savequit"):
+            return False  # quitting always saves
+        elif a.kind == "open":
+            nid = self.vault.resolve(a.arg)
+            self.open(nid) if nid else self.create(a.arg)
+        elif a.kind == "rename" and self.pane.note:
+            self.pane.open_prompt("rename", self.pane.note, "Rename", a.arg)
+            self.answer(self.pane.prompt)
+            if self.pane.prompt is not None:  # :rename has no box to show an error in
+                self.pane.flash(self.pane.prompt.error)
+                self.pane.prompt = None
+        elif a.kind == "follow":
+            self.follow(self.pane.link_under_cursor())
+        elif a.kind in ("back", "forward"):
+            self.go(-1 if a.kind == "back" else 1)
+        elif a.kind == "pane":
+            self.switch_pane(a.arg)
+        elif a.kind == "yanked":
+            self.clipboard_out += osc52_copy(self.pane.clipboard)
+        return True
+
+    def switch_pane(self, d: str) -> None:
+        """ctrl+w h j k l: the pane in that direction (files are left and below the graph)."""
+        to = {("editor", "h"): "files", ("graph", "j"): "files", ("files", "k"): "graph",
+              ("editor", "w"): "files", ("files", "w"): "graph", ("graph", "w"): "editor"}
+        self.set_focus("editor" if d == "l" else to.get((self.focus, d), self.focus))
+
+    # --- notes and folders ---------------------------------------------------------------
+    def ask(self, op: str) -> None:
+        """Ask for a name (or a yes/no) for a file operation on the file browser's selection."""
+        folder = self.files.target_folder()
+        place = f"“{folder}”" if folder else "the vault"
+        row = self.files.selected()
+        if op == "a":
+            self.pane.open_prompt("new_note", folder, f"New note in {place}")
+        elif op == "A":
+            self.pane.open_prompt("new_folder", folder, f"New folder in {place}")
+        elif op == "r" and row:
+            self.pane.open_prompt("rename", row.key, f"Rename “{row.label}”", row.label, row.folder)
+        elif op == "d" and row:
+            what = "folder" if row.folder else "note"
+            self.pane.open_prompt("trash", row.key, f"Move the {what} “{row.label}” to .trash?", folder=row.folder)
+
+    def answer(self, p) -> None:  # noqa: ANN001 - a pane.Prompt
+        """The answer to a prompt. On success the prompt closes; on failure it shows why."""
+        self.save()  # file operations work on what is on disk
+        try:
+            if p.kind == "new_note":
+                nid = self.vault.create_at(p.key, p.input)
+                self.resync(self.pane.note)
+                self.set_focus("editor")
+                self.open(nid)
+                msg = f"Created “{nid}”"
+            elif p.kind == "new_folder":
+                path = p.input if "/" in p.input or not p.key else f"{p.key}/{p.input}"
+                fid = self.vault.create_folder(path)
+                self.files.select(True, fid)
+                msg = f"Created the folder “{fid}”"
+            elif p.kind == "rename" and not p.folder:
+                new, updated = self.vault.rename_note(p.key, p.input)
+                self.moved({p.key: new})
+                self.files.select(False, new)
+                msg = _renamed(new, updated)
+            elif p.kind == "rename":
+                new, moved, updated = self.vault.rename_folder(p.key, p.input)
+                self.files.rename_folder(p.key, new)
+                self.moved(moved)
+                self.files.select(True, new)
+                msg = _renamed(new, updated)
+            else:
+                gone = self.vault.trash(p.key, p.folder)
+                if self.pane.note in gone:
+                    self.pane.note = None
+                    self.history = [h for h in self.history if h not in gone]
+                    self.hist_i = len(self.history) - 1
+                    nxt = self.history[-1] if self.history else next(iter(self.vault.notes), None)
+                    if nxt is None:
+                        self.vault.save("Welcome", "# Welcome\n")
+                        self.open("Welcome")
+                    else:
+                        self.open(nxt, record=False)
+                self.resync(self.pane.note)
+                self._refresh_meta()
+                msg = f"Moved “{p.key.rsplit('/', 1)[-1]}” to .trash"
+        except (OSError, ValueError) as e:
+            p.error = str(e.strerror if isinstance(e, OSError) and e.strerror else e)
+            return
+        self.pane.prompt = None
+        self.pane.flash(msg)
+
+    def moved(self, moved: dict[str, str]) -> None:
+        """Notes moved (old id -> new id): follow them in the graph, the history and the editor."""
+        for old, new in moved.items():
+            self.graph.rename_key(old, new)
+            self.history = [new if h == old else h for h in self.history]
+            if self.pane.note == old:
+                self.pane.note = new
+                self.graph.set_active(new)
+        # The open note's own links may have been rewritten on disk.
+        note = self.vault.notes.get(self.pane.note or "")
+        if note is not None and note.text != self.pane.doc.text:
+            self.pane.doc.set_text(note.text)
+            self.pane.saved_text = note.text
+            self._seen_version = self.pane.doc.version
+        self.resync(self.pane.note)
+        self._refresh_meta()
+
     def graph_key(self, key: str | Paste) -> None:
-        if key in ("esc", "tab", "i"):
+        if key == "ctrl+w" and self.pane.vim:
+            self.pane_prefix = True
+        elif key in ("esc", "tab", "i"):
             self.set_focus("editor")
         elif key == "enter" and self.graph.hover is not None:
             self.open(self.graph.keys[self.graph.hover])
@@ -299,6 +492,10 @@ class App:
     def files_key(self, key: str | Paste) -> None:
         if key in ("esc", "tab"):
             self.set_focus("editor")
+        elif key == "ctrl+w" and self.pane.vim:
+            self.pane_prefix = True
+        elif key in ("a", "A", "r", "d", "f2", "delete"):
+            self.ask({"f2": "r", "delete": "d"}.get(key, key))  # type: ignore[arg-type]
         elif isinstance(key, str):
             nid = self.files.on_key(key)
             if nid:
@@ -325,6 +522,15 @@ class App:
 
     def on_mouse(self, m: Mouse, col: int, row: int, gx: int, gy: int) -> None:
         """col/row: cell under the pointer; gx/gy: pointer in graph render pixels."""
+        if m.leave:
+            # The pointer left the window: nothing is under it any more (a drag keeps going).
+            if self.dragging is None and self.graph.drag is None and not self.pane._drag:
+                self.graph.hover = self.files.hover = self.pane.hover_link = None
+            return
+        if self.sheet != "closed":
+            if m.press and not m.motion:
+                self.sheet = "closed"  # a click closes the sheet, and does nothing else
+            return
         click = m.press and not m.motion and m.button == 0 and not m.wheel
         if m.press and not m.motion and m.button in (8, 9):  # mouse back / forward buttons
             self.go(-1 if m.button == 8 else 1)
@@ -400,6 +606,10 @@ class App:
         """Timers: live link sync, autosave, disk rescans."""
         self.now = now = time.monotonic()
         p = self.pane
+        if self.esc_down is not None and now - self.esc_down >= HOLD and self.sheet == "closed":
+            self.sheet = "held"
+        if not self.key_events and self.sheet == "held" and now - self.last_esc > REPEAT_GAP * 2:
+            self.sheet = "closed"  # the Esc repeats stopped: it was let go
         self._collect_exports()
         p.recording = self.recorder.elapsed if self.recorder else None
         if p.doc.version != self._seen_version:
@@ -420,8 +630,16 @@ class App:
             due.append(self.pane.message_t + 4.05)
         if self.encoding or self.recorder:
             due.append(self.now + 0.25)  # REC timer, encoder results
+        if self.esc_down is not None:
+            due.append(self.esc_down + HOLD)
+        if not self.key_events and self.sheet == "held":
+            due.append(self.last_esc + REPEAT_GAP * 2 + 0.01)
         due = [t for t in due if t > self.now] or [self.now + RESCAN_EVERY]
         return min(due) - time.monotonic()
+
+    def sheet_image(self, w: int, h: int, dpr: float) -> np.ndarray:
+        """The cheatsheet as an image the size of the window (`w` x `h` pixels)."""
+        return cheatsheet.render(theme(), w, h, dpr, self.pane.vim is not None, self.sheet == "held")
 
     def draw_text(self) -> tuple[list[Surface], tuple[int, int] | None]:
         t = theme()
@@ -440,6 +658,11 @@ class App:
 
 
 # --- entry points ----------------------------------------------------------------------------
+
+
+def _renamed(new: str, updated: int) -> str:
+    notes = "note" if updated == 1 else "notes"
+    return f"Renamed to “{new}” · links updated in {updated} {notes}" if updated else f"Renamed to “{new}”"
 
 
 def _short(path: Path) -> str:
@@ -505,8 +728,11 @@ def interactive(vault: Vault, args: argparse.Namespace, cfg: Config) -> None:
 
         input_log = os.environ.get("LETHYN_INPUT_LOG")  # debugging aid: raw input bytes
         relayout()
+        app.key_events = caps.key_events
         term.mouse(True)
-        term.write(b"\x1b[5 q")  # blinking bar cursor, like a GUI editor
+        cursor_shape = 5  # blinking bar cursor, like a GUI editor (a block in vim's normal mode)
+        term.write(b"\x1b[5 q")
+        overlay = False  # the cheatsheet image is up
         frame_dt = 1 / (args.fps or cfg.fps)
         last_frame = time.perf_counter() - frame_dt
         last_split = (app.graph_cols, app.graph_rows)
@@ -531,10 +757,10 @@ def interactive(vault: Vault, args: argparse.Namespace, cfg: Config) -> None:
                             col, row, gx, gy = cell_of(ev)
                             app.on_mouse(ev, col, row, gx, gy)
                             shape = app.pointer_shape(col, row)
-                            if shape != app.pointer:
+                            if not ev.leave and shape != app.pointer:
                                 app.pointer = shape
                                 term.write(b"\x1b]22;" + shape.encode() + b"\x1b\\")
-                        elif not app.on_key(ev):
+                        elif not app.on_event(ev):
                             return
                     moving = True
                 if (app.graph_cols, app.graph_rows) != last_split:
@@ -552,21 +778,36 @@ def interactive(vault: Vault, args: argparse.Namespace, cfg: Config) -> None:
                 if full:
                     out += b"\x1b[2J"
                     diff.invalidate()
-                if full or (moving and now - last_frame >= frame_dt):
+                # Behind the cheatsheet the graph holds still, blurred.
+                sheet = app.sheet != "closed"
+                sheet_changed = sheet != overlay
+                if sheet_changed:
+                    app.graph.set_blur(4.0 if sheet else 0.0)
+                if full or sheet_changed or (not sheet and moving and now - last_frame >= frame_dt):
                     dt = min(now - last_frame, 0.1)
-                    moving = app.graph.update(dt)
+                    if not sheet:
+                        moving = app.graph.update(dt)
                     rgba = app.graph.render()
                     out += canvas.frame(rgba, 0, 0, app.graph_cols, app.graph_rows)
                     app.record_frame(rgba)
                     app.graph.fps = 1 / max(dt, 1e-3)
                     last_frame = now
+                if sheet and (sheet_changed or full):
+                    dpr = args.dpr or max(1.0, min(4.0, size.cell_h / 17))
+                    out += canvas.overlay(app.sheet_image(size.width, size.height, dpr), size.cols, size.rows)
+                elif not sheet and overlay:
+                    out += canvas.remove_overlay()
+                overlay = sheet
                 surfaces, cur = app.draw_text()
                 for s in surfaces:
                     out += diff.flush(s)
-                if cur is not None:
+                if cur is not None and not sheet:
                     out += f"\x1b[{cur[1] + 1};{cur[0] + 1}H\x1b[?25h".encode()
                 else:
                     out += b"\x1b[?25l"
+                if app.pane.cursor_shape() != cursor_shape:
+                    cursor_shape = app.pane.cursor_shape()
+                    out += f"\x1b[{cursor_shape} q".encode()
                 out += app.clipboard_out + b"\x1b[?2026l"
                 app.clipboard_out = b""
                 term.write(out)

@@ -96,6 +96,8 @@ class GraphView:
         self.aw = np.zeros(0)  # "this is the focused node" weight
         self.group_rgb = np.zeros((0, 3))
         self._palette: dict[str, int] = {}  # folder -> colour slot, stable for the session
+        self.label_vis = np.zeros(0)  # eased: a label hidden behind a more important one fades out
+        self.occluded: set[str] = set()  # nodes whose label was hidden in the last frame
 
         self.now = 0.0
         self.resize(width, height, dpr)
@@ -177,6 +179,20 @@ class GraphView:
                 self.sim.reheat(0.3)
         return changed
 
+    def rename_key(self, old: str, new: str) -> None:
+        """A note was renamed: its node keeps its place and links (no fade out and in)."""
+        if old in self.index and new not in self.index:
+            self._rename(old, new)
+            if self.active == old:
+                self.active = new
+            self._edges_dirty = True
+            self.wake = True
+
+    def set_blur(self, sigma: float) -> None:
+        """Blur the graph (behind the cheatsheet); 0 for sharp."""
+        self.renderer.blur = sigma
+        self.wake = True
+
     def _rename(self, old: str, new: str) -> None:
         i = self.index.pop(old)
         self.keys[i], self.index[new] = new, i
@@ -224,6 +240,7 @@ class GraphView:
         self.radius_w = np.concatenate([self.radius_w, np.full(k, 2.0)])
         self.hl = np.concatenate([self.hl, np.zeros(k)])
         self.aw = np.concatenate([self.aw, np.zeros(k)])
+        self.label_vis = np.concatenate([self.label_vis, np.ones(k)])
         self.group_rgb = np.vstack([self.group_rgb, [self._group_color(i) for i in range(start, self.n)]])
         if now > -1e8:
             for key in keys:
@@ -264,7 +281,7 @@ class GraphView:
         self.names = [self.names[i] for i in keep]
         self.groups = [self.groups[i] for i in keep]
         self.index = {k: i for i, k in enumerate(self.keys)}
-        for name in ("born", "radius_w", "hl", "aw", "group_rgb"):
+        for name in ("born", "radius_w", "hl", "aw", "group_rgb", "label_vis"):
             setattr(self, name, getattr(self, name)[keep])
         for k in gone:
             del self.dying[k]
@@ -457,6 +474,8 @@ class GraphView:
             hl_t[list(self._nbrs[focus])] = strength
         moving |= _approach(self.hl, hl_t, dt, 12)
         moving |= _approach(self.aw, aw_t, dt, 12)
+        vis_t = np.array([0.0 if k in self.occluded else 1.0 for k in self.keys])
+        moving |= _approach(self.label_vis, vis_t, dt, 10)
 
         self.ripples = [r for r in self.ripples if self.now - r.t0 < RIPPLE and r.key in self.index]
         self.dead_edges = [e for e in self.dead_edges if self.now - e.died < FADE]
@@ -565,6 +584,7 @@ class GraphView:
                 f.strokes.append((*xy[active], *xy[peek], (*th.accent, 200 * appear), base_w * 1.8, appear))
 
         # --- labels --------------------------------------------------------------------
+        label_nodes: list[tuple[int, float]] = []  # node and priority of each label (inf: never hidden)
         if self.show_labels:
             zoom_a = 0.8 * float(np.clip((self.zoom - 1.3) / 0.7, 0, 1))  # labels fade in when zoomed
             font_px = 11 * dpr * float(np.clip(self.zoom**0.5, 0.85, 1.5))
@@ -586,4 +606,30 @@ class GraphView:
                 if self.keys[i].startswith(UNRESOLVED) and not big:
                     col = tuple(c * 0.75 for c in th.graph_label)
                 f.labels.append((self.names[i], x, y + r[i] + size * 1.1, size, (*col, 255 * float(la[i]))))
+                # The open note, hover and peek always show; then the most visible, then the most lit.
+                label_nodes.append((i, math.inf if big else float(la[i]) + 0.25 * float(self.hl[i] + self.aw[i])))
+        self._place_labels(f, label_nodes)
         return self.renderer.render(self.w, self.h, dpr, f)
+
+    def _place_labels(self, f: Frame, nodes: list[tuple[int, float]]) -> None:
+        """Keep labels inside the view, and fade out each label that collides with a more
+        important one."""
+        pad, gap = 4 * self.dpr, 2 * self.dpr
+        placed: list[tuple[float, float, float, float]] = []
+        self.occluded = set()
+        labels = list(f.labels)
+        for k in sorted(range(len(labels)), key=lambda k: -nodes[k][1]):
+            node, priority = nodes[k]
+            text, cx, y, px, col = labels[k]
+            half = self.renderer.text_width(text, px) / 2
+            if 0 <= cx <= self.w and 2 * (half + pad) <= self.w:
+                cx = min(max(cx, half + pad), self.w - half - pad)  # a node near the edge keeps its label
+            rect = (cx - half - gap, y - px * 0.8, cx + half + gap, y + px * 0.25)
+            hit = any(p[0] < rect[2] and rect[0] < p[2] and p[1] < rect[3] and rect[1] < p[3] for p in placed)
+            if hit and priority != math.inf:
+                self.occluded.add(self.keys[node])
+            else:
+                placed.append(rect)
+            vis = 1.0 if priority == math.inf else float(self.label_vis[node])
+            labels[k] = (text, cx, y, px, (*col[:3], col[3] * vis))
+        f.labels = [lab for lab in labels if lab[4][3] >= 0.02 * 255]

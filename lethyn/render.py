@@ -58,6 +58,7 @@ class Renderer:
         self._widths: dict[tuple[str, float], float] = {}
         self._fonts: dict[float, skia.Font] = {}
         self._blurs: dict[float, skia.MaskFilter] = {}
+        self.blur = 0.0  # blur the whole frame by this sigma (0: sharp), e.g. behind the cheatsheet
 
     def _font(self, size: float) -> skia.Font:
         size = round(size * 2) / 2
@@ -67,6 +68,9 @@ class Renderer:
             f.setSubpixel(True)
             self._fonts[size] = f
         return self._fonts[size]
+
+    def text_width(self, text: str, px: float) -> float:
+        return self._width(text, self._font(px))
 
     def _width(self, text: str, font: skia.Font) -> float:
         key = (text, font.getSize())
@@ -95,6 +99,11 @@ class Renderer:
         c = self._surface.getCanvas()
         c.clear(skia.ColorTRANSPARENT if t.transparent else _color(t.background))
         self._draw(c, width, height, dpr, f, t.graph_hud)
+        if self.blur > 0:
+            sharp = self._surface.makeImageSnapshot()
+            c.clear(skia.ColorTRANSPARENT if t.transparent else _color(t.background))
+            blur = skia.ImageFilters.Blur(self.blur * dpr, self.blur * dpr)
+            c.drawImage(sharp, 0, 0, skia.SamplingOptions(), skia.Paint(ImageFilter=blur))
         if not t.transparent:
             return self._buf  # premultiplied == straight when everything is opaque
         info = skia.ImageInfo.Make(width, height, skia.kRGBA_8888_ColorType, skia.kUnpremul_AlphaType)

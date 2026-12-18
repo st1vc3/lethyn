@@ -48,6 +48,8 @@ def encode_key(name: str) -> bytes:
         return f"\x1b[{_TILDE[key]};{m}~".encode() if m > 1 else f"\x1b[{_TILDE[key]}~".encode()
     if key == "f1":
         return b"\x1bOP"
+    if key == "f2":
+        return b"\x1bOQ"
     if m == 1 and key in ("enter", "tab", "backspace"):
         return {"enter": b"\r", "tab": b"\t", "backspace": b"\x7f"}[key]
     if name == "shift+tab":
@@ -58,12 +60,25 @@ def encode_key(name: str) -> bytes:
     return f"\x1b[{cp};{m}u".encode() if m > 1 else f"\x1b[{cp}u".encode()
 
 
+def encode_release(press: bytes) -> bytes | None:
+    """The release of a key whose press `encode_key` gives, as kitty sends it with key event
+    reporting on (flag 2). Keys sent as plain text or legacy bytes have no release."""
+    m = re.fullmatch(rb"\x1b\[([\d;]*)([u~ABCDHF])", press)
+    if not m:
+        return None
+    body = m[1] or b"1"
+    return b"\x1b[" + (body + b":3" if b";" in body else body + b";1:3") + m[2]
+
+
 class FakeKitty:
     def __init__(self, args: list[str], *, cols: int = 120, rows: int = 40, cell: tuple[int, int] = (10, 20),
-                 shm: bool = True, pixel_mouse: bool = True, env: dict[str, str] | None = None) -> None:
+                 shm: bool = True, pixel_mouse: bool = True, key_events: bool = True,
+                 env: dict[str, str] | None = None) -> None:
         self.cols, self.rows = cols, rows
         self.cw, self.ch = cell
         self.shm_ok, self.pixel_mouse = shm, pixel_mouse
+        self.key_events = key_events  # report key repeat and release (kitty keyboard flag 2), as kitty does
+        self.overlay_image: np.ndarray | None = None  # the cheatsheet (image 7803), while it is shown
         self.screen = pyte.Screen(cols, rows)
         self.stream = pyte.ByteStream(self.screen)
         self.lock = threading.Lock()
@@ -138,12 +153,18 @@ class FakeKitty:
             self._reply(f"\x1b[4;{self.rows * self.ch};{self.cols * self.cw}t".encode())
         if b"\x1b[?1016$p" in data:
             self._reply(f"\x1b[?1016;{1 if self.pixel_mouse else 0}$y".encode())
+        if b"\x1b[?u" in data and self.key_events:
+            self._reply(b"\x1b[?3u")  # kitty keyboard flags: disambiguate + report event types
         if b"\x1b[c" in data:
             self._reply(b"\x1b[?62;22c")  # primary device attributes ends every query
         self.stream.feed(data)
 
     def _graphics(self, keys_s: str, payload: bytes) -> None:
         keys = dict(kv.split("=", 1) for kv in keys_s.split(",") if "=" in kv)
+        if keys.get("a") == "d":
+            if keys.get("i") == "7803":
+                self.overlay_image = None
+            return
         if keys.get("a") == "q":
             ok = keys.get("t") != "s" or self.shm_ok
             if keys.get("t") == "s":
@@ -170,6 +191,9 @@ class FakeKitty:
                 self._image(k, rgba, "direct")
 
     def _image(self, keys: dict[str, str], rgba: np.ndarray, transport: str) -> None:
+        if keys.get("i") == "7803":
+            self.overlay_keys, self.overlay_image = keys, rgba
+            return
         self.images = [(keys, rgba)]  # keep only the latest frame
         self.frames += 1
         self.transports.add(transport)
@@ -188,9 +212,28 @@ class FakeKitty:
         os.write(self.fd, data)
 
     def key(self, *names: str, delay: float = 0.02) -> None:
+        """Tap keys: press, and (with key event reporting) release."""
         for n in names:
-            self.send(encode_key(n))
+            press = encode_key(n)
+            self.send(press)
+            if self.key_events and (release := encode_release(press)):
+                self.send(release)
             time.sleep(delay)
+
+    def key_down(self, name: str) -> None:
+        """Press a key without letting go (see key_up)."""
+        self.send(encode_key(name))
+
+    def key_up(self, name: str) -> None:
+        self.send(encode_release(encode_key(name)))
+
+    def overlay(self) -> np.ndarray | None:
+        with self.lock:
+            return self.overlay_image
+
+    def underlined(self, col: int, row: int) -> bool:
+        with self.lock:
+            return self.screen.buffer[row][col].underscore
 
     def type(self, text: str) -> None:
         for ch in text:

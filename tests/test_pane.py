@@ -7,6 +7,7 @@ import pytest
 from lethyn.kitty import Mouse, Paste
 from lethyn.pane import EditorPane
 from lethyn.screen import Style, Surface
+from lethyn.theme import Theme
 from lethyn.vault import Vault
 
 
@@ -127,13 +128,13 @@ def test_page_keys_move_by_a_screen(vault):
 def test_cut_copy_paste_and_line_mode(vault):
     p = pane(vault, "one\ntwo", (0, 0))
     keys(p, "shift+end")
-    assert p.on_key("ctrl+c") == "copy" and p.clipboard == "one"
-    assert p.on_key("ctrl+x") == "copy" and p.doc.text == "\ntwo"
+    assert p.on_key("ctrl+c") == ["copy"] and p.clipboard == "one"
+    assert p.on_key("ctrl+x") == ["copy"] and p.doc.text == "\ntwo"
     keys(p, "ctrl+v")
     assert p.doc.text == "one\ntwo"
     p.doc.move_to((1, 1))
-    assert p.on_key("ctrl+c") == "copy-line" and p.clipboard == "two\n"
-    assert p.on_key("ctrl+x") == "copy" and p.doc.text == "one\n"
+    assert p.on_key("ctrl+c") == ["copy-line"] and p.clipboard == "two\n"
+    assert p.on_key("ctrl+x") == ["copy"] and p.doc.text == "one\n"
 
 
 def test_undo_redo_and_nothing_to_undo_message(vault):
@@ -308,20 +309,10 @@ def test_click_below_the_text_goes_to_the_end(vault):
     assert p.doc.cur == (1, 1)
 
 
-def test_help_closes_on_click(vault):
-    p = pane(vault, "")
-    p.help = True
-    p.on_mouse(Mouse(0, 0, 0, True, False, 0), 5, 5)
-    assert not p.help
-
-
-# --- drawing ---------------------------------------------------------------------------------
-
-
 def test_status_bar_keeps_the_help_hint_in_narrow_panes(vault):
     p = pane(vault, "some words here", w=32)
     p.message = ""
-    assert "F1 help" in row_text(draw(p), p.h - 1)
+    assert "F1 keys" in row_text(draw(p), p.h - 1)
     p.doc.insert(" [[Crimson Garden]]")
     p.doc.move_to((0, 20))
     p.message = ""
@@ -345,14 +336,6 @@ def test_header_shows_folder_and_unsaved_dot(vault):
     assert "Books / Dune ●" in row_text(draw(p), 0)
 
 
-def test_help_stacks_in_narrow_panes(vault):
-    p = pane(vault, "", w=40, h=40)
-    p.help = True
-    s = draw(p)
-    assert any("quick switcher" in row_text(s, y) for y in range(p.h))
-    assert not any("ctrl+p / ctrl+o" in row_text(s, y) and "quick" in row_text(s, y) for y in range(p.h))
-
-
 def test_code_blocks_selection_and_wrapping_render(vault):
     text = "```\ncode\n```\n" + "word " * 40
     p = pane(vault, text, w=40)
@@ -363,3 +346,73 @@ def test_code_blocks_selection_and_wrapping_render(vault):
     assert sum(1 for y in range(p.h) if "word" in row_text(s, y)) > 1  # soft-wrapped
     selected = [st.bg for ch, st in s.rows[3] if ch == "c"]
     assert selected and selected[0] != s.rows[3][0][1].bg
+
+
+def test_prompts_take_a_name_or_a_yes(vault):
+    p = pane(vault, "")
+    p.open_prompt("new_folder", "", "New folder")
+    for k in ["A", "b", "backspace", "c"]:
+        assert p.prompt_key(k) is None
+    p.prompt.error = "taken"
+    p.prompt_key("d")
+    assert p.prompt.error == ""  # typing clears the error
+    answer = p.prompt_key("enter")
+    assert answer is p.prompt and answer.input == "Acd"  # the app closes it once the folder exists
+    assert any("› Acd" in row_text(draw(p), y) for y in range(p.h))
+    p.prompt_key("esc")
+    assert p.prompt is None
+    p.open_prompt("trash", "Home", "Move?")
+    assert p.prompt_key("x") is None
+    assert p.prompt_key("y") is p.prompt
+
+
+def vim_pane(vault, text: str) -> EditorPane:
+    p = EditorPane(vault, vim=True)
+    p.load("Home", text)
+    p.resize(0, 60, 20)
+    p.message = ""
+    return p
+
+
+def test_vim_modes_show_in_the_status_bar_and_cursor(vault):
+    p = vim_pane(vault, "hello")
+    assert " NORMAL " in row_text(draw(p), 19) and p.cursor_shape() == 2  # block
+    keys(p, "i")
+    assert " INSERT " in row_text(draw(p), 19) and p.cursor_shape() == 5  # bar
+    keys(p, "esc", "v", "l")
+    s = draw(p)
+    assert " VISUAL " in row_text(s, 19)
+    tx = p.text_x
+    selected = sum(1 for _, st in s.rows[2][tx : tx + 3] if st.bg == Theme().selection)
+    assert selected == 2  # visual mode covers the character under the cursor too
+    keys(p, "esc", ":", "w")
+    status = row_text(draw(p), 19)
+    assert " NORMAL " in status and status.rstrip().endswith(":w")
+    assert p.draw(Surface(0, 0, 60, 20, Style()))[1] == 19  # the cursor is on the command line
+
+
+def test_vim_normal_mode_types_nothing_and_autocomplete_waits_for_insert(vault):
+    p = vim_pane(vault, "")
+    keys(p, "[", "[")  # normal mode: commands, not text
+    assert p.doc.text == "" and p.completion is None
+    keys(p, "i", *"[[cri")
+    assert p.completion is not None
+    keys(p, "esc")
+    assert p.completion is None and p.vim.mode == "NORMAL"
+    assert p.doc.text == "[[cri]]"
+
+
+def test_the_focused_pane_shows_even_with_a_message(vault):
+    p = pane(vault, "")
+    p.mode = "files"
+    p.flash("Saved")
+    status = row_text(draw(p), p.h - 1)
+    assert " FILES " in status and "Saved" in status
+
+
+def test_mode_hints_shrink_to_whole_phrases(vault):
+    for w in (100, 60, 40, 24):
+        p = pane(vault, "", w=w)
+        p.mode, p.message = "graph", ""
+        hint = row_text(draw(p), p.h - 1).split(" GRAPH ")[1].strip()
+        assert hint.endswith("esc back"), (w, hint)

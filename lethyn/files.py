@@ -64,6 +64,11 @@ class FileTree:
                 parent, folder = "/".join(parts[:d]), "/".join(parts[: d + 1])
                 children.setdefault(parent, (set(), []))[0].add(folder)
             children.setdefault("/".join(parts[:-1]), (set(), []))[1].append(nid)
+        # Folders without notes show too (a new folder is empty).
+        for folder in self.vault.folders:
+            parts = folder.split("/")
+            for d in range(len(parts)):
+                children.setdefault("/".join(parts[:d]), (set(), []))[0].add("/".join(parts[: d + 1]))
 
         def count(folder: str) -> int:
             subs, notes = children.get(folder, (set(), []))
@@ -85,6 +90,29 @@ class FileTree:
         self.rows = rows
         ids = [r.id for r in rows]
         self.sel = ids.index(sel_id) if sel_id in ids else min(self.sel, max(0, len(rows) - 1))
+
+    def selected(self) -> Row | None:
+        return self.rows[self.sel] if 0 <= self.sel < len(self.rows) else None
+
+    def target_folder(self) -> str:
+        """Where new notes and folders go: the selected folder, or the selected note's folder."""
+        r = self.selected()
+        if r is None:
+            return ""
+        return r.key if r.folder else r.key.rsplit("/", 1)[0] if "/" in r.key else ""
+
+    def rename_folder(self, old: str, new: str) -> None:
+        """A folder was renamed: keep it (and folders inside it) unfolded under the new name."""
+        self.expanded = {new + f[len(old):] if f == old or f.startswith(old + "/") else f for f in self.expanded}
+
+    def select(self, folder: bool, key: str) -> None:
+        """Select a row by id, unfolding the folders it is in."""
+        self._reveal(key)
+        self.refresh()
+        ids = [r.id for r in self.rows]
+        if (folder, key) in ids:
+            self.sel = ids.index((folder, key))
+            self._scroll_to(self.sel)
 
     def _reveal(self, nid: str) -> None:
         parts = nid.split("/")
@@ -154,7 +182,7 @@ class FileTree:
             x = 1 + 2 * r.depth
             if r.folder:
                 x = s.put(x, y, "▾ " if r.key in self.expanded else "▸ ", Style(t.files_muted, bg))
-                x = s.put(x, y, r.label, Style(fg, bg, bold=True), s.w - 1)
+                x = s.put_fit(x, y, r.label, Style(fg, bg, bold=True), s.w - 1)
                 cnt = str(r.count)
                 if x + 2 + len(cnt) < s.w:
                     s.put(s.w - 1 - len(cnt), y, cnt, Style(t.files_faint, bg))
@@ -165,7 +193,7 @@ class FileTree:
                     fg = t.link
                 elif r.key == self.hover:
                     fg = t.files_bright
-                s.put(x + 2, y, r.label, Style(fg, bg, underline=r.key == self.hover), s.w - 1)
+                s.put_fit(x + 2, y, r.label, Style(fg, bg, underline=r.key == self.hover), s.w - 1)
         if len(self.rows) > s.h - 1 > 0:  # scrollbar
             body = s.h - 1
             size = max(1, body * body // len(self.rows))

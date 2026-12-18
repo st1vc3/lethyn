@@ -42,3 +42,18 @@ def test_bracketed_paste_waits_for_the_end():
 def test_incomplete_escape_waits():
     assert parse_input(b"\x1b[1;5") == ([], b"\x1b[1;5")
     assert parse_input(b"\x1b") == (["esc"], b"")
+
+
+def test_key_repeat_and_release_events():
+    from lethyn.kitty import Release, Repeat
+
+    assert keys(b"\x1b[27u\x1b[27;1:2u\x1b[27;1:3u\x1b[115;5:3u\x1b[1;1:2A\x1b[1;5:1C") == [
+        "esc", Repeat("esc"), Release("esc"), Release("ctrl+s"), Repeat("up"), "ctrl+right"]
+
+
+def test_pointer_leave_is_not_a_drag_and_alt_takes_a_whole_character():
+    (leave,) = keys(b"\x1b[<288;344;715M")  # kitty: LEAVE | MOTION
+    assert leave.leave and leave.button == 3 and leave.motion
+    (back,) = keys(b"\x1b[<128;5;5M")
+    assert back.button == 8 and not back.leave
+    assert keys("\x1bé".encode()) == ["alt+é"]

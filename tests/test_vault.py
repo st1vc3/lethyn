@@ -71,3 +71,56 @@ def test_demo_vault_matches_the_mock_graph(tmp_path):
     assert len(v.notes) == 141
     assert not any(k.startswith(UNRESOLVED) for k in nodes)
     assert len({tuple(sorted(e)) for e in edges}) == 280
+
+
+def test_rename_note_updates_links_everywhere(tmp_path):
+    v = make(tmp_path, {
+        "Notes/Idea": "# Idea",
+        "Home": "[[Idea]] and [[Notes/Idea#Part|alias]] and ![[idea]] [md](Notes/Idea.md) `[[Idea]]`",
+        "Other": "```\n[[Idea]]\n```\n[[Unrelated]]",
+    })
+    assert v.rename_note("Notes/Idea", "Big Idea") == ("Notes/Big Idea", 1)
+    assert (tmp_path / "Notes/Big Idea.md").exists() and not (tmp_path / "Notes/Idea.md").exists()
+    assert (tmp_path / "Home.md").read_text() == (
+        "[[Big Idea]] and [[Notes/Big Idea#Part|alias]] and ![[Big Idea]] [md](Notes/Big%20Idea.md) `[[Idea]]`")
+    assert v.notes["Other"].text == "```\n[[Idea]]\n```\n[[Unrelated]]"  # code and other links untouched
+    assert v.resolve("Big Idea") == "Notes/Big Idea"
+
+
+def test_renamed_name_that_becomes_ambiguous_links_by_path(tmp_path):
+    v = make(tmp_path, {"A/Plan": "", "B/Draft": "", "Home": "[[Draft]]"})
+    assert v.rename_note("B/Draft", "Plan")[0] == "B/Plan"  # now two notes are named Plan
+    assert v.notes["Home"].text == "[[B/Plan]]"
+    import pytest
+    with pytest.raises(FileExistsError):
+        v.rename_note("B/Plan", "../A/Plan")
+
+
+def test_rename_folder_moves_notes_and_path_links(tmp_path):
+    v = make(tmp_path, {"Old/Sub/Deep": "", "Old/Top": "", "Home": "[[Old/Sub/Deep]] [[Top]]"})
+    new, moved, updated = v.rename_folder("Old", "Archive")
+    assert (new, len(moved), updated) == ("Archive", 2, 1)
+    assert v.notes["Home"].text == "[[Archive/Sub/Deep]] [[Top]]"
+    assert "Archive/Sub" in v.folders and not any(f.startswith("Old") for f in v.folders)
+    import pytest
+    with pytest.raises(ValueError):
+        v.rename_folder("Archive", "Archive/Inside")
+
+
+def test_folders_new_notes_and_trash(tmp_path):
+    import pytest
+    v = make(tmp_path, {"Home": "[[Gone]]", "Box/Gone": "", "Box/Keep": ""})
+    assert v.create_folder("Empty/Inner") == "Empty/Inner"
+    assert {"Empty", "Empty/Inner"} <= v.folders
+    with pytest.raises(FileExistsError):
+        v.create_folder("Empty")
+    assert v.create_at("Empty/Inner", "first: note?") == "Empty/Inner/first note"
+    with pytest.raises(FileExistsError):
+        v.create_at("", "home")  # taken (case-insensitively)
+    assert v.trash("Box/Gone", False) == ["Box/Gone"]
+    assert (tmp_path / ".trash/Gone.md").exists() and v.resolve("Gone") is None
+    (tmp_path / "Box/Gone.md").write_text("")
+    v.scan()
+    assert len(v.trash("Box", True)) == 2 and (tmp_path / ".trash/Box/Keep.md").exists()
+    v.scan()
+    assert "Box" not in v.folders and "Empty/Inner" in v.folders

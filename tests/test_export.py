@@ -70,9 +70,10 @@ def test_app_picture_and_gif_export(tmp_path):
 
 def test_usability_details(tmp_path):
     app = make_app(tmp_path)
-    app.on_key("f1")
-    app.on_key("a")  # closes help without typing
-    assert not app.pane.help and "a" not in app.pane.doc.text
+    app.on_event("f1")
+    assert app.sheet == "open"
+    app.on_event("a")  # closes the sheet without typing
+    assert app.sheet == "closed" and "a" not in app.pane.doc.text
     app.on_key("ctrl+c")
     assert "ctrl+q" in app.pane.message
     for k in ["ctrl+n", *"Home", "enter"]:  # ctrl+n: create is the default even if names are close

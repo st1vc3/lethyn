@@ -76,7 +76,7 @@ def test_startup_layout_and_clean_exit(run):
     assert (keys["c"], keys["r"], keys["s"], keys["v"]) == ("60", "22", "600", "440")
     assert img[..., 3].min() == 255  # opaque frame
     assert "Files" in k.lines()[22]
-    assert "F1" in k.status()
+    assert "hold Esc for all keys" in k.status()  # where to find every key
     assert k.transports == {"shm"}
     assert k.quit() == 0
     tail = bytes(k.raw[-120:])
@@ -269,10 +269,10 @@ def test_help_overlay_and_wide_characters(run, vault):
     (vault / "Wide.md").write_text("# Wide\n\n日本語のノート and émoji ✓\n")
     k = run()
     k.key("f1")
-    k.wait_text("Keys")
+    k.wait_for(lambda: k.overlay() is not None, 5, "the cheatsheet")
     k.key("x")
-    k.wait_for(lambda: "Keys" not in k.text(), 2, "help to close")
-    assert "x" not in k.lines()[4]
+    k.wait_for(lambda: k.overlay() is None, 2, "the cheatsheet to close")
+    assert "x" not in k.lines()[4]  # the key closed it and typed nothing
     k.key("ctrl+p")
     k.type("Wide")
     k.key("enter")
@@ -302,3 +302,100 @@ def test_default_cells_are_painted(run):
     k = run()
     x, y = find_right(k, "See")
     assert k.cell(x, y).bg == "1e1e1e"
+
+
+def test_holding_esc_shows_the_cheatsheet_until_it_is_let_go(run):
+    k = run()
+    k.key("ctrl+g")
+    k.wait_text("GRAPH")
+    k.key_down("esc")
+    time.sleep(0.2)
+    assert k.overlay() is None  # not held long enough yet
+    k.wait_for(lambda: k.overlay() is not None, 3, "the cheatsheet")
+    sheet = k.overlay()
+    assert sheet.shape == (800, 1200, 4)  # the whole window, in pixels
+    assert (k.overlay_keys["c"], k.overlay_keys["r"], k.overlay_keys["z"]) == ("120", "40", "1")
+    assert 100 < sheet[1, 1, 3] < 255  # the window shows dimmed through
+    assert sheet[400, 600, 3] == 255  # the panel
+    k.send(b"\x1b[27;1:2u")  # the key repeating
+    k.key_up("esc")
+    k.wait_for(lambda: k.overlay() is None, 3, "the cheatsheet to close")
+    time.sleep(0.2)
+    assert "GRAPH" in k.status()  # holding Esc did not also leave the graph
+    k.key("esc")  # a tap still does
+    k.wait_for(lambda: "GRAPH" not in k.status(), 3, "leaving graph focus")
+
+
+def test_without_key_release_events_a_held_esc_still_shows_the_cheatsheet(run):
+    k = run(key_events=False)
+    for _ in range(4):
+        k.send(b"\x1b[27u")  # key repeat: the same press, again and again
+        time.sleep(0.05)
+    k.wait_for(lambda: k.overlay() is not None, 3, "the cheatsheet")
+    k.wait_for(lambda: k.overlay() is None, 3, "the cheatsheet to close once the repeats stop")
+
+
+def test_leaving_the_window_clears_the_hover(run):
+    k = run()
+    x, y = find_left(k, "Other")
+    k.mouse(x, y, "move")
+    k.wait_for(lambda: k.underlined(x, y), 3, "the hover underline")
+    # kitty reports the leave at the pointer's last position, here still over the file.
+    k.send(f"\x1b[<288;{x * 10 + 6};{y * 20 + 11}M".encode())  # LEAVE | MOTION
+    k.wait_for(lambda: not k.underlined(x, y), 3, "the hover to clear")
+    assert "Home" in header(k)  # the leave was not taken for a click or a drag
+
+
+def test_new_folder_rename_and_trash_in_the_file_browser(run, vault):
+    k = run()
+    k.key("ctrl+e")
+    k.wait_text("FILES")
+    k.key("home", "A")  # the first row is the Notes folder
+    k.wait_text("New folder in “Notes”", 3)
+    k.type("Drafts")
+    k.key("enter")
+    k.wait_for(lambda: (vault / "Notes/Drafts").is_dir(), 3, "the new folder")
+    k.wait_text("Drafts", 3)
+    x, y = find_left(k, "Other")
+    k.mouse(x, y)
+    k.wait_for(lambda: "Other" in header(k), 3, "Other to open")
+    k.key("f2", "ctrl+u")
+    k.type("Elsewhere")
+    k.key("enter")
+    k.wait_for(lambda: "Elsewhere" in header(k), 3, "the rename")
+    k.wait_for(lambda: "[[Elsewhere]]" in (vault / "Home.md").read_text(), 3, "the link to follow")
+    assert not (vault / "Other.md").exists()
+    k.key("ctrl+e")
+    x, y = find_left(k, "Elsewhere")
+    k.mouse(x, y)
+    k.key("ctrl+e", "d")
+    k.wait_text("to .trash?", 3)
+    k.key("y")
+    k.wait_for(lambda: (vault / ".trash/Elsewhere.md").exists(), 3, "the note in .trash")
+    k.wait_for(lambda: not any("Elsewhere" in line[:60] for line in k.lines()[23:]), 3, "it to leave the browser")
+
+
+def test_vim_mode_edits_saves_and_switches_panes(run, vault):
+    settings = Path(os.environ["XDG_CONFIG_HOME"]) / "lethyn" / "lethyn.yml"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text("editor:\n  vim: true\n")
+    k = run()
+    k.wait_text("NORMAL")
+    assert b"\x1b[2 q" in bytes(k.raw)  # a block cursor
+    k.type("dd")  # the cursor starts on the line after the title: "See [[Other]]."
+    k.type("ggOTop")
+    k.key("esc")
+    k.wait_text("NORMAL", 3)
+    k.type(":w")
+    k.key("enter")
+    k.wait_for(lambda: (vault / "Home.md").read_text() == "Top\n# Home\n\n", 3, "the save")
+    k.key("super+g")  # with vim, the app's shortcuts are on cmd
+    k.wait_text("GRAPH", 3)
+    k.key("super+g")
+    k.wait_for(lambda: "NORMAL" in k.status(), 3, "back in the editor")
+    k.key("ctrl+w")
+    k.type("h")
+    k.wait_text("FILES", 3)
+    k.key("ctrl+w")
+    k.type("l")
+    k.wait_for(lambda: "NORMAL" in k.status(), 3, "back in the editor")

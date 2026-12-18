@@ -65,3 +65,36 @@ def test_click_opens_and_drag_does_not():
     g.on_mouse(Mouse(int(x), int(y), 0, True, False, 0))
     g.on_mouse(Mouse(int(x) + 30, int(y), 0, True, True, 0))
     assert g.on_mouse(Mouse(int(x) + 30, int(y), 0, False, False, 0))[1] is None
+
+
+def test_colliding_labels_fade_the_less_important_one():
+    g = GraphView(400, 300, 1.0)
+    g.sync({"a": "First long label", "b": "Second long label"}, set())
+    settle(g, 0.5)
+    g.auto_fit, g.zoom, g.cam = False, 3.0, np.zeros(2)  # zoomed in: every label shows
+    g.sim.fix(0, 0, 0)
+    g.sim.fix(1, 1, 1)  # on top of each other
+    g.update(1 / 60)
+    g.render()
+    assert len(g.occluded) == 1
+    for _ in range(60):
+        g.update(1 / 60)
+        g.render()
+    assert min(g.label_vis) < 0.02  # the hidden one faded out
+    g.sim.fix(1, 0, 60)  # moved apart: it comes back
+    for _ in range(60):
+        g.update(1 / 60)
+        g.render()
+    assert not g.occluded and min(g.label_vis) > 0.98
+
+
+def test_labels_stay_inside_the_view():
+    from lethyn.render import Frame
+
+    g = GraphView(400, 300, 1.0)
+    g.sync({"a": "A label much wider than its node"}, set())
+    settle(g, 0.5)
+    f = Frame(labels=[("A label much wider than its node", 397.0, 150.0, 16.5, (255, 255, 255, 255))])
+    g._place_labels(f, [(0, 1.0)])
+    (_, cx, _, px, _), = f.labels
+    assert cx + g.renderer.text_width("A label much wider than its node", px) / 2 <= g.w

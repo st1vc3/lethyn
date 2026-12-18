@@ -51,8 +51,9 @@ class TermSize:
 class Terminal:
     MOUSE_ON = CSI + b"?1003h" + CSI + b"?1006h" + CSI + b"?1016h"  # any-motion, SGR, SGR-pixels
     MOUSE_OFF = CSI + b"?1016l" + CSI + b"?1006l" + CSI + b"?1003l"
-    # alt screen, hide cursor, no autowrap, bracketed paste, kitty keyboard "disambiguate" (flag 1)
-    ENTER = CSI + b"?1049h" + CSI + b"?25l" + CSI + b"?7l" + CSI + b"?2004h" + CSI + b">1u" + CSI + b"2J"
+    # alt screen, hide cursor, no autowrap, bracketed paste, kitty keyboard "disambiguate" and
+    # "report event types" (flags 1 + 2: key repeat and release, so a held Esc can be told apart)
+    ENTER = CSI + b"?1049h" + CSI + b"?25l" + CSI + b"?7l" + CSI + b"?2004h" + CSI + b">3u" + CSI + b"2J"
     LEAVE = CSI + b"<u" + CSI + b"?2004l" + CSI + b"?7h" + CSI + b"0 q" + CSI + b"?25h" + CSI + b"?1049l"
 
     def __init__(self) -> None:
@@ -109,6 +110,7 @@ class Capabilities:
     shm: bool
     pixel_size: tuple[int, int] | None  # from CSI 14 t, if TIOCGWINSZ lacks pixels
     pixel_mouse: bool  # SGR-Pixels (mode 1016) reported as supported via DECRQM
+    key_events: bool = False  # the terminal reports key repeat and release (kitty keyboard flag 2)
 
 
 def probe(term: Terminal) -> Capabilities:
@@ -120,6 +122,7 @@ def probe(term: Terminal) -> Capabilities:
             + apc("i=32,s=1,v=1,a=q,t=s,f=24,S=3", base64.b64encode(f"/{shm.name}".encode()))
             + CSI + b"14t"
             + CSI + b"?1016$p"
+            + CSI + b"?u"
         )
     finally:
         shm.close()
@@ -127,11 +130,13 @@ def probe(term: Terminal) -> Capabilities:
             shm.unlink()  # normally the terminal already unlinked it, as the protocol says it should
     status = dict(re.findall(rb"\x1b_Gi=(\d+)[^;]*;([^\x1b]*)\x1b\\", reply))
     px = re.search(rb"\x1b\[4;(\d+);(\d+)t", reply)
+    flags = re.search(rb"\x1b\[\?(\d+)u", reply)
     return Capabilities(
         graphics=status.get(b"31") == b"OK",
         shm=status.get(b"32") == b"OK",
         pixel_size=(int(px.group(2)), int(px.group(1))) if px else None,
         pixel_mouse=bool(re.search(rb"\x1b\[\?1016;[123]\$y", reply)),
+        key_events=bool(flags) and int(flags.group(1)) & 2 != 0,
     )
 
 
@@ -140,6 +145,7 @@ class KittyCanvas:
     of a frame (plus anything else drawn with it) in a synchronized update."""
 
     IDS = (7801, 7802)
+    OVERLAY_ID = 7803  # the cheatsheet, above the text and the graph
 
     def __init__(self, transport: str) -> None:
         self.transport = transport
@@ -150,8 +156,21 @@ class KittyCanvas:
         new, old = self.IDS[self._slot], self.IDS[1 - self._slot]
         self._slot ^= 1
         keys = f"a=T,f=32,s={w},v={h},i={new},p=1,c={cols},r={rows},C=1,q=2"
+        out = CSI + f"{row + 1};{col + 1}H".encode() + self._transmit(keys, rgba)
+        return out + apc(f"a=d,d=I,i={old},q=2")
 
-        out = CSI + f"{row + 1};{col + 1}H".encode()
+    def overlay(self, rgba: np.ndarray, cols: int, rows: int) -> bytes:
+        """Show `rgba` over the whole window, above text and graph (z=1), replacing any earlier one."""
+        h, w = rgba.shape[:2]
+        keys = f"a=T,f=32,s={w},v={h},i={self.OVERLAY_ID},p=1,c={cols},r={rows},z=1,C=1,q=2"
+        return CSI + b"1;1H" + self._transmit(keys, rgba)
+
+    def remove_overlay(self) -> bytes:
+        return apc(f"a=d,d=I,i={self.OVERLAY_ID},q=2")
+
+    def _transmit(self, keys: str, rgba: np.ndarray) -> bytes:
+        """The image data for a transmit-and-place command with `keys`."""
+        out = b""
         if self.transport == "shm":
             shm = shared_memory.SharedMemory(create=True, size=rgba.nbytes, track=False)
             np.ndarray(rgba.shape, np.uint8, shm.buf)[:] = rgba
@@ -165,7 +184,7 @@ class KittyCanvas:
                 more = int(k < len(chunks) - 1)
                 head = f"{keys},t=d,o=z,m={more}" if k == 0 else f"m={more},q=2"
                 out += apc(head, chunk)
-        return out + apc(f"a=d,d=I,i={old},q=2")
+        return out
 
 
 # --- input ---------------------------------------------------------------------------------
@@ -200,11 +219,26 @@ class Mouse:
     shift: bool = False
     alt: bool = False
     ctrl: bool = False
+    leave: bool = False  # the pointer left the window (kitty reports this in SGR-pixel mode)
 
 
 @dataclass
 class Paste:
     text: str
+
+
+@dataclass
+class Repeat:
+    """A key held down (terminals with key event reporting only)."""
+
+    key: str
+
+
+@dataclass
+class Release:
+    """A key let go (terminals with key event reporting only; not for plain text keys)."""
+
+    key: str
 
 
 def _mods(n: int) -> str:
@@ -224,7 +258,20 @@ def _codepoint_key(cp: int, mods: int) -> str:
     return prefix + name
 
 
-def _csi_key(m: re.Match) -> str:
+def _csi_key(m: re.Match) -> str | Repeat | Release:
+    """A CSI key sequence as an event. The kitty keyboard protocol puts the event type after the
+    modifiers: `CSI 27;1:3u` is Esc released, `:2` a repeat."""
+    name = _csi_key_name(m)
+    params = m[2].decode().split(";")
+    event = params[1].split(":")[1] if len(params) > 1 and ":" in params[1] else "1"
+    if not m[1] and event == "2":
+        return Repeat(name)
+    if not m[1] and event == "3":
+        return Release(name)
+    return name
+
+
+def _csi_key_name(m: re.Match) -> str:
     private, params, final = m[1], m[2].decode(), m[4].decode()
     if private:
         return ""  # replies to our queries (DA, DECRQM, kitty keyboard flags)
@@ -241,9 +288,19 @@ def _csi_key(m: re.Match) -> str:
     return ""
 
 
-def parse_input(buf: bytes) -> tuple[list[Mouse | Paste | str], bytes]:
+Event = Mouse | Paste | Repeat | Release | str
+
+
+def _utf8_len(b: int) -> int:
+    return 1 if b < 0x80 else 2 if b >> 5 == 0b110 else 3 if b >> 4 == 0b1110 else 4 if b >> 3 == 0b11110 else 1
+
+# Bits of the SGR mouse button code, as kitty's mouse.c encodes them.
+_MOTION, _SCROLL, _EXTRA_BUTTON, _LEAVE = 1 << 5, 1 << 6, 1 << 7, 1 << 8
+
+
+def parse_input(buf: bytes) -> tuple[list[Event], bytes]:
     """Split raw input into keys, mouse events and pastes; returns unconsumed trailing bytes."""
-    events: list[Mouse | Paste | str] = []
+    events: list[Event] = []
     i, n = 0, len(buf)
     while i < n:
         b = buf[i]
@@ -257,13 +314,14 @@ def parse_input(buf: bytes) -> tuple[list[Mouse | Paste | str], bytes]:
                 i = end + len(PASTE_END)
             elif m := _MOUSE.match(buf, i):
                 cb, x, y = int(m[1]), int(m[2]) - 1, int(m[3]) - 1
-                wheel = {0: 1, 1: -1}.get(cb & 3, 0) if cb & 64 else 0
+                wheel = {0: 1, 1: -1}.get(cb & 3, 0) if cb & _SCROLL else 0
                 i = m.end()
-                if cb & 64 and not wheel:
+                if cb & _SCROLL and not wheel:
                     continue  # horizontal scroll
-                button = (cb & 3) + (8 if cb & 128 else 0)  # 8/9 = back/forward buttons
-                events.append(Mouse(x, y, button, m[4] == b"M", bool(cb & 32), wheel,
-                                    bool(cb & 4), bool(cb & 8), bool(cb & 16)))
+                leave = bool(cb & _LEAVE)  # kitty: the pointer left the window, not a button
+                button = 3 if leave else (cb & 3) + (8 if cb & _EXTRA_BUTTON else 0)  # 8/9 = back/forward
+                events.append(Mouse(x, y, button, m[4] == b"M", bool(cb & _MOTION), wheel,
+                                    bool(cb & 4), bool(cb & 8), bool(cb & 16), leave))
             elif m := _CSI.match(buf, i):
                 events.append(_csi_key(m))
                 i = m.end()
@@ -276,10 +334,13 @@ def parse_input(buf: bytes) -> tuple[list[Mouse | Paste | str], bytes]:
                 break  # incomplete escape sequence; wait for more bytes
             elif i + 1 < n and buf[i + 1] != 0x1B:
                 # ESC + key = alt+key (legacy encoding)
-                rest, _ = parse_input(buf[i + 1 : i + 2])
+                size = _utf8_len(buf[i + 1])
+                if i + 1 + size > n:
+                    break  # alt + an incomplete UTF-8 character
+                rest, _ = parse_input(buf[i + 1 : i + 1 + size])
                 key = rest[0] if rest and isinstance(rest[0], str) else ""
                 events.append("alt+" + key.lower() if key and "+" not in key else ("alt+" + key if key else "esc"))
-                i += 2
+                i += 1 + size
             else:
                 events.append("esc")
                 i += 1
@@ -287,12 +348,12 @@ def parse_input(buf: bytes) -> tuple[list[Mouse | Paste | str], bytes]:
             events.append(_CTRL_BYTES.get(b) or "ctrl+" + chr(b + 96))
             i += 1
         else:
-            size = 1 if b < 0x80 else 2 if b >> 5 == 0b110 else 3 if b >> 4 == 0b1110 else 4 if b >> 3 == 0b11110 else 1
+            size = _utf8_len(b)
             if i + size > n:
                 break  # incomplete UTF-8 character
             events.append(buf[i : i + size].decode("utf-8", "replace"))
             i += size
-    return [e for e in events if e != ""], buf[i:]
+    return [e for e in events if e != "" and not (isinstance(e, Repeat | Release) and not e.key)], buf[i:]
 
 
 def osc52_copy(text: str) -> bytes:

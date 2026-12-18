@@ -16,6 +16,7 @@ from .markdown import highlight as md_highlight
 from .screen import Style, Surface
 from .theme import Theme, theme
 from .vault import Vault
+from .vim import INSERT, NORMAL, VISUAL, VISUAL_LINE, Action, Vim
 
 
 @cache
@@ -58,31 +59,30 @@ def styles(t: Theme) -> dict[str, Style]:
 
 
 SCROLLOFF = 2
+# The keys of a focus mode, longest first: the status bar shows the longest that fits.
 MODE_HINTS = {
-    "graph": "f fit · l labels · c colours · r reheat · p picture · g gif · esc back",
-    "files": "↑↓ move · enter open · ←→ fold · esc back",
+    "graph": ("f fit · l labels · c colours · r reheat · p picture · g gif · esc back",
+              "f fit · l labels · c colours · r reheat · esc back", "f fit · l labels · esc back", "esc back"),
+    "files": ("↑↓ move · enter open · ←→ fold · esc back", "enter open · esc back", "esc back"),
 }
 
-HELP = [
-    ("ctrl+p / ctrl+o", "quick switcher: open or create a note"),
-    ("[[", "link to a note (autocomplete)"),
-    ("ctrl+enter, ctrl+click", "follow the link under the cursor"),
-    ("ctrl+alt+← / →, ctrl+-", "back / forward (also mouse back buttons)"),
-    ("ctrl+n", "new note"),
-    ("F5 / F6", "save graph picture / start-stop GIF recording"),
-    ("ctrl+g", "focus the graph (esc to return)"),
-    ("ctrl+e", "focus the file browser (esc to return)"),
-    ("ctrl+s", "save now (notes also autosave)"),
-    ("ctrl+z / ctrl+shift+z", "undo / redo"),
-    ("ctrl+x / c / v, ctrl+a", "cut / copy / paste, select all"),
-    ("tab / shift+tab", "indent / outdent list items"),
-    ("ctrl+q", "quit"),
-    ("", ""),
-    ("graph: click", "open a note; drag to move, scroll to zoom"),
-    ("graph: f l c r", "fit · labels · colours · reheat"),
-    ("graph: + - arrows", "zoom · pan"),
-    ("drag the dividers", "resize the panes"),
-]
+@dataclass
+class Prompt:
+    """A one-line question in a box: a name to type, or a yes/no.
+
+    kind: "new_note" / "new_folder" (key: the folder it goes in), "rename" or "trash" (key: the
+    note or folder; folder: whether it is one). Trash asks y/n."""
+
+    kind: str
+    key: str
+    title: str
+    folder: bool = False
+    input: str = ""
+    error: str = ""
+
+    @property
+    def confirm(self) -> bool:
+        return self.kind == "trash"
 
 
 @dataclass
@@ -104,7 +104,7 @@ class Completion:
 
 
 class EditorPane:
-    def __init__(self, vault: Vault, max_width: int = 92) -> None:
+    def __init__(self, vault: Vault, max_width: int = 92, vim: bool = False) -> None:
         self.vault = vault
         self.max_width = max_width  # of the text column
         self.note: str | None = None
@@ -118,7 +118,8 @@ class EditorPane:
         self.switcher: Switcher | None = None
         self.completion: Completion | None = None
         self._dismissed: Pos | None = None  # completion closed with esc at this start
-        self.help = False
+        self.vim = Vim() if vim else None  # vim-style modal editing, when enabled in the settings
+        self.prompt: Prompt | None = None
         self.message, self.message_t = "", 0.0
         self.backlinks = 0
         self.can_back = self.can_forward = False
@@ -139,6 +140,25 @@ class EditorPane:
         if text.startswith("# "):  # land below the title, like a fresh Obsidian tab
             self.doc.move_to((min(2, len(self.doc.lines) - 1), 0))
             self.doc.end()
+        if self.vim:
+            self.vim.mode, self.vim.cmdline = NORMAL, None
+            self.vim.settle(self.doc)
+
+    @property
+    def vim_command_mode(self) -> bool:
+        """Vim's normal, visual or command-line mode (not inserting text)."""
+        return self.vim is not None and (self.vim.mode != INSERT or self.vim.cmdline is not None)
+
+    def cursor_shape(self) -> int:
+        """The terminal cursor shape: a block in vim's normal mode, a blinking bar when typing."""
+        return 2 if self.vim and self.vim.mode != INSERT and self.vim.cmdline is None else 5
+
+    def _scroll_cursor(self, kind: str) -> None:
+        """zz zt zb: put the cursor line in the middle, at the top or at the bottom."""
+        back = {"t": 0, "b": self.text_rows - 1}.get(kind, self.text_rows // 2)
+        self.top = self._advance(*self._cursor_vrow(), -back)
+        self._clamp_top()
+        self.follow = False
 
     @property
     def dirty(self) -> bool:
@@ -250,7 +270,7 @@ class EditorPane:
         start = (r, i + 2)
         query = line[i + 2 : c] if i >= 0 else ""
         if (i < 0 or self.doc.selection() or "]]" in query or "|" in query or "#" in query
-                or start == self._dismissed or not self.focused):
+                or start == self._dismissed or not self.focused or self.vim_command_mode):
             self.completion = None
             return
         if self.completion and self.completion.start == start and self.completion.query == query:
@@ -289,15 +309,16 @@ class EditorPane:
         self._cursor_xy = None
         self._draw_header(s)
         self._draw_text(s)
-        self._draw_status(s)
+        cmdline_cursor = self._draw_status(s)
         if self.completion:
             self._draw_completion(s)
         if self.switcher:
             return self._draw_switcher(s)
-        if self.help:
-            self._draw_help(s)
+        if self.prompt:
+            return self._draw_prompt(s)
+        if not self.focused:
             return None
-        return self._cursor_xy if self.focused else None
+        return cmdline_cursor or self._cursor_xy
 
     def _draw_header(self, s: Surface) -> None:
         t = theme()
@@ -331,7 +352,7 @@ class EditorPane:
                 resolved[t] = self.vault.resolve(t) is not None
             return resolved[t]
 
-        sel = doc.selection()
+        sel = self.vim.selection(doc) if self.vim else doc.selection()
         cur_r, cur_c = doc.cur
         self._rows = []
         row, (li, sub) = 2, self.top
@@ -374,7 +395,8 @@ class EditorPane:
         t = theme()
         s.restyle(x0, row, w, bg=t.bg(t.selection))
 
-    def _draw_status(self, s: Surface) -> None:
+    def _draw_status(self, s: Surface) -> tuple[int, int] | None:
+        """The status bar. Returns the cursor cell while a vim command line is being typed."""
         t = theme()
         y = self.h - 1
         status = Style(t.muted, t.bg(t.status_bar))
@@ -383,20 +405,41 @@ class EditorPane:
         if self.recording is not None:
             x = s.put(x, y, f" ● REC {self.recording:4.1f}s ", Style(t.badge, t.recording, bold=True)) + 1
         recent = time.monotonic() - self.message_t < 4 and self.message
-        if self.mode in MODE_HINTS and not recent:
+        if self.mode in MODE_HINTS:
+            # The pane with the keyboard always shows; a message goes beside it.
             x = s.put(x, y, f" {self.mode.upper()} ", Style(t.badge, t.accent, bold=True))
-            s.put(x + 1, y, MODE_HINTS[self.mode], status)
-            return
+            if recent:
+                s.put_fit(x + 1, y, self.message, status.but(fg=t.foreground), self.w - 1)
+            else:
+                hint = next((h for h in MODE_HINTS[self.mode] if text_width(h) <= self.w - x - 2), None)
+                if hint:
+                    s.put(x + 1, y, hint, status)
+            return None
+        if self.vim:
+            v = self.vim
+            visual = v.mode in (VISUAL, VISUAL_LINE)
+            bg = t.link if v.mode == INSERT else t.highlight_background if visual else t.accent
+            fg = t.highlight if visual else t.badge
+            x = s.put(x, y, f" {v.mode} ", Style(fg, bg, bold=True)) + 1
+            if v.cmdline is not None:
+                return s.put(x, y, v.cmdline, status.but(fg=t.foreground), self.w - 1), y
+            if v.pending:
+                x = s.put(x, y, v.pending, status.but(fg=t.foreground)) + 1
         r, c = self.doc.cur
         words = len(re.findall(r"\S+", self.doc.text))
         links = len(self.vault.notes[self.note].links) if self.note in self.vault.notes else 0
         parts = [f"{self.backlinks} backlinks", f"{links} links", f"{words} words", f"Ln {r + 1}, Col {c + 1}"]
+        follow = "gf open link" if self.vim else "ctrl+enter open link"
         if recent:
             hints = [self.message]
         elif self.focused and self.link_under_cursor():
-            hints = ["ctrl+enter open link · F1 help", "ctrl+enter open link", "F1 help"]
+            hints = [f"{follow} · hold esc: keys", follow, "F1 keys"]
+        elif self.vim:  # with vim, the app's shortcuts are on cmd and ctrl is vim's
+            hints = ["cmd+p open · cmd+g graph · cmd+e files · hold esc: keys", "cmd+p open · hold esc: keys",
+                     "F1 keys"]
         else:
-            hints = ["ctrl+p open · ctrl+g graph · ctrl+e files · F1 help", "ctrl+p open · F1 help", "F1 help"]
+            hints = ["ctrl+p open · ctrl+g graph · ctrl+e files · hold esc: keys", "ctrl+p open · hold esc: keys",
+                     "F1 keys"]
         # The shortest hint always fits (counters make room for it); then the longest that fits.
         while parts and text_width(" · ".join(parts)) + 3 + text_width(hints[-1]) > self.w - x:
             parts.pop(0)
@@ -405,6 +448,7 @@ class EditorPane:
         s.put(rx, y, right, status)
         hint = next((h for h in hints if text_width(h) <= rx - x - 2), hints[-1])
         s.put(x, y, hint, status.but(fg=t.foreground) if recent else status, rx - 1 if right else self.w)
+        return None
 
     def _draw_box(self, s: Surface, x: int, y: int, w: int, h: int) -> None:
         t = theme()
@@ -474,25 +518,68 @@ class EditorPane:
             else:
                 s.put(x + 1, y + i, self.vault.notes[nid].name, st, x + w - 1)
 
-    def _draw_help(self, s: Surface) -> None:
-        kw = max(text_width(k) for k, _ in HELP) + 3
-        dw = max(text_width(v) for _, v in HELP)
-        w = min(self.w - 2, kw + dw + 4)
-        stacked = kw + dw + 4 > w
-        rows: list[tuple[str, str]] = []
-        for k, v in HELP:
-            rows += [(k, ""), ("", v)] if stacked and k else [(k, v)]
-        h = min(len(rows) + 4, self.h - 3)
-        x, y = (self.w - w) // 2, 2
+    def _draw_prompt(self, s: Surface) -> tuple[int, int]:
+        p = self.prompt
+        assert p is not None
         t = theme()
-        self._draw_box(s, x, y, w, h)
-        s.put(x + 2, y + 1, "Keys", Style(t.accent, t.panel, bold=True))
-        indent = 4 if stacked else kw
-        for i, (k, v) in enumerate(rows[: h - 4]):
-            s.put(x + 2, y + 3 + i, k, Style(t.foreground, t.panel, bold=True), x + w - 1)
-            s.put(x + 2 + indent, y + 3 + i, v, Style(t.muted, t.panel), x + w - 1)
+        w = min(self.w - 4, 64)
+        x, y = (self.w - w) // 2, 2
+        right = x + w - 2
+        self._draw_box(s, x, y, w, 5)
+        s.put_fit(x + 2, y + 1, p.title, Style(t.accent, t.panel, bold=True), right)
+        if p.confirm:
+            cursor = s.put(x + 2, y + 2, "y move it · n keep it", Style(t.foreground, t.panel), right)
+        else:
+            cx = s.put(x + 2, y + 2, "› ", Style(t.accent, t.panel, bold=True))
+            cursor = s.put(cx, y + 2, p.input, Style(t.foreground, t.panel), right)
+        if p.error:
+            msg, color = p.error, t.recording
+        else:
+            msg = "links to it will show as unresolved" if p.confirm else "enter: ok · esc: cancel"
+            color = t.muted
+        s.put_fit(x + 2, y + 3, msg, Style(color, t.panel), right)
+        return min(cursor, right), y + 2
 
     # --- input ---------------------------------------------------------------------------
+    def open_prompt(self, kind: str, key: str, title: str, text: str = "", folder: bool = False) -> None:
+        self.prompt = Prompt(kind, key, title, folder, text)
+
+    def prompt_key(self, key: str | Paste) -> Prompt | None:
+        """Keys while a prompt is open. Returns the prompt when it is answered; it stays open
+        until the app closes it (it may show an error instead)."""
+        p = self.prompt
+        if p is None:
+            return None
+        if isinstance(key, Paste):
+            if not p.confirm:
+                p.input += key.text.replace("\n", " ")
+                p.error = ""
+            return None
+        if p.confirm:
+            if key in ("y", "Y", "enter"):
+                return p
+            if key in ("n", "N", "esc"):
+                self.prompt = None
+            return None
+        if key == "esc":
+            self.prompt = None
+            return None
+        if key == "enter":
+            p.input = p.input.strip()
+            return p
+        if key == "backspace":
+            p.input = p.input[:-1]
+        elif key in ("alt+backspace", "ctrl+w", "ctrl+backspace"):
+            p.input = re.sub(r"\S*\s*$", "", p.input)
+        elif key in ("ctrl+u", "super+backspace"):
+            p.input = ""
+        elif len(key) == 1:
+            p.input += key
+        else:
+            return None
+        p.error = ""
+        return None
+
     def open_switcher(self, create: bool = False) -> None:
         self.switcher = Switcher(create_first=create)
         self._refresh_switcher()
@@ -563,8 +650,9 @@ class EditorPane:
             self.switcher = None
         return None
 
-    def on_key(self, key: str | Paste) -> str | None:
-        """Editing keys. Returns "copy" when the selection should go to the clipboard."""
+    def on_key(self, key: str | Paste) -> list[str | Action]:
+        """Editing keys. Returns what the app should do: "copy" or "copy-line" (to the clipboard),
+        or vim actions."""
         doc, tw = self.doc, self.text_w
         comp = self.completion
         self.follow = True
@@ -572,22 +660,29 @@ class EditorPane:
         if isinstance(key, Paste):
             doc.insert(key.text)
             self.update_completion()
-            return None
+            return []
+        if self.vim_command_mode:
+            return self._vim_key(key)
         if comp and comp.items and key in ("up", "down", "ctrl+p", "ctrl+n"):
             step = -1 if key in ("up", "ctrl+p") else 1
             comp.sel = (comp.sel + step) % len(comp.items)
-            return None
+            return []
         if comp and key in ("enter", "tab") and (comp.items or comp.query.strip()):
             self.accept_completion()
-            return None
+            return []
         if comp and key == "esc":
             self._dismissed = comp.start
             self.completion = None
-            return None
+            if not self.vim:
+                return []
+        if key == "esc" and self.vim:
+            self.vim.leave_insert(doc)  # insert -> normal
+            self.completion = None
+            return []
 
         sel = key.startswith("shift+") or key.startswith("ctrl+shift+") or key.startswith("alt+shift+")
         base = key.replace("shift+", "") if key != "shift+tab" else key
-        result = None
+        result: list[str | Action] = []
         if len(key) == 1:
             doc.type_char(key)
         elif key == "enter":
@@ -653,7 +748,7 @@ class EditorPane:
                 a, b = doc.selection()  # type: ignore[misc]
                 doc.replace(a, b, "")
             self._clipboard = text
-            result = "copy" if doc.selection() or key == "ctrl+x" else "copy-line"
+            result.append("copy" if doc.selection() or key == "ctrl+x" else "copy-line")
         elif key == "ctrl+v":
             if self._clipboard:
                 doc.insert(self._clipboard)
@@ -663,6 +758,30 @@ class EditorPane:
             self.follow = False
         self.update_completion()
         return result
+
+    def _vim_key(self, key: str) -> list[str | Action]:
+        """A key in vim's normal, visual or command-line mode."""
+        v = self.vim
+        assert v is not None
+        if key in ("ctrl+e", "ctrl+y") and v.cmdline is None:
+            self.scroll(1 if key == "ctrl+e" else -1)  # the view moves, the cursor stays
+            return []
+        actions = v.key(self.doc, key, self.text_rows)
+        self.completion = None
+        out: list[str | Action] = []
+        for a in actions:
+            if a.kind == "yanked":
+                self._clipboard = v.register[0]
+                out.append(a)
+            elif a.kind == "message":
+                self.flash(a.arg)
+            elif a.kind == "scroll":
+                self._scroll_cursor(a.arg)
+            else:
+                out.append(a)
+        if v.mode == INSERT:
+            self.update_completion()
+        return out
 
     @property
     def clipboard(self) -> str:
@@ -679,8 +798,7 @@ class EditorPane:
                 if r:
                     return f"{r[0]}:{r[1]}"
             return None
-        if self.help and m.press and not m.motion:
-            self.help = False
+        if self.prompt:
             return None
         if m.motion and not self._drag:
             p = self.pos_at(col, row) if 2 <= row < self.h - 1 else None
@@ -703,6 +821,8 @@ class EditorPane:
                 self.doc.move_to(p, select=m.shift)
                 self._last_click = (now, p)
                 self._drag = True
+            if self.vim:
+                self.vim.settle(self.doc)
             self.update_completion()
             return None
         if m.motion and self._drag:
@@ -714,6 +834,8 @@ class EditorPane:
             return None
         if not m.press:
             self._drag = False
+            if self.vim:
+                self.vim.settle(self.doc)
             self.update_completion()
         return None
 

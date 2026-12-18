@@ -82,6 +82,16 @@ class Surface:
             x += w
         return x
 
+    def put_fit(self, x: int, y: int, text: str, style: Style, right: int) -> int:
+        """Like `put`, but text that doesn't fit before column `right` ends in "…" instead of
+        being cut mid-word."""
+        from .editor import text_width
+
+        if x + text_width(text) <= right:
+            return self.put(x, y, text, style, right)
+        end = self.put(x, y, text, style, right - 1)
+        return self.put(end, y, "…", style, right)
+
     @staticmethod
     def _break_wide(row: list[Cell], x: int, w: int) -> None:
         """Overwriting half of a double-width character blanks its other half."""

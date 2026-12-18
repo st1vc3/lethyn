@@ -27,6 +27,7 @@ class Config:
     theme: Theme = field(default_factory=Theme)
     max_width: int = 92  # editor text column, in cells
     autosave: float = 1.5  # s after the last keystroke
+    vim: bool = False  # vim-style modal editing
     fps: float = 60
     labels: bool = True
     color_folders: bool = True
@@ -139,6 +140,7 @@ SECTIONS: dict[str, dict[str, tuple[str, Callable[[Any], Any]]]] = {
     "editor": {
         "max_width": ("max_width", _number(20, 1000, integer=True)),
         "autosave": ("autosave", _number(0.1, 3600)),
+        "vim": ("vim", _bool),
     },
     "graph": {
         "fps": ("fps", _number(1, 240)),
@@ -241,6 +243,7 @@ def template() -> str:
         "# editor:",
         f"#   max_width: {c.max_width}  # width of the text column, in cells",
         f"#   autosave: {c.autosave:g}  # seconds after you stop typing",
+        f"#   vim: {str(c.vim).lower()}  # modal editing: normal, insert and visual modes (hold Esc for the keys)",
         "",
         "# graph:",
         f"#   fps: {c.fps:g}",
