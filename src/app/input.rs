@@ -249,10 +249,7 @@ impl App {
         match key {
             _ if self.focus == Focus::Graph => self.graph_key(ev),
             _ if self.focus == Focus::Files => self.files_key(ev),
-            _ if cmd == Some(Command::Follow) => {
-                let target = self.pane.link_under_cursor();
-                self.follow(target);
-            }
+            _ if cmd == Some(Command::Follow) => self.follow_at_cursor(),
             _ => {
                 for out in self.pane.on_key(&self.vault, ev) {
                     match out {
@@ -296,10 +293,7 @@ impl App {
                     }
                 }
             }
-            vim::Action::Follow => {
-                let target = self.pane.link_under_cursor();
-                self.follow(target);
-            }
+            vim::Action::Follow => self.follow_at_cursor(),
             vim::Action::Back => self.go(-1),
             vim::Action::Forward => self.go(1),
             vim::Action::Pane(c) => self.switch_pane(c),
@@ -498,10 +492,7 @@ impl App {
                 match action {
                     Some(Action::Back) => self.go(-1),
                     Some(Action::Forward) => self.go(1),
-                    Some(Action::Follow) => {
-                        let target = self.pane.link_under_cursor();
-                        self.follow(target);
-                    }
+                    Some(Action::Follow) => self.follow_at_cursor(),
                     Some(Action::Choose(Choice::Open(nid))) => self.open(&nid, true),
                     Some(Action::Choose(Choice::Create(name))) => self.create(&name),
                     Some(Action::View(view)) => self.set_view(view),

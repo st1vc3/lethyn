@@ -37,9 +37,12 @@ pub enum Kind {
     Link,
     Unresolved,
     LinkMark,
+    /// the `#` of a link to a heading: `[[Note#Heading]]`, `[[#Heading]]`
+    LinkHash,
     Url,
     Bare,
     Bold,
+    BoldItalic,
     Italic,
     MdMark,
     Strike,
@@ -68,10 +71,12 @@ fn is_rule(line: &str) -> bool {
 }
 static INLINE: LazyLock<FancyRegex> = LazyLock::new(|| {
     FancyRegex::new(concat!(
-        r"(?P<code>`[^`]+`)",
+        r"(?P<esc>\\[!-/:-@\[-`{-~])",
+        r"|(?P<code>(?<!`)(?P<tick>`+)(?!`).+?(?<!`)(?P=tick)(?!`))",
         r"|(?P<wiki>!?\[\[(?P<target>[^\[\]|#^]*)(?P<rest>[^\[\]]*)\]\])",
         r"|(?P<mdlink>!?\[(?P<mdtext>[^\]]*)\]\((?P<url>[^)\s]*)\))",
         r"|(?P<bare>https?://[^\s<>()\[\]]+)",
+        r"|(?P<bolditalic>(?P<bim>\*\*\*|___)(?=\S).+?(?<=\S)(?P=bim))",
         r"|(?P<bold>(?P<bm>\*\*|__)(?=\S).+?(?<=\S)(?P=bm))",
         r"|(?P<italic>(?<![\w*])(?P<im>[*_])(?=[^\s*_]).+?(?<=[^\s*_])(?P=im)(?![\w*]))",
         r"|(?P<strike>~~(?=\S).+?(?<=\S)~~)",
@@ -176,9 +181,12 @@ fn inline(line: &str, mut pos: usize, base: Kind, resolved: &mut dyn FnMut(&str)
             let style = if t.is_empty() || resolved(t) { Kind::Link } else { Kind::Unresolved };
             spans.push((s, s + opener, Kind::LinkMark));
             let rest = m.name("rest").unwrap().as_str();
+            let hash = s + opener + target.as_str().len();
             if let Some(bar) = rest.find('|') {
-                let bar = s + opener + target.as_str().len() + bar;
+                let bar = hash + bar;
                 spans.extend([(s + opener, bar + 1, Kind::LinkMark), (bar + 1, e - 2, style)]);
+            } else if rest.starts_with('#') {
+                spans.extend([(s + opener, hash, style), (hash, hash + 1, Kind::LinkHash), (hash + 1, e - 2, style)]);
             } else {
                 spans.push((s + opener, e - 2, style));
             }
@@ -192,6 +200,10 @@ fn inline(line: &str, mut pos: usize, base: Kind, resolved: &mut dyn FnMut(&str)
                 (url.start(), url.end(), Kind::Url),
                 (url.end(), e, Kind::LinkMark),
             ]);
+        } else if m.name("esc").is_some() {
+            spans.extend([(s, s + 1, Kind::MdMark), (s + 1, e, base)]); // the character as itself
+        } else if m.name("bolditalic").is_some() {
+            spans.extend([(s, s + 3, Kind::MdMark), (s + 3, e - 3, Kind::BoldItalic), (e - 3, e, Kind::MdMark)]);
         } else if m.name("bold").is_some() || m.name("italic").is_some() {
             let (style, n) = if m.name("bold").is_some() { (Kind::Bold, 2) } else { (Kind::Italic, 1) };
             spans.extend([(s, s + n, Kind::MdMark), (s + n, e - n, style), (e - n, e, Kind::MdMark)]);
@@ -237,6 +249,33 @@ pub fn link_at(line: &str, col: usize) -> Option<String> {
         search = whole.end().max(whole.start() + 1);
     }
     None
+}
+
+/// The note (empty: this one) and heading of a `[[Note#Heading]]` or `[[#Heading]]` link under
+/// byte column `col`.
+pub fn heading_link_at(line: &str, col: usize) -> Option<(String, String)> {
+    let mut search = 0;
+    while search <= line.len() {
+        let Ok(Some(m)) = INLINE.captures_from_pos(line, search) else { break };
+        let whole = m.get(0).unwrap();
+        if whole.start() > col {
+            break;
+        }
+        if col <= whole.end()
+            && let (Some(target), Some(rest)) = (m.name("target"), m.name("rest"))
+        {
+            let rest = rest.as_str().split('|').next().unwrap_or("");
+            let heading = rest.strip_prefix('#').map(str::trim).filter(|h| !h.is_empty())?;
+            return Some((target.as_str().trim().to_string(), heading.to_string()));
+        }
+        search = whole.end().max(whole.start() + 1);
+    }
+    None
+}
+
+/// The text of a heading line (`## Text` -> `Text`), if it is one.
+pub fn heading_text(line: &str) -> Option<&str> {
+    HEADING.find(line).map(|m| line[m.end()..].trim())
 }
 
 /// A run of a line as it is shown: the source range `src` stands for `View::text[at..]` up to
@@ -286,7 +325,9 @@ impl View {
                 Kind::TaskDone => v.replace((s, e), kind, "☑"),
                 Kind::QuoteMark => v.replace((s, e), kind, &text.replace('>', "│")),
                 Kind::Strike | Kind::Mark => v.inner(line, (s, e), 2, kind),
-                Kind::Code => v.inner(line, (s, e), 1, kind),
+                Kind::Code => v.inner(line, (s, e), text.bytes().take_while(|&b| b == b'`').count(), kind),
+                // [[#Heading]] shows the heading, [[Note#Heading]] as "Note > Heading", like Obsidian
+                Kind::LinkHash => v.replace((s, e), kind, if line[..s].ends_with("[[") { "" } else { " > " }),
                 Kind::Fence if state == BlockState::Code => {
                     let fence = FENCE.find(text).map_or(0, |m| m.end());
                     v.replace((s, s + fence), kind, "");
@@ -452,6 +493,10 @@ mod tests {
             ("[text](https://x.y) `c` ~~s~~ ==m== _i_", "text c s m i"),
             ("***", "─"),
             ("#tag and https://x.y stay", "#tag and https://x.y stay"),
+            ("***both*** and ___both___", "both and both"),
+            ("``a ` b`` and ```c```", "a ` b and c"),
+            ("\\*not italic\\* \\[\\[not a link\\]\\] a\\\\b", "*not italic* [[not a link]] a\\b"),
+            ("[[#Text]] and [[Notes#Links]] and [[Notes#Links|there]]", "Text and Notes > Links and there"),
         ] {
             assert_eq!(rendered(line, BlockState::Plain).text, shown, "{line:?}");
         }
@@ -477,6 +522,27 @@ mod tests {
         let src = View::source(line, &highlight(line, BlockState::Plain, &mut |_| true));
         assert_eq!(src.text, line);
         assert!((0..=line.len()).all(|i| src.to_text(i) == i && src.to_source(i, line.len()) == i));
+    }
+
+    #[test]
+    fn escapes_bold_italic_and_long_code_spans() {
+        assert_eq!(styles("***b***", true), [("***", Kind::MdMark), ("b", Kind::BoldItalic), ("***", Kind::MdMark)]);
+        let escaped =
+            [("\\", Kind::MdMark), ("*", Kind::Text), ("x", Kind::Text), ("\\", Kind::MdMark), ("*", Kind::Text)];
+        assert_eq!(styles("\\*x\\*", true), escaped);
+        assert_eq!(styles("``a`b``", true), [("``a`b``", Kind::Code)]);
+        assert!(!styles("`` `", true).iter().any(|(_, k)| *k == Kind::Code));
+        assert!(styles("[[Note#Head]]", true).contains(&("#", Kind::LinkHash)));
+    }
+
+    #[test]
+    fn heading_links() {
+        let line = "see [[#Intro]], [[Notes#Links|there]] and [[Plain]]";
+        assert_eq!(heading_link_at(line, 6), Some((String::new(), "Intro".into())));
+        assert_eq!(heading_link_at(line, 20), Some(("Notes".into(), "Links".into())));
+        assert_eq!(heading_link_at(line, 46), None);
+        assert_eq!(heading_link_at("[[#]]", 2), None);
+        assert_eq!((heading_text("## Two words "), heading_text("#tag")), (Some("Two words"), None));
     }
 
     #[test]

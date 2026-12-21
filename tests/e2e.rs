@@ -291,6 +291,28 @@ fn side_by_side_shows_raw_and_rendered() {
     k.wait_text("Files", 3.0);
 }
 
+#[test]
+fn a_link_to_a_heading_jumps_to_it() {
+    let c = ctx();
+    let filler = "line\n".repeat(60);
+    let home = c.vault.join("Home.md");
+    std::fs::write(&home, format!("# Home\n\n[[#Far away]] and [[Other#Back]]\n{filler}## Far away\n\nhere\n"))
+        .unwrap();
+    let other = c.vault.join("Other.md");
+    std::fs::write(&other, format!("# Other\n{filler}## Back\n\nthere\n")).unwrap();
+    let mut k = c.run();
+    k.wait_text("[[#Far away]]", 5.0);
+    k.key(&["home", "right", "right", "right", "ctrl+enter"]); // a heading in this note
+    k.wait_text("## Far away", 3.0);
+    k.type_text("!"); // the cursor is on the heading
+    k.wait_for("autosave", 4.0, |_| read(&home).contains("## Far away!"));
+    k.key(&["ctrl+home", "down", "down", "end", "left", "left", "ctrl+enter"]); // a heading in another note
+    k.wait_for("following the link", 3.0, |k| header(k).contains("Other"));
+    k.wait_text("## Back", 3.0);
+    k.type_text("?");
+    k.wait_for("autosave", 4.0, |_| read(&other).contains("## Back?"));
+}
+
 fn idea_in_tree(k: &FakeKitty) -> bool {
     k.lines()[23..].iter().any(|l| l.chars().take(60).collect::<String>().contains("Idea"))
 }

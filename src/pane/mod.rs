@@ -12,7 +12,7 @@ use crate::clock;
 use crate::config::ViewMode;
 use crate::editor::{Document, EditKind, Pos, col_at_x, prev_boundary, row_of, text_width, wrap};
 use crate::kitty::{Event, Mouse};
-use crate::markdown::{BlockState, Kind, View, highlight, line_states, link_at};
+use crate::markdown::{BlockState, Kind, View, heading_text, highlight, line_states, link_at};
 use crate::screen::Style;
 use crate::theme::Theme;
 use crate::vault::Vault;
@@ -193,6 +193,23 @@ impl EditorPane {
     /// The terminal cursor shape: a block in vim's normal mode, a blinking bar when typing.
     pub fn cursor_shape(&self) -> u8 {
         if self.vim.as_ref().is_some_and(|v| v.mode != Mode::Insert && v.cmdline.is_none()) { 2 } else { 5 }
+    }
+
+    /// Put the cursor on the heading with this text (ignoring case), at the top of the pane.
+    /// Returns false when the note has no such heading.
+    pub fn jump_to_heading(&mut self, heading: &str) -> bool {
+        let want = heading.trim().to_lowercase();
+        let found = (0..self.doc.lines.len()).find(|&i| {
+            self.state(i) == BlockState::Plain
+                && heading_text(&self.doc.lines[i]).is_some_and(|h| h.to_lowercase() == want)
+        });
+        let Some(r) = found else { return false };
+        self.doc.move_to((r, self.doc.lines[r].len()), false);
+        if let Some(v) = self.vim.as_mut() {
+            v.settle(&mut self.doc);
+        }
+        self.scroll_cursor('t');
+        true
     }
 
     /// zz zt zb: put the cursor line in the middle, at the top or at the bottom.
@@ -823,6 +840,17 @@ mod tests {
         p.focused = false; // the graph or the files have the keyboard
         let s = draw(&mut p, &v);
         assert!(s.row_text(2).contains("a Home"));
+    }
+
+    #[test]
+    fn jump_to_heading_puts_it_at_the_top() {
+        let (_d, v) = vault();
+        let lines = "line\n".repeat(40);
+        let text = format!("[[#Far away]]\n{lines}## Far Away\n{lines}```\n## Far away\n```");
+        let mut p = pane(&v, &text, (0, 3));
+        assert!(p.jump_to_heading("far away"));
+        assert_eq!((p.doc.cur, p.top), ((41, 11), (41, 0)));
+        assert!(!p.jump_to_heading("Nowhere"));
     }
 
     #[test]

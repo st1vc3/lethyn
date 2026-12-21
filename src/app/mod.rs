@@ -18,6 +18,7 @@ use crate::export::{Recorder, export_dir, flatten, save_png, stamp_path};
 use crate::files::FileTree;
 use crate::graph::GraphView;
 use crate::kitty::KittyCanvas;
+use crate::markdown::heading_link_at;
 use crate::pane::EditorPane;
 use crate::screen::{Style, Surface};
 use crate::theme::Theme;
@@ -280,6 +281,23 @@ impl App {
             let nid = self.history[self.hist_i].clone();
             self.open(&nid, false);
         }
+    }
+
+    /// Follow the link under the cursor. A link to a heading jumps to it, in this note or in the
+    /// one it names (opened, or created, first).
+    pub fn follow_at_cursor(&mut self) {
+        let (r, c) = self.pane.doc.cur;
+        if let Some((note, heading)) = heading_link_at(&self.pane.doc.lines[r], c) {
+            if !note.is_empty() {
+                self.follow(Some(note));
+            }
+            if !self.pane.jump_to_heading(&heading) {
+                self.pane.flash(&format!("No heading “{heading}”"));
+            }
+            return;
+        }
+        let target = self.pane.link_under_cursor();
+        self.follow(target);
     }
 
     pub fn follow(&mut self, target: Option<String>) {
