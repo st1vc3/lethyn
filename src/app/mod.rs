@@ -539,13 +539,15 @@ impl App {
         }
         tl.shown = due;
         let done = tl.shown >= n;
-        let mut shown: HashSet<&String> = tl.order[..tl.shown].iter().collect();
-        // an unresolved link's node comes with the first note that links to it
-        let ghosts: Vec<&String> =
-            edges.iter().filter(|(s, d)| is_unresolved(d) && shown.contains(s)).map(|e| &e.1).collect();
-        shown.extend(ghosts);
-        let sub_nodes: IndexMap<String, String> =
-            nodes.iter().filter(|(k, _)| shown.contains(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        // in the time-lapse's order, each note with the unresolved links it is the first to make
+        let mut sub_nodes: IndexMap<String, String> = IndexMap::new();
+        for note in &tl.order[..tl.shown] {
+            sub_nodes.insert(note.clone(), nodes[note].clone());
+            let from = edges.range((note.clone(), String::new())..).take_while(|(s, _)| s == note);
+            for (_, d) in from.filter(|(_, d)| is_unresolved(d)) {
+                sub_nodes.entry(d.clone()).or_insert_with(|| nodes[d].clone());
+            }
+        }
         let sub_edges: Edges =
             edges.iter().filter(|(s, d)| sub_nodes.contains_key(s) && sub_nodes.contains_key(d)).cloned().collect();
         let newest = tl.order[tl.shown - 1].clone();
@@ -1257,6 +1259,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("v")).unwrap();
         std::fs::write(d.path().join("v/Home.md"), "[[A]] [[Missing]]").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20)); // some file systems keep coarse times
         std::fs::write(d.path().join("v/A.md"), "[[Home]]").unwrap();
         let out = d.path().join("out");
         let mut app = App::new(Vault::new(&d.path().join("v")), Some("Home"), Some(&out), Config::default());
