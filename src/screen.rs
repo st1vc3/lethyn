@@ -5,7 +5,7 @@ use std::fmt::Write;
 
 use unicode_general_category::{GeneralCategory, get_general_category};
 
-use crate::editor::char_width;
+use crate::editor::Widths;
 use crate::theme::Rgb;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -93,12 +93,15 @@ pub struct Surface {
     pub w: i32,
     pub h: i32,
     pub rows: Vec<Vec<Cell>>,
+    /// (row, column) -> the rest of a character cluster drawn in that cell: an emoji's U+FE0F,
+    /// skin tone, or the emoji joined to it. Empty for plain text.
+    tails: HashMap<(usize, usize), String>,
 }
 
 impl Surface {
     pub fn new(x0: i32, y0: i32, width: i32, height: i32, fill: Style) -> Surface {
         let (w, h) = (width.max(0), height.max(0));
-        Surface { x0, y0, w, h, rows: vec![vec![(' ', fill); w as usize]; h as usize] }
+        Surface { x0, y0, w, h, rows: vec![vec![(' ', fill); w as usize]; h as usize], tails: HashMap::new() }
     }
 
     /// Draw text at (x, y) without going past column `clip` (default: right edge).
@@ -108,9 +111,28 @@ impl Surface {
             return x;
         }
         let right = clip.map_or(self.w, |c| c.min(self.w));
-        let row = &mut self.rows[y as usize];
+        let (row, tails) = (&mut self.rows[y as usize], &mut self.tails);
+        let mut widths = Widths::default();
+        let mut base: Option<usize> = None; // the cell of the cluster being drawn
         for mut ch in text.chars() {
-            let w = char_width(ch) as i32;
+            let (w, joins) = widths.next(ch);
+            let w = w as i32;
+            if joins {
+                // the rest of a cluster goes with its first character, which it may widen to two cells
+                let Some(bx) = base else { continue };
+                if w > 0 {
+                    if x + w > right {
+                        base = None; // no room for the emoji form: the text form stays
+                        continue;
+                    }
+                    break_wide(row, tails, y as usize, bx + 1, 1);
+                    row[bx + 1] = (WIDE_TAIL, row[bx].1);
+                    x += w;
+                }
+                tails.entry((y as usize, bx)).or_default().push(ch);
+                continue;
+            }
+            base = None;
             if w == 0 {
                 continue;
             }
@@ -130,11 +152,13 @@ impl Surface {
                 ch = if ch.is_whitespace() { ' ' } else { '\u{FFFD}' }; // e.g. no-break space, control chars
             }
             if x >= 0 {
-                break_wide(row, x as usize, w as usize);
+                break_wide(row, tails, y as usize, x as usize, w as usize);
+                tails.remove(&(y as usize, x as usize));
                 row[x as usize] = (ch, style);
                 if w == 2 {
                     row[x as usize + 1] = (WIDE_TAIL, style);
                 }
+                base = Some(x as usize);
             }
             x += w;
         }
@@ -156,13 +180,16 @@ impl Surface {
             return;
         }
         let (lo, hi) = (x.max(0), (x + width).min(self.w));
-        let row = &mut self.rows[y as usize];
+        let (row, tails) = (&mut self.rows[y as usize], &mut self.tails);
         if lo < hi {
-            break_wide(row, lo as usize, 1);
-            break_wide(row, (hi - 1) as usize, 1);
+            break_wide(row, tails, y as usize, lo as usize, 1);
+            break_wide(row, tails, y as usize, (hi - 1) as usize, 1);
         }
         for i in lo..hi {
             row[i as usize] = (ch, style);
+        }
+        if !tails.is_empty() {
+            tails.retain(|&(ty, tx), _| ty != y as usize || !(lo as usize..hi as usize).contains(&tx));
         }
     }
 
@@ -180,7 +207,7 @@ impl Surface {
     pub fn encode_row(&self, y: usize) -> String {
         let mut out = String::new();
         let mut cur: Option<Style> = None;
-        for &(ch, st) in &self.rows[y] {
+        for (x, &(ch, st)) in self.rows[y].iter().enumerate() {
             if ch == WIDE_TAIL {
                 continue;
             }
@@ -189,6 +216,9 @@ impl Surface {
                 cur = Some(st);
             }
             out.push(ch);
+            if let Some(tail) = self.tails.get(&(y, x)) {
+                out.push_str(tail);
+            }
         }
         out
     }
@@ -196,14 +226,25 @@ impl Surface {
     /// The characters of a row (wide tails left out), for tests and lookups.
     #[cfg(test)]
     pub fn row_text(&self, y: usize) -> String {
-        self.rows[y].iter().filter(|(ch, _)| *ch != WIDE_TAIL).map(|(ch, _)| *ch).collect()
+        let mut out = String::new();
+        for (x, &(ch, _)) in self.rows[y].iter().enumerate() {
+            if ch != WIDE_TAIL {
+                out.push(ch);
+                out.extend(self.tails.get(&(y, x)).map(String::as_str));
+            }
+        }
+        out
     }
 }
 
 /// Overwriting half of a double-width character blanks its other half.
-fn break_wide(row: &mut [Cell], x: usize, w: usize) {
+fn break_wide(row: &mut [Cell], tails: &mut HashMap<(usize, usize), String>, y: usize, x: usize, w: usize) {
+    if x >= row.len() {
+        return;
+    }
     if row[x].0 == WIDE_TAIL && x > 0 {
         row[x - 1].0 = ' ';
+        tails.remove(&(y, x - 1));
     }
     let end = x + w;
     if end < row.len() && row[end].0 == WIDE_TAIL {
@@ -253,7 +294,7 @@ mod tests {
     };
 
     fn text(s: &Surface, y: usize) -> String {
-        s.rows[y].iter().map(|(ch, _)| if *ch == WIDE_TAIL { String::new() } else { ch.to_string() }).collect()
+        s.row_text(y)
     }
 
     #[test]
@@ -284,6 +325,26 @@ mod tests {
         let mut s = Surface::new(0, 0, 3, 1, S);
         assert_eq!(s.put(0, 0, "a日", S, None), 3);
         assert_eq!(s.put(2, 0, "日", S, None), 2); // doesn't fit in the last cell: not drawn
+    }
+
+    #[test]
+    fn emoji_sequences_are_one_cell_pair_sent_whole() {
+        let mut s = Surface::new(0, 0, 10, 1, S);
+        assert_eq!(s.put(0, 0, "❤\u{fe0f}👩\u{200d}💻x", S, None), 5);
+        assert_eq!(text(&s, 0), "❤\u{fe0f}👩\u{200d}💻x     ");
+        assert!(s.encode_row(0).contains("❤\u{fe0f}👩\u{200d}💻x"));
+        // no room for the emoji form in the last cell: the text form is drawn
+        let mut s = Surface::new(0, 0, 3, 1, S);
+        assert_eq!(s.put(0, 0, "ab❤\u{fe0f}", S, None), 3);
+        assert_eq!(text(&s, 0), "ab❤");
+        // overwriting a cluster leaves nothing of it behind
+        let mut s = Surface::new(0, 0, 4, 1, S);
+        s.put(0, 0, "👍🏽", S, None);
+        s.put(0, 0, "ok", S, None);
+        assert_eq!(text(&s, 0), "ok  ");
+        s.put(0, 0, "❤\u{fe0f}", S, None);
+        s.fill(0, 0, 4, S, ' ');
+        assert_eq!(s.encode_row(0).matches(' ').count(), 4);
     }
 
     #[test]

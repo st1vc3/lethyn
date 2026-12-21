@@ -30,8 +30,49 @@ pub fn char_width(ch: char) -> usize {
     ch.width().unwrap_or(1)
 }
 
+/// Cell widths as the terminal lays text out. kitty, Ghostty and WezTerm size a whole character
+/// cluster: an emoji sequence takes two cells however many characters it is made of (❤️ is ❤
+/// plus U+FE0F, 👍🏽 a hand plus a skin tone, 👩‍💻 two emoji joined by U+200D, 🇯🇵 two letters).
+/// Feed the characters of a text in order.
+#[derive(Default)]
+pub struct Widths {
+    /// cells of the cluster so far (0: none open)
+    cluster: usize,
+    after_joiner: bool,
+    after_flag_letter: bool,
+}
+
+impl Widths {
+    /// The cells `ch` adds, and whether it joins the cluster before it (a line never breaks there).
+    pub fn next(&mut self, ch: char) -> (usize, bool) {
+        let o = ch as u32;
+        let flag_letter = (0x1F1E6..=0x1F1FF).contains(&o);
+        let joins = self.cluster > 0
+            && (self.after_joiner
+                || matches!(o, 0x200D | 0xFE0F | 0x20E3 | 0x1F3FB..=0x1F3FF | 0xE0020..=0xE007F)
+                || (flag_letter && self.after_flag_letter)
+                || (ch != '\t' && char_width(ch) == 0));
+        self.after_joiner = o == 0x200D;
+        if joins {
+            self.after_flag_letter = false;
+            // U+FE0F (emoji style), a keycap and a flag's second letter make it two cells wide
+            let w = if matches!(o, 0xFE0F | 0x20E3) || flag_letter { 2 } else { self.cluster };
+            let add = w.saturating_sub(self.cluster);
+            self.cluster = self.cluster.max(w);
+            return (add, true);
+        }
+        self.after_flag_letter = flag_letter;
+        self.cluster = char_width(ch);
+        (self.cluster, false)
+    }
+}
+
 pub fn text_width(s: &str) -> usize {
-    if s.is_ascii() && !s.contains('\t') { s.len() } else { s.chars().map(char_width).sum() }
+    if s.is_ascii() && !s.contains('\t') {
+        return s.len();
+    }
+    let mut widths = Widths::default();
+    s.chars().map(|c| widths.next(c).0).sum()
 }
 
 /// Byte offset of the character before `i`.
@@ -53,12 +94,18 @@ pub fn wrap(line: &str, width: usize) -> Vec<usize> {
     }
     let mut starts = vec![0];
     let (mut row_start, mut col, mut brk) = (0usize, 0usize, None::<usize>);
+    let mut widths = Widths::default();
+    let mut cluster = 0; // where the character cluster being read starts
     for (i, ch) in line.char_indices() {
-        let w = char_width(ch);
-        if col + w > width && i > row_start && ch != ' ' {
+        let (w, joins) = widths.next(ch);
+        if !joins {
+            cluster = i;
+        }
+        // a cluster that widens (❤ then U+FE0F) at the row's end moves to the next row whole
+        if col + w > width && cluster > row_start && ch != ' ' {
             let cut = match brk {
                 Some(b) if b > row_start => b,
-                _ => i,
+                _ => cluster,
             };
             starts.push(cut);
             row_start = cut;
@@ -81,8 +128,14 @@ pub fn row_of(starts: &[usize], c: usize) -> usize {
 /// The column within line[start..end] closest to visual offset x.
 pub fn col_at_x(line: &str, start: usize, end: usize, x: i64) -> usize {
     let mut acc = 0.0;
+    let mut widths = Widths::default();
     for (i, ch) in line[start..end].char_indices() {
-        let w = char_width(ch) as f64;
+        let (w, joins) = widths.next(ch);
+        let w = w as f64;
+        if joins {
+            acc += w; // never inside a cluster
+            continue;
+        }
         if acc + w / 2.0 > x as f64 {
             return start + i;
         }
@@ -617,6 +670,30 @@ mod tests {
         assert_eq!(d.cur, (0, 4));
         d.backspace(true);
         assert_eq!(d.text(), "bar_baz  qux");
+    }
+
+    #[test]
+    fn emoji_sequences_take_the_cells_kitty_gives_them() {
+        // measured with kitty's own wcswidth
+        for (text, cells) in [
+            ("❤", 1),
+            ("❤\u{fe0f}", 2),
+            ("👍", 2),
+            ("👍🏽", 2),
+            ("🇯🇵", 2),
+            ("👩\u{200d}💻", 2),
+            ("🏳\u{fe0f}\u{200d}🌈", 2),
+            ("1\u{fe0f}\u{20e3}", 2),
+            ("★", 1),
+            ("e\u{301}", 1),
+            ("a👩\u{200d}💻b❤\u{fe0f}", 6),
+        ] {
+            assert_eq!(text_width(text), cells, "{text:?}");
+        }
+        // a line never breaks inside one; one that widens at the row's end moves down whole
+        assert_eq!(wrap("ab👩\u{200d}💻cd", 3), vec![0, 2, 14]); // "ab", "👩‍💻c", "d"
+        assert_eq!(wrap("abc❤\u{fe0f}", 4), vec![0, 3]);
+        assert_eq!(col_at_x("👍🏽x", 0, 9, 2), 8);
     }
 
     #[test]
