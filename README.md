@@ -58,11 +58,11 @@ See [navigation.md](navigation.md) for how to get around, and for the usability 
 | `[[` | link autocomplete (`enter`/`tab` accept, `esc` dismiss) |
 | `ctrl+enter`, `ctrl+click` | follow the link under the cursor (creates missing notes) |
 | `ctrl+alt+←/→`, `ctrl+-`, header `‹ ›` | back / forward |
-| `ctrl+g` | focus the graph: `f` fit · `l` labels · `c` colours · `r` reheat · `+ -` zoom · arrows pan · `p` picture · `g` GIF |
+| `ctrl+g` | focus the graph: `f` fit · `l` labels · `c` colours · `r` reheat · `a` grow it again (a time-lapse) · `+ -` zoom · arrows pan · `p` picture · `g` GIF |
 | `ctrl+e` | focus the file browser: arrows move · `enter` open · `←/→` fold · `a` new note · `A` new folder · `r` rename · `d` move to `.trash` |
 | `esc` | back to the editor |
 | hold `esc` | a cheatsheet of every key, until you let go (`F1` keeps it open until a key) |
-| `F5` / `F6` | save a PNG of the graph / start-stop a GIF recording (to `~/Pictures`, or `--export-dir`) |
+| `F5` / `F6` | save a PNG of the graph / record a GIF of it growing, like Obsidian's time-lapse: notes appear oldest first and link up while the layout arranges itself, and the recording stops once it settles (`F6` stops it sooner). A box then offers to open the GIF. Both go to `~/Pictures`, or `--export-dir` |
 | `ctrl+n` | new note |
 | `F2` | rename the open note (links to it are updated) |
 | `F3`, `ctrl+r` | pick the view: raw · live preview · side by side (see below) |

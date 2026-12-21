@@ -532,14 +532,21 @@ fn export_picture_and_gif() {
     let mut k = c.run();
     k.key(&["f5"]);
     k.wait_for("the PNG", 3.0, |_| !c.files_in_out("png").is_empty());
-    k.key(&["f6"]);
+    k.key(&["f6"]); // reheats the layout, and stops by itself once it settles
     k.wait_text("REC", 2.0);
     k.key(&["ctrl+end"]);
     k.type_text("[[Idea]]");
-    sleep(1.2);
+    k.wait_text("GIF saved", 20.0);
+    assert_eq!(c.files_in_out("gif").len(), 1);
+    assert!(k.text().contains("enter: open it · esc: close"), "{}", k.text());
+    k.key(&["esc"]);
+    k.wait_for("the box to close", 3.0, |k| !k.text().contains("GIF saved"));
+    k.key(&["f6"]); // F6 again stops it early
+    k.wait_text("REC", 2.0);
+    sleep(0.5);
     k.key(&["f6"]);
-    k.wait_for("the GIF", 10.0, |_| !c.files_in_out("gif").is_empty());
-    k.wait_text("Saved graph-", 5.0);
+    k.wait_for("the second GIF", 10.0, |_| c.files_in_out("gif").len() == 2);
+    k.wait_text("GIF saved", 5.0);
 }
 
 #[test]

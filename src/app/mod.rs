@@ -12,17 +12,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
+use indexmap::IndexMap;
+
 use crate::clock;
 use crate::config::{Config, ViewMode, tilde};
 use crate::export::{Recorder, export_dir, flatten, save_png, stamp_path};
 use crate::files::FileTree;
 use crate::graph::GraphView;
+use crate::graph::is_unresolved;
 use crate::kitty::KittyCanvas;
 use crate::markdown::heading_link_at;
-use crate::pane::EditorPane;
+use crate::pane::{EditorPane, PromptKind};
 use crate::screen::{Style, Surface};
 use crate::theme::Theme;
-use crate::vault::{UNRESOLVED, Vault};
+use crate::vault::{Edges, UNRESOLVED, Vault};
 
 mod input;
 mod notes_ops;
@@ -37,6 +40,19 @@ pub const LINK_SYNC_DELAY: f64 = 0.25;
 pub const RESCAN_EVERY: f64 = 2.0;
 /// After a failed save, try again this much later (the edits stay in the editor meanwhile).
 const SAVE_RETRY: f64 = 2.0;
+/// A recording goes on this long after the layout settles, so its last easing is in the GIF.
+const SETTLE_TAIL: f64 = 0.6;
+
+/// The graph growing again, like Obsidian's time-lapse: notes appear oldest first, each linking
+/// up as the notes it links to are there, while the layout keeps arranging itself.
+struct Timelapse {
+    t0: f64,
+    /// seconds until every note is in
+    duration: f64,
+    /// real notes, in the order they appear
+    order: Vec<String>,
+    shown: usize,
+}
 const MIN_GRAPH_COLS: i32 = 16;
 const MIN_EDITOR_COLS: i32 = 30;
 const MIN_GRAPH_ROWS: i32 = 4;
@@ -116,6 +132,9 @@ pub struct App {
     pub pointer: &'static str,
     pub clipboard_out: Vec<u8>,
     pub now: f64,
+    /// while recording: when the layout settled, if it has
+    rec_settled: Option<f64>,
+    timelapse: Option<Timelapse>,
     pub sync_due: Option<f64>,
     pub save_due: Option<f64>,
     pub scan_due: f64,
@@ -173,6 +192,8 @@ impl App {
             pointer: "",
             clipboard_out: vec![],
             now,
+            rec_settled: None,
+            timelapse: None,
             sync_due: None,
             save_due: None,
             scan_due: now + RESCAN_EVERY,
@@ -246,8 +267,10 @@ impl App {
     // --- notes ---------------------------------------------------------------------------
     /// The vault's notes or links changed: update the graph (animated) and the file tree.
     pub fn resync(&mut self, origin: Option<&str>) {
-        let (nodes, edges) = self.vault.graph();
-        self.graph.sync(&nodes, &edges, origin);
+        if self.timelapse.is_none() {
+            let (nodes, edges) = self.vault.graph();
+            self.graph.sync(&nodes, &edges, origin);
+        } // else the time-lapse shows the vault as it is, note by note
         self.files.refresh(&self.vault);
         self.pane.forget_missing(&self.vault);
     }
@@ -456,10 +479,16 @@ impl App {
 
     pub fn toggle_recording(&mut self) {
         let Some(rec) = self.recorder.take() else {
+            if !self.left_on {
+                self.pane.flash("The graph is folded away: ctrl+g shows it, then F6 records it");
+                return;
+            }
             let c = &self.config;
             self.recorder = Some(Recorder::new(clock::now(), c.gif_fps, c.gif_max_width as usize, c.gif_max_seconds));
-            self.graph.wake = true;
-            self.pane.flash("Recording the graph… F6 to stop");
+            // The graph grows again, and the recording ends once it has settled.
+            self.start_timelapse();
+            self.rec_settled = None;
+            self.pane.flash("Recording the graph growing… F6 stops now");
             return;
         };
         if rec.frames.is_empty() {
@@ -473,6 +502,57 @@ impl App {
                 rec.save_async(path, clock::now(), self.exported_tx.clone());
             }
             Err(e) => self.pane.flash(&format!("Could not save GIF: {}", strerror(&e))),
+        }
+    }
+
+    /// Grow the graph again from nothing, note by note (F6, and a in the graph).
+    pub fn start_timelapse(&mut self) {
+        let order = self.vault.oldest_first();
+        if order.is_empty() {
+            return;
+        }
+        let duration = (order.len() as f64 * 0.05).clamp(3.0, 10.0);
+        self.graph.restart();
+        (self.graph.auto_fit, self.graph.calm) = (true, true);
+        self.timelapse = Some(Timelapse { t0: clock::now(), duration, order, shown: 0 });
+        self.step_timelapse(clock::now());
+    }
+
+    /// Show the notes the time-lapse is up to, and their links among each other.
+    fn step_timelapse(&mut self, now: f64) {
+        let Some(tl) = self.timelapse.as_mut() else { return };
+        let (nodes, edges) = self.vault.graph();
+        // notes made or deleted meanwhile join at the end, or drop out
+        tl.order.retain(|k| nodes.contains_key(k));
+        let missing: Vec<String> = self.vault.notes.keys().filter(|k| !tl.order.contains(k)).cloned().collect();
+        tl.order.extend(missing);
+        let n = tl.order.len();
+        if n == 0 {
+            // every note went meanwhile
+            (self.timelapse, self.graph.calm) = (None, false);
+            self.graph.sync(&nodes, &edges, None);
+            return;
+        }
+        let due = (((now - tl.t0) / tl.duration * n as f64).ceil() as usize).clamp(1, n);
+        if due <= tl.shown && tl.shown < n {
+            return;
+        }
+        tl.shown = due;
+        let done = tl.shown >= n;
+        let mut shown: HashSet<&String> = tl.order[..tl.shown].iter().collect();
+        // an unresolved link's node comes with the first note that links to it
+        let ghosts: Vec<&String> =
+            edges.iter().filter(|(s, d)| is_unresolved(d) && shown.contains(s)).map(|e| &e.1).collect();
+        shown.extend(ghosts);
+        let sub_nodes: IndexMap<String, String> =
+            nodes.iter().filter(|(k, _)| shown.contains(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let sub_edges: Edges =
+            edges.iter().filter(|(s, d)| sub_nodes.contains_key(s) && sub_nodes.contains_key(d)).cloned().collect();
+        let newest = tl.order[tl.shown - 1].clone();
+        self.graph.sync(&sub_nodes, &sub_edges, Some(&newest));
+        if done {
+            self.timelapse = None;
+            self.graph.calm = false;
         }
     }
 
@@ -500,7 +580,14 @@ impl App {
         while let Ok(result) = self.exported_rx.try_recv() {
             self.encoding -= 1;
             match result {
-                Ok(path) => self.pane.flash(&format!("Saved {}", short(&path))),
+                Ok(path) => {
+                    let p = &self.pane;
+                    if p.prompt.is_none() && p.switcher.is_none() && p.picker.is_none() {
+                        self.pane.open_notice(PromptKind::Saved(path.clone()), "GIF saved", &short(&path));
+                    } else {
+                        self.pane.flash(&format!("Saved {}", short(&path)));
+                    }
+                }
                 Err(e) => self.pane.flash(&format!("Could not save GIF: {e}")),
             }
         }
@@ -521,6 +608,14 @@ impl App {
             self.sheet = Sheet::Closed; // the Esc repeats stopped: it was let go
         }
         self.collect_exports();
+        self.step_timelapse(now);
+        if self.recorder.is_some() {
+            if self.graph.sim.active() || self.timelapse.is_some() || !self.left_on {
+                self.rec_settled = None;
+            } else if now - *self.rec_settled.get_or_insert(now) >= SETTLE_TAIL {
+                self.toggle_recording(); // the animation is over
+            }
+        }
         self.pane.recording = self.recorder.as_ref().map(Recorder::elapsed);
         if Some(self.pane.doc.version) != self.seen_version {
             self.seen_version = Some(self.pane.doc.version);
@@ -548,6 +643,9 @@ impl App {
         }
         if self.encoding > 0 || self.recorder.is_some() {
             due.push(self.now + 0.25); // REC timer, encoder results
+        }
+        if self.timelapse.is_some() {
+            due.push(self.now + 1.0 / 60.0); // the next note
         }
         if let Some(t) = self.esc_down {
             due.push(t + HOLD);
@@ -1149,7 +1247,94 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let gif = std::fs::read_dir(&out).unwrap().flatten().find(|e| e.path().extension().unwrap() == "gif").unwrap();
-        assert!(app.pane.message.starts_with(&format!("Saved {}", gif.file_name().to_string_lossy())));
+        let notice = app.pane.prompt.as_ref().expect("the GIF saved box");
+        assert_eq!(notice.kind, PromptKind::Saved(gif.path()));
+        assert!(notice.input.starts_with(&*gif.file_name().to_string_lossy()));
+    }
+
+    #[test]
+    fn a_recording_grows_the_graph_again_and_ends_once_it_settles() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("v")).unwrap();
+        std::fs::write(d.path().join("v/Home.md"), "[[A]] [[Missing]]").unwrap();
+        std::fs::write(d.path().join("v/A.md"), "[[Home]]").unwrap();
+        let out = d.path().join("out");
+        let mut app = App::new(Vault::new(&d.path().join("v")), Some("Home"), Some(&out), Config::default());
+        app.layout(120, 40);
+        app.graph.resize(300, 200, 1.0);
+        while app.graph.sim.active() {
+            app.graph.update(1.0 / 60.0);
+        }
+        key(&mut app, "f6");
+        // the graph starts again from the oldest note, without ripples or glow
+        assert!(app.recorder.is_some() && app.timelapse.is_some() && app.graph.calm);
+        assert_eq!(app.graph.keys, ["Home", "?missing"]); // the oldest note, and its unresolved link
+        let mut canvas = KittyCanvas::new(crate::kitty::Transport::Direct);
+        let (mut most, mut settled_at) = (0, None);
+        let deadline = clock::now() + 20.0;
+        while app.recorder.is_some() && clock::now() < deadline {
+            app.graph.update(1.0 / 60.0);
+            app.graph_frame(&mut canvas);
+            app.tick();
+            most = most.max(app.graph.n());
+            if app.timelapse.is_none() && !app.graph.sim.active() {
+                settled_at.get_or_insert(clock::now());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        // every note and the unresolved link came in, and it ran on a beat after settling
+        assert_eq!((most, app.graph.n(), app.graph.calm), (3, 3, false));
+        assert!(clock::now() - settled_at.unwrap() >= SETTLE_TAIL - 0.05);
+        assert!(app.recorder.is_none());
+        let deadline = clock::now() + 10.0;
+        while app.pane.prompt.is_none() && clock::now() < deadline {
+            app.tick();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(app.pane.prompt.as_ref().unwrap().title, "GIF saved");
+        key(&mut app, "q"); // any key but enter closes the box, and does what it does
+        assert!(app.pane.prompt.is_none() && app.pane.doc.text().contains('q'));
+    }
+
+    #[test]
+    fn the_time_lapse_shows_notes_oldest_first_and_keeps_up_with_edits() {
+        let d = tempfile::tempdir().unwrap();
+        for name in ["B", "C", "A"] {
+            std::fs::write(d.path().join(format!("{name}.md")), "").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let mut app = App::new(Vault::new(d.path()), Some("A"), None, Config::default());
+        app.layout(120, 40);
+        assert_eq!(app.vault.oldest_first(), ["B", "C", "A"]);
+        keys(&mut app, &["ctrl+g", "a"]); // Obsidian's "animate"
+        assert_eq!(app.graph.keys, ["B"]);
+        app.vault.save("D", "[[B]]").unwrap();
+        app.resync(None); // a new note waits its turn
+        assert_eq!(app.graph.n(), 1);
+        let t0 = app.timelapse.as_ref().unwrap().t0;
+        app.step_timelapse(t0 + 60.0);
+        assert!(app.timelapse.is_none() && !app.graph.calm);
+        assert_eq!(app.graph.keys, ["B", "C", "A", "D"]);
+        assert_eq!(app.graph.edges.len(), 1);
+
+        // every note gone while it plays: it just ends
+        keys(&mut app, &["a"]);
+        for name in ["A", "B", "C", "D"] {
+            std::fs::remove_file(d.path().join(format!("{name}.md"))).unwrap();
+        }
+        app.vault.scan();
+        app.step_timelapse(clock::now());
+        assert!(app.timelapse.is_none() && !app.graph.calm);
+    }
+
+    #[test]
+    fn f6_asks_for_the_graph_when_it_is_folded_away() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = make_app(d.path(), &[("Home", "")]);
+        app.set_view(ViewMode::Split);
+        app.layout(120, 40);
+        key(&mut app, "f6");
+        assert!(app.recorder.is_none() && app.pane.message.contains("ctrl+g"));
     }
 
     #[test]

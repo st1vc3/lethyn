@@ -58,7 +58,7 @@ pub(super) fn styles(t: &Theme) -> HashMap<Kind, Style> {
 fn mode_hints(mode: &str) -> &'static [&'static str] {
     match mode {
         "graph" => &[
-            "f fit · l labels · c colours · r reheat · p picture · g gif · esc back",
+            "f fit · l labels · c colours · r reheat · a grow · p picture · g gif · esc back",
             "f fit · l labels · c colours · r reheat · esc back",
             "f fit · l labels · esc back",
             "esc back",
@@ -90,7 +90,7 @@ impl EditorPane {
             return Some(self.draw_switcher(s));
         }
         if self.prompt.is_some() {
-            return Some(self.draw_prompt(s));
+            return self.draw_prompt(s);
         }
         if !self.focused {
             return None;

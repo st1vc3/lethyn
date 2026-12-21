@@ -7,7 +7,7 @@ use crate::pane::PromptKind;
 use crate::plural;
 use crate::vault::note_name;
 
-use super::{App, Focus, strerror};
+use super::{App, Focus, short, strerror};
 
 fn renamed(new: &str, updated: usize) -> String {
     if updated > 0 {
@@ -46,6 +46,7 @@ impl App {
     pub(super) fn answer(&mut self, kind: PromptKind, input: &str) {
         self.save(); // file operations work on what is on disk
         let result: std::io::Result<String> = match kind {
+            PromptKind::Saved(path) => open_file(&path).map(|()| format!("Opened {}", short(&path))),
             PromptKind::NewNote(folder) => self.vault.create_at(&folder, input).map(|nid| {
                 self.resync(self.pane.note.clone().as_deref());
                 self.set_focus(Focus::Editor);
@@ -133,4 +134,17 @@ impl App {
         self.resync(self.pane.note.clone().as_deref());
         self.refresh_meta();
     }
+}
+
+/// Open a file in the app the system picks for it (macOS `open`, elsewhere `xdg-open`).
+fn open_file(path: &std::path::Path) -> std::io::Result<()> {
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let mut child = std::process::Command::new(opener)
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    std::thread::spawn(move || child.wait()); // no zombie left behind
+    Ok(())
 }

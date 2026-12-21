@@ -164,6 +164,9 @@ impl App {
         if key == "ctrl+q" {
             return false;
         }
+        if self.pane.prompt.as_ref().is_some_and(|p| p.notice()) && !matches!(key, "enter" | "esc") {
+            self.pane.prompt = None; // a notice: any other key closes it, and does what it does
+        }
         if self.pane.prompt.is_some() {
             if let Some((kind, input)) = self.pane.prompt_key(ev) {
                 self.answer(kind, &input);
@@ -338,6 +341,7 @@ impl App {
                 self.export_picture();
             }
             "g" => self.toggle_recording(),
+            "a" => self.start_timelapse(), // Obsidian's "animate": the graph grows again
             k => {
                 self.graph.on_key(k);
             }

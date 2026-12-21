@@ -91,7 +91,7 @@ const GRAPH: Section = Section {
     title: "Graph",
     rows: &[
         ("click  drag  scroll", "open · move · zoom"),
-        ("f  l  c  r", "fit · labels · colours · reheat"),
+        ("f  l  c  r  a", "fit · labels · colours · reheat · grow"),
         ("+  -  arrows", "zoom · pan"),
         ("F5  F6", "picture / GIF recording"),
         ("drag a divider", "resize the panes"),

@@ -561,6 +561,19 @@ impl Vault {
         (nodes, edges)
     }
 
+    /// Note ids, the oldest file first (by creation time where the system keeps it, else by the
+    /// last change), then by id.
+    pub fn oldest_first(&self) -> Vec<String> {
+        let born = |nid: &str| {
+            let meta = std::fs::metadata(self.path(nid)).ok();
+            let t = meta.and_then(|m| m.created().or_else(|_| m.modified()).ok());
+            t.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_secs_f64())
+        };
+        let mut ids: Vec<(f64, String)> = self.notes.keys().map(|nid| (born(nid), nid.clone())).collect();
+        ids.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        ids.into_iter().map(|(_, nid)| nid).collect()
+    }
+
     pub fn backlinks(&self, note_id: &str) -> Vec<String> {
         let mut out: Vec<String> = self
             .notes

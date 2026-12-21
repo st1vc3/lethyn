@@ -80,6 +80,8 @@ pub struct Edge {
     /// note the link is written in (animations grow from here)
     pub src: String,
     pub born: f64,
+    /// glows in the accent colour after growing in (not in a calm time-lapse)
+    pub glow: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -124,6 +126,7 @@ pub struct GraphView {
     edges_dirty: bool,
     e: Vec<(usize, usize)>,
     e_born: Vec<f64>,
+    e_glow: Vec<bool>,
     e_src_first: Vec<bool>,
     nbrs: Vec<Vec<usize>>,
     // per-node animated state
@@ -168,6 +171,8 @@ pub struct GraphView {
     pub fps: f64,
     /// something changed outside update(); the app should animate again
     pub wake: bool,
+    /// new notes and links come in without ripples or glow (a time-lapse, like Obsidian's)
+    pub calm: bool,
 }
 
 impl GraphView {
@@ -189,6 +194,7 @@ impl GraphView {
             edges_dirty: true,
             e: vec![],
             e_born: vec![],
+            e_glow: vec![],
             e_src_first: vec![],
             nbrs: vec![],
             radius_w: vec![],
@@ -218,9 +224,20 @@ impl GraphView {
             color_groups: true,
             fps: 0.0,
             wake: true,
+            calm: false,
         };
         g.resize(width, height, dpr);
         g
+    }
+
+    /// Empty the graph, to grow it again (a time-lapse): the view settings, the open note and
+    /// the folder colours stay.
+    pub fn restart(&mut self) {
+        let mut g = GraphView::new(self.w, self.h, self.dpr, self.theme.clone());
+        (g.show_labels, g.color_groups, g.focused) = (self.show_labels, self.color_groups, self.focused);
+        (g.active, g.now) = (self.active.take(), self.now);
+        g.palette = std::mem::take(&mut self.palette);
+        *self = g;
     }
 
     #[cfg(test)]
@@ -297,11 +314,11 @@ impl GraphView {
             if self.edges.contains_key(&kk) {
                 continue;
             }
-            if !first {
+            if !first && !self.calm {
                 let dst = if src == kk.0 { kk.1.clone() } else { kk.0.clone() };
                 self.ripples.push(Ripple { key: dst, t0: now + EDGE_GROW * 0.8, rgb: accent, strength: 0.8 });
             }
-            self.edges.insert(kk, Edge { src, born: now });
+            self.edges.insert(kk, Edge { src, born: now, glow: !self.calm });
             changed = true;
         }
 
@@ -346,7 +363,7 @@ impl GraphView {
             let swap = |k: &String| if k == old { new.to_string() } else { k.clone() };
             let (a, b) = (swap(&kk.0), swap(&kk.1));
             let key = if a < b { (a, b) } else { (b, a) };
-            self.edges.insert(key, Edge { src: swap(&e.src), born: e.born });
+            self.edges.insert(key, Edge { src: swap(&e.src), born: e.born, glow: e.glow });
         }
     }
 
@@ -409,7 +426,7 @@ impl GraphView {
             let c = self.group_color(i);
             self.group_rgb.push(c);
         }
-        if now > -1e8 {
+        if now > -1e8 && !self.calm {
             let accent = rgb_f(self.theme.accent);
             for key in keys {
                 self.ripples.push(Ripple { key: key.clone(), t0: now, rgb: accent, strength: 0.7 });
@@ -434,10 +451,12 @@ impl GraphView {
     fn rebuild_edges(&mut self) {
         self.e.clear();
         self.e_born.clear();
+        self.e_glow.clear();
         self.e_src_first.clear();
         for ((a, b), e) in &self.edges {
             self.e.push((self.index[a], self.index[b]));
             self.e_born.push(e.born);
+            self.e_glow.push(e.glow);
             self.e_src_first.push(&e.src == a);
         }
         self.nbrs = vec![vec![]; self.n()];
@@ -875,7 +894,11 @@ impl GraphView {
             let ew = self.aw[a].max(self.aw[b]);
             let born = self.e_born[j];
             let grow = ((now - born) / EDGE_GROW).clamp(0.0, 1.0);
-            let glow = (1.0 - (now - born - EDGE_GROW) / (EDGE_GLOW - EDGE_GROW)).clamp(0.0, 1.0);
+            let glow = if self.e_glow[j] {
+                (1.0 - (now - born - EDGE_GROW) / (EDGE_GLOW - EDGE_GROW)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             let alpha = (1.0 - 0.82 * d * (1.0 - ew)) * fade[a].min(fade[b]);
             let mix = (ew * (0.45 + d).min(1.0)).clamp(0.0, 1.0);
             if grow >= 1.0 && glow <= 0.0 {
@@ -897,7 +920,7 @@ impl GraphView {
                 base_w * (1.0 + 0.8 * glow),
                 glow,
             ));
-            if g < 1.0 {
+            if g < 1.0 && self.e_glow[j] {
                 f.dots.push((tip[0], tip[1], 2.6 * dpr, rgba(accent, 255.0), 1.0));
             }
         }

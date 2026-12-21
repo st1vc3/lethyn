@@ -61,6 +61,8 @@ pub enum PromptKind {
         folder: bool,
         key: String,
     },
+    /// a file was written: enter opens it, any other key closes the box
+    Saved(std::path::PathBuf),
 }
 
 /// A one-line question in a box: a name to type, or a yes/no.
@@ -74,6 +76,11 @@ pub struct Prompt {
 impl Prompt {
     pub fn confirm(&self) -> bool {
         matches!(self.kind, PromptKind::Trash { .. })
+    }
+
+    /// Only says something (the input is the message), and takes no typing.
+    pub fn notice(&self) -> bool {
+        matches!(self.kind, PromptKind::Saved(_))
     }
 }
 
@@ -150,6 +157,11 @@ impl EditorPane {
         self.doc.replace(comp.start, (r, end), &format!("{name}]]"), EditKind::Other);
     }
 
+    /// A box that tells something: `message` under `title`.
+    pub fn open_notice(&mut self, kind: PromptKind, title: &str, message: &str) {
+        self.open_prompt(kind, title, message);
+    }
+
     pub fn open_prompt(&mut self, kind: PromptKind, title: &str, input: &str) {
         self.prompt = Some(Prompt { kind, title: title.into(), input: input.into(), error: String::new() });
     }
@@ -169,6 +181,13 @@ impl EditorPane {
             Event::Key(k) => k.as_str(),
             _ => return None,
         };
+        if p.notice() {
+            if key == "enter" {
+                return Some((p.kind.clone(), String::new()));
+            }
+            self.prompt = None;
+            return None;
+        }
         if p.confirm() {
             return match key {
                 "y" | "Y" | "enter" => Some((p.kind.clone(), String::new())),
@@ -439,7 +458,8 @@ impl EditorPane {
         }
     }
 
-    pub(super) fn draw_prompt(&mut self, s: &mut Surface) -> (i32, i32) {
+    /// Returns the cursor cell, where the box takes typing.
+    pub(super) fn draw_prompt(&mut self, s: &mut Surface) -> Option<(i32, i32)> {
         let t = self.theme.clone();
         let p = self.prompt.as_ref().unwrap();
         let w = (self.w - 4).min(64);
@@ -447,6 +467,16 @@ impl EditorPane {
         self.draw_box(s, x, y, w, 5);
         let right = x + w - 2;
         s.put_fit(x + 2, y + 1, &p.title, Style::new(t.accent, t.panel).bold(true), right);
+        if p.notice() {
+            s.put_fit(x + 2, y + 2, &p.input, Style::new(t.foreground, t.panel), right);
+            let (msg, color) = if p.error.is_empty() {
+                ("enter: open it · esc: close", t.muted)
+            } else {
+                (p.error.as_str(), t.recording)
+            };
+            s.put_fit(x + 2, y + 3, msg, Style::new(color, t.panel), right);
+            return None;
+        }
         let cursor = if p.confirm() {
             s.put(x + 2, y + 2, "y move it · n keep it", Style::new(t.foreground, t.panel), Some(right))
         } else {
@@ -459,6 +489,6 @@ impl EditorPane {
             (p.error.as_str(), t.recording)
         };
         s.put_fit(x + 2, y + 3, msg, Style::new(color, t.panel), right);
-        (cursor.min(right), y + 2)
+        Some((cursor.min(right), y + 2))
     }
 }
