@@ -63,6 +63,7 @@ pub fn encode_key(name: &str) -> Vec<u8> {
         "delete" => Some(3),
         "pageup" => Some(5),
         "pagedown" => Some(6),
+        "f3" => Some(13), // kitty's keyboard protocol has no other form of F3
         "f5" => Some(15),
         "f6" => Some(17),
         _ => None,

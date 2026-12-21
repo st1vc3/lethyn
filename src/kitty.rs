@@ -385,6 +385,11 @@ fn tilde_key(n: u32) -> Option<&'static str> {
         3 => "delete",
         5 => "pageup",
         6 => "pagedown",
+        // kitty's keyboard protocol sends F3 only like this (CSI R is a cursor position report)
+        11 => "f1",
+        12 => "f2",
+        13 => "f3",
+        14 => "f4",
         15 => "f5",
         17 => "f6",
         18 => "f7",
@@ -631,6 +636,7 @@ mod tests {
             keys(b"\x1b[1;5C\x1b[1;2A\x1b[1;7D\x1b[3~\x1b[5;5~\x1b[Z"),
             k(&["ctrl+right", "shift+up", "ctrl+alt+left", "delete", "ctrl+pageup", "shift+tab"])
         );
+        assert_eq!(keys(b"\x1bOP\x1b[13~\x1b[1;2R\x1b[15~"), k(&["f1", "f3", "shift+f3", "f5"]));
         assert_eq!(keys(b"\x1b[97;2u\x1b[32;2u"), k(&["A", " "]));
         assert_eq!(keys(b"\x1bb\x1b\x7f"), k(&["alt+b", "alt+backspace"]));
         assert_eq!(keys("\x1bé".as_bytes()), k(&["alt+é"]));
