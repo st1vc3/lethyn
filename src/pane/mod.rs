@@ -84,6 +84,8 @@ pub struct EditorPane {
     pub cursor_xy: Option<(i32, i32)>,
     /// per-line block state cache: (document id, version, states)
     states: (u64, u64, Vec<BlockState>),
+    /// word count cache: (document id, version, words); a big note is not recounted every frame
+    words: std::cell::Cell<(u64, u64, usize)>,
     doc_id: u64,
     pub dragging: bool,
     last_click: (f64, Pos),
@@ -125,6 +127,7 @@ impl EditorPane {
             rows: vec![],
             cursor_xy: None,
             states: (u64::MAX, 0, vec![]),
+            words: std::cell::Cell::new((u64::MAX, 0, 0)),
             doc_id: 0,
             dragging: false,
             last_click: NO_CLICK,
@@ -977,6 +980,20 @@ mod tests {
         p.message.clear();
         let s = draw(&mut p, &v);
         assert!(s.row_text(19).contains("ctrl+enter"));
+    }
+
+    #[test]
+    fn status_bar_word_count_follows_edits_and_notes() {
+        let (_d, v) = vault();
+        let mut p = pane(&v, "one two", (0, 7));
+        p.message.clear();
+        assert!(draw(&mut p, &v).row_text(19).contains("2 words"));
+        typed(&mut p, &v, " three");
+        p.message.clear();
+        assert!(draw(&mut p, &v).row_text(19).contains("3 words"));
+        p.load("Other", "solo");
+        p.message.clear();
+        assert!(draw(&mut p, &v).row_text(19).contains("1 word "));
     }
 
     #[test]

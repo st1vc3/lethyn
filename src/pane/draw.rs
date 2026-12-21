@@ -228,7 +228,11 @@ impl EditorPane {
             }
         }
         let (r, c) = self.doc.cur;
-        let words: usize = self.doc.lines.iter().map(|l| l.split_whitespace().count()).sum();
+        let (id, version, mut words) = self.words.get();
+        if (id, version) != (self.doc_id, self.doc.version) {
+            words = self.doc.lines.iter().map(|l| l.split_whitespace().count()).sum();
+            self.words.set((self.doc_id, self.doc.version, words));
+        }
         let links = self.note.as_ref().and_then(|n| vault.notes.get(n)).map_or(0, |n| n.links.len());
         let col = self.doc.lines[r][..c].chars().count();
         let mut parts = vec![
