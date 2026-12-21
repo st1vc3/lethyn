@@ -102,7 +102,7 @@ fn demo_vault_is_generated_on_first_run() {
             }
         }
     }
-    assert_eq!(notes, 141);
+    assert_eq!(notes, 142); // the generated notes and test.md
 }
 
 #[test]

@@ -671,7 +671,22 @@ fn blurb(kind: &str) -> &'static str {
     }
 }
 
-/// Materialise the mocked graph as real Markdown files with [[wikilinks]].
+/// The demo vault's test.md: every kind of Markdown, to try the views on.
+pub const TEST_NOTE: &str = include_str!("test_note.md");
+
+/// Add test.md to a demo vault that has none (one made before it existed, or deleted). One that
+/// exists is the user's and stays as it is. It is dated long ago, so the app still opens the hub.
+pub fn write_test_note(root: &Path) -> std::io::Result<()> {
+    let path = root.join("test.md");
+    if !path.exists() {
+        std::fs::write(&path, TEST_NOTE)?;
+        let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800); // 2000-01-01
+        std::fs::File::options().write(true).open(&path)?.set_modified(long_ago)?;
+    }
+    Ok(())
+}
+
+/// Materialise the mocked graph as real Markdown files with [[wikilinks]], and test.md.
 pub fn write_demo_vault(root: &Path, seed: u32, extra: usize) -> std::io::Result<()> {
     let g = crate::mock::mock_vault(seed, extra);
     let names: Vec<String> = g.names.iter().map(|n| safe_name(n)).collect();
@@ -701,6 +716,7 @@ pub fn write_demo_vault(root: &Path, seed: u32, extra: usize) -> std::io::Result
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join(format!("{name}.md")), lines.join("\n"))?;
     }
+    write_test_note(root)?;
     // The hub is the "most recently edited" note, so the app opens there.
     let hub = std::fs::File::options().append(true).open(root.join(format!("{}.md", names[0])))?;
     hub.set_modified(std::time::SystemTime::now())
@@ -911,10 +927,24 @@ mod tests {
         write_demo_vault(d.path(), 7, 0).unwrap();
         let v = Vault::new(d.path());
         let (nodes, edges) = v.graph();
-        assert_eq!(v.notes.len(), 141);
-        assert!(!nodes.keys().any(|k| k.starts_with(UNRESOLVED)));
+        assert_eq!(v.notes.len(), 142);
+        // test.md links into the vault, and to one note on purpose missing
+        let ghosts: Vec<_> = nodes.keys().filter(|k| k.starts_with(UNRESOLVED)).collect();
+        assert_eq!(ghosts, [&format!("{UNRESOLVED}a note that does not exist yet")]);
         let undirected: HashSet<(String, String)> =
             edges.into_iter().map(|(a, b)| if a < b { (a, b) } else { (b, a) }).collect();
-        assert_eq!(undirected.len(), 280);
+        let (test, rest): (Vec<_>, Vec<_>) = undirected.iter().partition(|(a, b)| a == "test" || b == "test");
+        assert_eq!((rest.len(), test.len()), (280, 8));
+        assert_eq!(v.notes["test"].stamp.mtime, 946_684_800.0);
+    }
+
+    #[test]
+    fn the_test_note_is_added_to_an_older_demo_vault_but_never_overwritten() {
+        let d = tempfile::tempdir().unwrap();
+        write_test_note(d.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(d.path().join("test.md")).unwrap(), TEST_NOTE);
+        std::fs::write(d.path().join("test.md"), "mine").unwrap();
+        write_test_note(d.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(d.path().join("test.md")).unwrap(), "mine");
     }
 }

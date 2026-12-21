@@ -37,7 +37,7 @@ use crate::export::{Recorder, flatten, write_png};
 use crate::graph::GraphView;
 use crate::kitty::{Capabilities, Event, KittyCanvas, Mouse, TermSize, Terminal, Transport, parse_input, probe};
 use crate::screen::ScreenDiff;
-use crate::vault::{Vault, write_demo_vault};
+use crate::vault::{Vault, write_demo_vault, write_test_note};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum TransportArg {
@@ -146,6 +146,8 @@ fn run(args: Args) -> Result<(), Fail> {
             let root = default_demo_dir();
             if !root.exists() || args.demo_extra > 0 {
                 write_demo_vault(&root, 7, args.demo_extra)?;
+            } else {
+                write_test_note(&root)?;
             }
             root
         }
