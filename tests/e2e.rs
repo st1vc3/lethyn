@@ -546,6 +546,10 @@ fn external_edit_reloads_the_open_note() {
 #[test]
 fn export_picture_and_gif() {
     let c = ctx();
+    // small GIFs: encoding a full-size one takes a debug build long on a busy CI machine
+    let settings = c.config.join("lethyn/lethyn.yml");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(&settings, "export: {gif_fps: 10, gif_max_width: 200}\n").unwrap();
     let mut k = c.run();
     k.key(&["f5"]);
     k.wait_for("the PNG", 3.0, |_| !c.files_in_out("png").is_empty());
@@ -553,7 +557,8 @@ fn export_picture_and_gif() {
     k.wait_text("REC", 2.0);
     k.key(&["ctrl+end"]);
     k.type_text("[[Idea]]");
-    k.wait_text("GIF saved", 20.0);
+    k.wait_for("the recording to stop", 30.0, |k| !k.status().contains("REC"));
+    k.wait_text("GIF saved", 30.0);
     assert_eq!(c.files_in_out("gif").len(), 1);
     assert!(k.text().contains("enter: open it · esc: close"), "{}", k.text());
     k.key(&["esc"]);
@@ -562,8 +567,8 @@ fn export_picture_and_gif() {
     k.wait_text("REC", 2.0);
     sleep(0.5);
     k.key(&["f6"]);
-    k.wait_for("the second GIF", 10.0, |_| c.files_in_out("gif").len() == 2);
-    k.wait_text("GIF saved", 5.0);
+    k.wait_for("the second GIF", 30.0, |_| c.files_in_out("gif").len() == 2);
+    k.wait_text("GIF saved", 10.0);
 }
 
 #[test]
