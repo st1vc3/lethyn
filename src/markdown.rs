@@ -144,11 +144,12 @@ pub fn highlight(line: &str, state: BlockState, resolved: &mut dyn FnMut(&str) -
         && let Some(m) = LIST.captures(line)
     {
         let (marker, gap) = (m.get(2).unwrap(), m.get(3).unwrap());
-        spans.push((marker.start(), gap.end(), Kind::Bullet));
+        spans.extend([(0, marker.start(), Kind::Text), (marker.start(), gap.end(), Kind::Bullet)]);
         pos = gap.end();
         if let Some(task) = m.get(4) {
             let done = matches!(&m[5], "x" | "X");
             spans.push((task.start(), task.start() + 3, if done { Kind::TaskDone } else { Kind::Task }));
+            spans.push((task.start() + 3, task.end(), Kind::Text));
             pos = task.end();
             if done {
                 base = Kind::Done;
@@ -258,6 +259,19 @@ mod tests {
     }
 
     #[test]
+    fn spans_cover_every_kind_of_line() {
+        for line in ["  - nested", "- [ ] task", "\t- [x] done", "1. one", "> quote", "# h", "---", "plain"] {
+            let spans = highlight(line, BlockState::Plain, &mut |_| true);
+            let mut at = 0;
+            for &(a, b, _) in &spans {
+                assert_eq!(a, at, "{line:?}: {spans:?}");
+                at = b;
+            }
+            assert_eq!(at, line.len(), "{line:?}: {spans:?}");
+        }
+    }
+
+    #[test]
     fn link_styles_follow_resolution() {
         assert!(styles("[[Gone]]", false).contains(&("Gone", Kind::Unresolved)));
         assert!(styles("[[Here]]", true).contains(&("Here", Kind::Link)));
@@ -306,8 +320,8 @@ mod tests {
     #[test]
     fn task_and_list_markers() {
         assert_eq!(
-            styles("- [x] done", true)[..3],
-            [("- ", Kind::Bullet), ("[x]", Kind::TaskDone), ("done", Kind::Done)]
+            styles("- [x] done", true)[..4],
+            [("- ", Kind::Bullet), ("[x]", Kind::TaskDone), (" ", Kind::Text), ("done", Kind::Done)]
         );
     }
 
