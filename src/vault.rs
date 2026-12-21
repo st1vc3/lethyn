@@ -73,11 +73,17 @@ fn without(text: &str, ranges: &[(usize, usize)]) -> String {
 }
 
 /// Link targets in order of appearance, ignoring code blocks and inline code.
+/// A `[[link]]`'s note, from the text before its `#`, `^` or `|`. In a table the alias's pipe is
+/// written `\|` (Obsidian's way, so the cell doesn't split): the backslash is not part of the name.
+pub fn link_name(raw: &str) -> &str {
+    raw.trim().trim_end_matches('\\').trim_end()
+}
+
 pub fn link_targets(text: &str) -> Vec<String> {
     let text = without(text, &fences(text));
     let text = INLINE_CODE.replace_all(&text, "");
     let mut found: Vec<(usize, String)> =
-        WIKILINK.captures_iter(&text).map(|c| (c.get(0).unwrap().start(), c[1].trim().to_string())).collect();
+        WIKILINK.captures_iter(&text).map(|c| (c.get(0).unwrap().start(), link_name(&c[1]).to_string())).collect();
     for c in MDLINK.captures_iter(&text) {
         if !c[1].contains("://") {
             let path = unquote(&c[1]);
@@ -190,7 +196,7 @@ fn rewrite_links(text: &str, old: &NameIndex, moved: &HashMap<String, String>, v
     for c in WIKILINK.captures_iter(text) {
         let g = c.get(1).unwrap();
         let raw = g.as_str();
-        let target = raw.trim();
+        let target = link_name(raw);
         if target.is_empty() || in_code(g.start()) {
             continue;
         }
@@ -746,6 +752,15 @@ mod tests {
             std::fs::write(p, text).unwrap();
         }
         Vault::new(dir)
+    }
+
+    #[test]
+    fn a_table_s_escaped_alias_pipe_is_not_part_of_the_name() {
+        assert_eq!(link_targets("| [[Movies\\|the films]] | [[Books \\| reading]] |"), ["Movies", "Books"]);
+        let d = tempfile::tempdir().unwrap();
+        let mut v = make(d.path(), &[("Movies", ""), ("Home", "| [[Movies\\|films]] |\n|---|")]);
+        v.rename_note("Movies", "Films").unwrap();
+        assert_eq!(std::fs::read_to_string(d.path().join("Home.md")).unwrap(), "| [[Films\\|films]] |\n|---|");
     }
 
     #[test]

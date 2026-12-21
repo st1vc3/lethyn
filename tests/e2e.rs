@@ -313,6 +313,23 @@ fn a_link_to_a_heading_jumps_to_it() {
     k.wait_for("autosave", 4.0, |_| read(&other).contains("## Back?"));
 }
 
+#[test]
+fn a_footnote_jumps_to_where_it_is_written_and_back() {
+    let c = ctx();
+    let home = c.vault.join("Home.md");
+    std::fs::write(&home, format!("# Home\n\nA claim.[^1]\n{}[^1]: The source.\n", "line\n".repeat(60))).unwrap();
+    let mut k = c.run();
+    k.wait_text("A claim.[^1]", 5.0);
+    k.key(&["end", "left", "ctrl+enter"]);
+    k.wait_text("[^1]: The source.", 3.0);
+    k.type_text("!"); // the cursor is at the start of the footnote's text
+    k.wait_for("autosave", 4.0, |_| read(&home).contains("[^1]: !The source."));
+    k.key(&["home", "ctrl+enter"]); // and back to where it is referred to
+    k.wait_text("A claim.[^1]", 3.0);
+    k.type_text("?");
+    k.wait_for("autosave", 4.0, |_| read(&home).contains("A claim.?[^1]"));
+}
+
 fn idea_in_tree(k: &FakeKitty) -> bool {
     k.lines()[23..].iter().any(|l| l.chars().take(60).collect::<String>().contains("Idea"))
 }

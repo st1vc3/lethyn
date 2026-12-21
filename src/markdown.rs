@@ -3,18 +3,22 @@
 //! Block state that spans lines (fenced code, front matter) comes from `line_states`, so a
 //! visible line can be highlighted without looking at the rest of the document.
 
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 use fancy_regex::Regex as FancyRegex;
 use regex::Regex;
 
-use crate::vault::unquote;
+use crate::editor::text_width;
+use crate::vault::{link_name, unquote};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BlockState {
     Plain,
     Code,
     FrontMatter,
+    /// a row of a table: a header, its `|---|` line, and the rows under them
+    Table,
 }
 
 /// What a span of a line is, for styling.
@@ -53,6 +57,13 @@ pub enum Kind {
     Fence,
     FrontMatter,
     Hr,
+    /// a footnote reference, `[^1]`
+    Footnote,
+    /// the label that starts a footnote, `[^1]: `
+    FootnoteDef,
+    /// a table's pipes, the space around its cells, and its `|---|` line
+    TableMark,
+    TableHead,
 }
 
 /// start, end (byte offsets), kind
@@ -62,6 +73,177 @@ static FENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(```|~~~)").un
 static HEADING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(#{1,6})(\s+)").unwrap());
 static QUOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\s*>+\s?)").unwrap());
 static LIST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\s*)([-*+]|\d+[.)])(\s+)(\[([ xX])\](\s|$))?").unwrap());
+
+/// The label that starts a footnote: `[^1]: `.
+static FOOTNOTE_DEF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\[\^([^\]\s]+)\]:[ \t]?").unwrap());
+
+/// How a footnote's label shows: a number as superscript (¹²), anything else in brackets.
+fn footnote_label(id: &str) -> String {
+    const SUP: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
+    if id.bytes().all(|b| b.is_ascii_digit()) {
+        id.bytes().map(|b| SUP[(b - b'0') as usize]).collect()
+    } else {
+        format!("[{id}]")
+    }
+}
+
+/// The footnote under byte column `col`: its id, and whether this is where it is written out
+/// (`[^1]: ...`) rather than a reference to it.
+pub fn footnote_at(line: &str, col: usize) -> Option<(String, bool)> {
+    if let Some(c) = FOOTNOTE_DEF.captures(line)
+        && col <= c.get(0).unwrap().end()
+    {
+        return Some((c[1].to_string(), true));
+    }
+    let mut search = 0;
+    while search <= line.len() {
+        let Ok(Some(m)) = INLINE.captures_from_pos(line, search) else { break };
+        let whole = m.get(0).unwrap();
+        if whole.start() > col {
+            break;
+        }
+        if col <= whole.end()
+            && let Some(id) = m.name("fnid")
+        {
+            return Some((id.as_str().to_string(), false));
+        }
+        search = whole.end().max(whole.start() + 1);
+    }
+    None
+}
+
+/// Where footnote `id` is written out (`def`: its `[^id]: ` line), or first referred to.
+pub fn find_footnote(lines: &[String], id: &str, def: bool) -> Option<(usize, usize)> {
+    let reference = format!("[^{id}]");
+    lines.iter().enumerate().find_map(|(i, line)| {
+        let is_def = FOOTNOTE_DEF.captures(line).is_some_and(|c| &c[1] == id);
+        match (def, is_def) {
+            (true, true) => Some((i, FOOTNOTE_DEF.find(line).unwrap().end())),
+            (false, false) => line.find(&reference).map(|c| (i, c)),
+            _ => None,
+        }
+    })
+}
+
+static DELIMITER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$").unwrap());
+
+/// A table's `|---|:--:|` line.
+fn is_delimiter(line: &str) -> bool {
+    line.contains('|') && DELIMITER.is_match(line)
+}
+
+/// The cells of a table row: each one's content, without the space around it. A pipe that is
+/// escaped or in a code span is text; the pipes at the start and end are optional.
+pub fn row_cells(line: &str) -> Vec<(usize, usize)> {
+    let pipes = |code: bool| {
+        let (b, mut out, mut i, mut open) = (line.as_bytes(), vec![], 0, 0);
+        while i < b.len() {
+            match b[i] {
+                b'\\' => i += 1,
+                b'`' if code => {
+                    let run = b[i..].iter().take_while(|&&c| c == b'`').count();
+                    open = if open == 0 {
+                        run
+                    } else if open == run {
+                        0
+                    } else {
+                        open
+                    };
+                    i += run - 1;
+                }
+                b'|' if open == 0 => out.push(i),
+                _ => {}
+            }
+            i += 1;
+        }
+        (out, open == 0)
+    };
+    // an unclosed backtick is text, as in CommonMark
+    let pipes = match pipes(true) {
+        (p, true) => p,
+        _ => pipes(false).0,
+    };
+    let (lead, trail) = (line.trim_start().starts_with('|'), line.trim_end().ends_with('|'));
+    let mut bounds = vec![];
+    let mut prev = if lead { pipes[0] + 1 } else { 0 };
+    for &p in &pipes[lead as usize..] {
+        bounds.push((prev, p));
+        prev = p + 1;
+    }
+    if !trail || pipes.len() <= lead as usize {
+        bounds.push((prev, line.len()));
+    }
+    bounds
+        .into_iter()
+        .map(|(a, b)| {
+            let cell = &line[a..b];
+            let start = a + (cell.len() - cell.trim_start().len());
+            (start, (a + cell.trim_end().len()).max(start))
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// A table's columns: their widths as rendered (in cells) and alignments.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Table {
+    pub widths: Vec<usize>,
+    pub aligns: Vec<Align>,
+}
+
+/// A line of a table: the table, and which row it is (0: the header, 1: the `|---|` line).
+#[derive(Clone, Debug)]
+pub struct TableRow {
+    pub table: Rc<Table>,
+    pub row: usize,
+}
+
+/// The table each line belongs to, if any (from `line_states`).
+pub fn tables(lines: &[String], states: &[BlockState]) -> Vec<Option<TableRow>> {
+    let mut out = vec![None; lines.len()];
+    let mut i = 0;
+    while i < lines.len() {
+        if states[i] != BlockState::Table {
+            i += 1;
+            continue;
+        }
+        let end = (i..lines.len()).find(|&j| states[j] != BlockState::Table).unwrap_or(lines.len());
+        let delim = &lines[i + 1];
+        let aligns: Vec<Align> = row_cells(delim)
+            .into_iter()
+            .map(|(a, b)| match (delim[a..b].starts_with(':'), delim[a..b].ends_with(':')) {
+                (true, true) => Align::Center,
+                (false, true) => Align::Right,
+                _ => Align::Left,
+            })
+            .collect();
+        let mut widths = vec![1; aligns.len()];
+        for line in lines[i..end].iter().enumerate().filter(|&(r, _)| r != 1).map(|(_, l)| l) {
+            for (k, cell) in row_cells(line).into_iter().enumerate() {
+                let w = text_width(
+                    &View::cell(line, cell, &inline(&line[..cell.1], cell.0, Kind::Text, &mut |_| true), false).text,
+                );
+                match widths.get_mut(k) {
+                    Some(have) => *have = (*have).max(w),
+                    None => widths.push(w.max(1)),
+                }
+            }
+        }
+        let table = Rc::new(Table { widths, aligns });
+        for (r, slot) in out[i..end].iter_mut().enumerate() {
+            *slot = Some(TableRow { table: table.clone(), row: r });
+        }
+        i = end;
+    }
+    out
+}
 
 /// A horizontal rule: three or more of the same `-`, `*` or `_`, maybe spaced out.
 fn is_rule(line: &str) -> bool {
@@ -74,6 +256,7 @@ static INLINE: LazyLock<FancyRegex> = LazyLock::new(|| {
         r"(?P<esc>\\[!-/:-@\[-`{-~])",
         r"|(?P<code>(?<!`)(?P<tick>`+)(?!`).+?(?<!`)(?P=tick)(?!`))",
         r"|(?P<wiki>!?\[\[(?P<target>[^\[\]|#^]*)(?P<rest>[^\[\]]*)\]\])",
+        r"|(?P<footnote>\[\^(?P<fnid>[^\]\s]+)\])",
         r"|(?P<mdlink>!?\[(?P<mdtext>[^\]]*)\]\((?P<url>[^)\s]*)\))",
         r"|(?P<bare>https?://[^\s<>()\[\]]+)",
         r"|(?P<bolditalic>(?P<bim>\*\*\*|___)(?=\S).+?(?<=\S)(?P=bim))",
@@ -116,6 +299,28 @@ pub fn line_states(lines: &[String]) -> Vec<BlockState> {
             out.push(BlockState::Plain);
         }
     }
+    // A table: a row, a `|---|` line with as many cells, and the rows under them.
+    let mut i = 0;
+    while i + 1 < lines.len() {
+        if out[i] == BlockState::Plain
+            && out[i + 1] == BlockState::Plain
+            && lines[i].contains('|')
+            && is_delimiter(&lines[i + 1])
+            && row_cells(&lines[i]).len() == row_cells(&lines[i + 1]).len()
+        {
+            let mut j = i;
+            while j < lines.len()
+                && out[j] == BlockState::Plain
+                && (j < i + 2 || (lines[j].contains('|') && !lines[j].trim().is_empty()))
+            {
+                out[j] = BlockState::Table;
+                j += 1;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
     out
 }
 
@@ -127,6 +332,22 @@ pub fn highlight(line: &str, state: BlockState, resolved: &mut dyn FnMut(&str) -
             let kind = if FENCE.is_match(line) { Kind::Fence } else { Kind::CodeBlock };
             return vec![(0, line.len(), kind)];
         }
+        BlockState::Table if is_delimiter(line) => return vec![(0, line.len(), Kind::TableMark)],
+        BlockState::Table => {
+            let mut spans = vec![];
+            let mut pos = 0;
+            for (a, b) in row_cells(line) {
+                if a > pos {
+                    spans.push((pos, a, Kind::TableMark));
+                }
+                spans.extend(inline(&line[..b], a, Kind::Text, resolved));
+                pos = b.max(pos);
+            }
+            if pos < line.len() {
+                spans.push((pos, line.len(), Kind::TableMark));
+            }
+            return spans;
+        }
         BlockState::Plain => {}
     }
     if is_rule(line) {
@@ -135,7 +356,10 @@ pub fn highlight(line: &str, state: BlockState, resolved: &mut dyn FnMut(&str) -
 
     let mut spans = Vec::new();
     let (mut base, mut pos) = (Kind::Text, 0);
-    if let Some(m) = HEADING.captures(line) {
+    if let Some(m) = FOOTNOTE_DEF.find(line) {
+        spans.push((0, m.end(), Kind::FootnoteDef));
+        pos = m.end();
+    } else if let Some(m) = HEADING.captures(line) {
         base = [Kind::H1, Kind::H2, Kind::H3, Kind::H4, Kind::H5, Kind::H6][m[1].len() - 1];
         let end = m.get(0).unwrap().end();
         spans.push((0, end, Kind::HeadingMark));
@@ -177,7 +401,7 @@ fn inline(line: &str, mut pos: usize, base: Kind, resolved: &mut dyn FnMut(&str)
         }
         if let Some(target) = m.name("target") {
             let opener = if line[s..].starts_with('!') { 3 } else { 2 };
-            let t = target.as_str().trim();
+            let t = link_name(target.as_str());
             let style = if t.is_empty() || resolved(t) { Kind::Link } else { Kind::Unresolved };
             spans.push((s, s + opener, Kind::LinkMark));
             let rest = m.name("rest").unwrap().as_str();
@@ -200,6 +424,8 @@ fn inline(line: &str, mut pos: usize, base: Kind, resolved: &mut dyn FnMut(&str)
                 (url.start(), url.end(), Kind::Url),
                 (url.end(), e, Kind::LinkMark),
             ]);
+        } else if m.name("footnote").is_some() {
+            spans.push((s, e, Kind::Footnote));
         } else if m.name("esc").is_some() {
             spans.extend([(s, s + 1, Kind::MdMark), (s + 1, e, base)]); // the character as itself
         } else if m.name("bolditalic").is_some() {
@@ -234,9 +460,9 @@ pub fn link_at(line: &str, col: usize) -> Option<String> {
         }
         if whole.start() <= col && col <= whole.end() {
             if let Some(t) = m.name("target")
-                && !t.as_str().trim().is_empty()
+                && !link_name(t.as_str()).is_empty()
             {
-                return Some(t.as_str().trim().to_string());
+                return Some(link_name(t.as_str()).to_string());
             }
             if let Some(url) = m.name("url")
                 && url.as_str().ends_with(".md")
@@ -266,7 +492,7 @@ pub fn heading_link_at(line: &str, col: usize) -> Option<(String, String)> {
         {
             let rest = rest.as_str().split('|').next().unwrap_or("");
             let heading = rest.strip_prefix('#').map(str::trim).filter(|h| !h.is_empty())?;
-            return Some((target.as_str().trim().to_string(), heading.to_string()));
+            return Some((link_name(target.as_str()).to_string(), heading.to_string()));
         }
         search = whole.end().max(whole.start() + 1);
     }
@@ -308,10 +534,73 @@ impl View {
         v
     }
 
-    /// Live preview of a line that the cursor is not on.
-    pub fn rendered(line: &str, state: BlockState, spans: &[Span]) -> View {
-        let task = spans.iter().any(|&(_, _, k)| matches!(k, Kind::Task | Kind::TaskDone));
+    /// Live preview of a line that the cursor is not on. A table's line needs its `table`.
+    pub fn rendered(line: &str, state: BlockState, spans: &[Span], table: Option<&TableRow>) -> View {
+        if let (BlockState::Table, Some(t)) = (state, table) {
+            return View::table_row(line, spans, t);
+        }
         let mut v = View::default();
+        v.render(line, state, spans);
+        v
+    }
+
+    /// A table row drawn in its columns: cells padded to their width and alignment, split by
+    /// `│`; the `|---|` line as a rule.
+    fn table_row(line: &str, spans: &[Span], t: &TableRow) -> View {
+        let mut v = View::default();
+        let (widths, aligns) = (&t.table.widths, &t.table.aligns);
+        if t.row == 1 {
+            let rule: Vec<String> = widths.iter().map(|&w| "─".repeat(w)).collect();
+            v.replace((0, line.len()), Kind::TableMark, &rule.join("─┼─"));
+            return v;
+        }
+        let cells = row_cells(line);
+        let (mut pos, mut gap) = (0, String::new());
+        for (k, &(a, b)) in cells.iter().enumerate() {
+            let cell = View::cell(line, (a, b), spans, t.row == 0);
+            let w = widths.get(k).copied().unwrap_or(0);
+            let pad = w.saturating_sub(text_width(&cell.text));
+            let (left, right) = match aligns.get(k).copied().unwrap_or(Align::Left) {
+                Align::Left => (0, pad),
+                Align::Right => (pad, 0),
+                Align::Center => (pad / 2, pad - pad / 2),
+            };
+            let sep = if k == 0 { "" } else { " │ " };
+            v.replace((pos, a), Kind::TableMark, &format!("{gap}{sep}{}", " ".repeat(left)));
+            v.append(cell);
+            (pos, gap) = (b.max(pos), " ".repeat(right));
+        }
+        // the cells a short row leaves out, empty
+        for &w in widths.iter().skip(cells.len()) {
+            gap = format!("{gap} │ {}", " ".repeat(w));
+        }
+        v.replace((pos, line.len()), Kind::TableMark, &gap);
+        v
+    }
+
+    /// One table cell, rendered (in bold for the header).
+    fn cell(line: &str, (a, b): (usize, usize), spans: &[Span], header: bool) -> View {
+        let inside: Vec<Span> = spans
+            .iter()
+            .filter(|&&(s, e, _)| s < b && e > a)
+            .map(|&(s, e, k)| (s.max(a), e.min(b), if header && k == Kind::Text { Kind::TableHead } else { k }))
+            .collect();
+        let mut v = View::default();
+        v.render(line, BlockState::Plain, &inside);
+        v
+    }
+
+    /// `other` (pieces of the same line) after these.
+    fn append(&mut self, other: View) {
+        let at = self.text.len();
+        self.pieces.extend(other.pieces.into_iter().map(|p| Piece { at: p.at + at, ..p }));
+        self.text.push_str(&other.text);
+    }
+
+    /// Markdown rendered: markers hidden, some drawn as what they mean.
+    fn render(&mut self, line: &str, state: BlockState, spans: &[Span]) {
+        let task = spans.iter().any(|&(_, _, k)| matches!(k, Kind::Task | Kind::TaskDone));
+        let v = self;
         for &(s, e, kind) in spans.iter().filter(|(s, e, _)| s < e) {
             let text = &line[s..e];
             match kind {
@@ -334,10 +623,14 @@ impl View {
                     v.show(line, (s + fence, e), kind);
                 }
                 Kind::Hr => v.replace((s, e), kind, "─"),
+                Kind::Footnote => v.replace((s, e), kind, &footnote_label(&text[2..text.len() - 1])),
+                Kind::FootnoteDef => {
+                    let id = &text[2..text.find(']').unwrap()];
+                    v.replace((s, e), kind, &format!("{} ", footnote_label(id)));
+                }
                 _ => v.show(line, (s, e), kind),
             }
         }
-        v
     }
 
     fn show(&mut self, line: &str, src: (usize, usize), kind: Kind) {
@@ -477,7 +770,7 @@ mod tests {
     }
 
     fn rendered(line: &str, state: BlockState) -> View {
-        View::rendered(line, state, &highlight(line, state, &mut |_| true))
+        View::rendered(line, state, &highlight(line, state, &mut |_| true), None)
     }
 
     #[test]
@@ -533,6 +826,76 @@ mod tests {
         assert_eq!(styles("``a`b``", true), [("``a`b``", Kind::Code)]);
         assert!(!styles("`` `", true).iter().any(|(_, k)| *k == Kind::Code));
         assert!(styles("[[Note#Head]]", true).contains(&("#", Kind::LinkHash)));
+    }
+
+    /// The lines of a note as rendered, tables laid out.
+    fn rendered_note(text: &str) -> Vec<String> {
+        let lines: Vec<String> = text.lines().map(String::from).collect();
+        let states = line_states(&lines);
+        let tables = tables(&lines, &states);
+        (0..lines.len())
+            .map(|i| {
+                let spans = highlight(&lines[i], states[i], &mut |_| true);
+                View::rendered(&lines[i], states[i], &spans, tables[i].as_ref()).text
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tables_line_up_their_columns() {
+        let text = "| Left | Centre | Right |\n|:-----|:------:|------:|\n| a | **b** | 1 |\n| [[Movies]] | `code` | 22 |\n| ☐ | 日本 |\nafter";
+        assert_eq!(
+            rendered_note(text),
+            [
+                "Left   │ Centre │ Right",
+                "───────┼────────┼──────",
+                "a      │   b    │     1",
+                "Movies │  code  │    22",
+                "☐      │  日本  │      ",
+                "after",
+            ]
+        );
+        // without the outer pipes, and with an escaped pipe and one in code
+        let text = "a | b\n--|--\n\\| | `x|y`";
+        assert_eq!(rendered_note(text), ["a │ b  ", "──┼────", "| │ x|y"]);
+        // a link's alias in a table escapes its pipe
+        assert_eq!(rendered_note("a | b\n--|--\n[[Movies\\|films]] | 1")[2], "films │ 1");
+        assert_eq!(link_at("[[Movies\\|films]]", 3).as_deref(), Some("Movies"));
+        let lines: Vec<String> = ["a | b", "--|--", "1 | 2", "", "no | table"].map(String::from).into();
+        use BlockState::*;
+        assert_eq!(line_states(&lines), [Table, Table, Table, Plain, Plain]);
+        // a | in prose, or a delimiter with another number of cells, is no table
+        let lines: Vec<String> = ["a | b", "---", "x | y", "--|--|--"].map(String::from).into();
+        assert_eq!(line_states(&lines), [Plain, Plain, Plain, Plain]);
+    }
+
+    #[test]
+    fn table_cells_map_to_the_source() {
+        let text = "| Left | Right |\n|---|---:|\n| **bold** | 12 |";
+        let lines: Vec<String> = text.lines().map(String::from).collect();
+        let states = line_states(&lines);
+        let tables = tables(&lines, &states);
+        let line = &lines[2];
+        let v = View::rendered(line, states[2], &highlight(line, states[2], &mut |_| true), tables[2].as_ref());
+        assert_eq!(v.text, "bold │    12");
+        assert_eq!(v.to_source(v.text.find("old").unwrap(), line.len()), line.find("old").unwrap());
+        assert_eq!(v.to_source(v.text.find("12").unwrap(), line.len()), line.find("12").unwrap());
+        assert_eq!(highlight(line, states[2], &mut |_| true)[..2], [(0, 2, Kind::TableMark), (2, 4, Kind::MdMark)]);
+    }
+
+    #[test]
+    fn footnotes() {
+        assert_eq!(styles("text[^1] more", true)[1], ("[^1]", Kind::Footnote));
+        assert_eq!(styles("[^note]: what", true), [("[^note]: ", Kind::FootnoteDef), ("what", Kind::Text)]);
+        assert_eq!(rendered("Text[^12] and[^n] [link](x)", BlockState::Plain).text, "Text¹² and[n] link");
+        assert_eq!(rendered("[^1]: A footnote with **bold**.", BlockState::Plain).text, "¹ A footnote with bold.");
+        assert_eq!(footnote_at("see[^1] and", 4), Some(("1".into(), false)));
+        assert_eq!(footnote_at("[^1]: there", 2), Some(("1".into(), true)));
+        assert_eq!(footnote_at("see[^1] and", 9), None);
+        let lines: Vec<String> = ["a[^1]", "b", "[^1]: one", "[^2]: two"].map(String::from).into();
+        assert_eq!(find_footnote(&lines, "1", true), Some((2, 6)));
+        assert_eq!(find_footnote(&lines, "1", false), Some((0, 1)));
+        assert_eq!((find_footnote(&lines, "2", false), find_footnote(&lines, "3", true)), (None, None));
     }
 
     #[test]

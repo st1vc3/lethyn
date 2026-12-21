@@ -44,6 +44,7 @@ A line that is long enough to wrap, so you can see how wrapped rows keep their s
 - A Markdown link to a note: [the journal](Journal.md)
 - An embed: ![[Projects]]
 - A web page: [lethyn on GitHub](https://github.com/st1vc3/lethyn), and a bare one: https://obsidian.md
+- A footnote,[^1] written out at the end of the note: ctrl+enter on it jumps there, and back
 
 ## Lists and tasks
 
@@ -118,13 +119,11 @@ ___
 
 These show as typed, in every view, for now:
 
-- Tables (above)
 - Callouts: `> [!note]` is drawn as a quote
 - Radio buttons are not Markdown; this is how people write them:
   - ( ) Option one
   - (x) Option two
   - ( ) Option three
-- Footnotes[^1]
 - Images: ![a picture](picture.png)
 - HTML: <kbd>ctrl</kbd>+<kbd>p</kbd>, <mark>marked</mark>
 - Maths: $e^{i\pi} + 1 = 0$

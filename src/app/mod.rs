@@ -21,7 +21,7 @@ use crate::files::FileTree;
 use crate::graph::GraphView;
 use crate::graph::is_unresolved;
 use crate::kitty::KittyCanvas;
-use crate::markdown::heading_link_at;
+use crate::markdown::{find_footnote, footnote_at, heading_link_at};
 use crate::pane::{EditorPane, PromptKind};
 use crate::screen::{Style, Surface};
 use crate::theme::Theme;
@@ -310,6 +310,15 @@ impl App {
     /// one it names (opened, or created, first).
     pub fn follow_at_cursor(&mut self) {
         let (r, c) = self.pane.doc.cur;
+        // a footnote: from where it is referred to, to where it is written out, and back
+        if let Some((id, def)) = footnote_at(&self.pane.doc.lines[r], c) {
+            match find_footnote(&self.pane.doc.lines, &id, !def) {
+                Some(p) => self.pane.go_to(p),
+                None if def => self.pane.flash(&format!("Nothing refers to footnote {id}")),
+                None => self.pane.flash(&format!("Footnote {id} is not written out")),
+            }
+            return;
+        }
         if let Some((note, heading)) = heading_link_at(&self.pane.doc.lines[r], c) {
             if !note.is_empty() {
                 self.follow(Some(note));

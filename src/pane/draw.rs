@@ -51,6 +51,10 @@ pub(super) fn styles(t: &Theme) -> HashMap<Kind, Style> {
         (Kind::Fence, s.fg(t.muted).bg(code_bg)),
         (Kind::FrontMatter, s.fg(t.muted)),
         (Kind::Hr, s.fg(t.faint)),
+        (Kind::Footnote, s.fg(t.link)),
+        (Kind::FootnoteDef, s.fg(t.muted)),
+        (Kind::TableMark, s.fg(t.faint)),
+        (Kind::TableHead, s.bold(true)),
     ])
 }
 

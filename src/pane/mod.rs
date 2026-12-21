@@ -12,7 +12,7 @@ use crate::clock;
 use crate::config::ViewMode;
 use crate::editor::{Document, EditKind, Pos, col_at_x, prev_boundary, row_of, text_width, wrap};
 use crate::kitty::{Event, Mouse};
-use crate::markdown::{BlockState, Kind, View, heading_text, highlight, line_states, link_at};
+use crate::markdown::{BlockState, Kind, TableRow, View, heading_text, highlight, line_states, link_at, tables};
 use crate::screen::Style;
 use crate::theme::Theme;
 use crate::vault::Vault;
@@ -105,8 +105,8 @@ pub struct EditorPane {
     pub cursor_xy: Option<(i32, i32)>,
     /// how Markdown is shown
     pub view: ViewMode,
-    /// per-line block state cache: (document id, version, states)
-    states: RefCell<(u64, u64, Vec<BlockState>)>,
+    /// per-line block state cache: (document id, version, states, tables)
+    states: RefCell<Blocks>,
     /// word count cache: (document id, version, words); a big note is not recounted every frame
     words: Cell<(u64, u64, usize)>,
     doc_id: u64,
@@ -117,6 +117,9 @@ pub struct EditorPane {
 }
 
 static LIST_ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*([-*+]|\d+[.)])\s").unwrap());
+
+/// Block state cache: (document id, version, each line's state, each line's table).
+type Blocks = (u64, u64, Vec<BlockState>, Vec<Option<TableRow>>);
 
 const NO_CLICK: (f64, (i32, i32), Pos) = (0.0, (-1, -1), (0, 0));
 
@@ -156,7 +159,7 @@ impl EditorPane {
             picker_rect: (0, 0, 0),
             cursor_xy: None,
             view,
-            states: RefCell::new((u64::MAX, 0, vec![])),
+            states: RefCell::new((u64::MAX, 0, vec![], vec![])),
             words: Cell::new((u64::MAX, 0, 0)),
             doc_id: 0,
             dragging: false,
@@ -193,6 +196,15 @@ impl EditorPane {
     /// The terminal cursor shape: a block in vim's normal mode, a blinking bar when typing.
     pub fn cursor_shape(&self) -> u8 {
         if self.vim.as_ref().is_some_and(|v| v.mode != Mode::Insert && v.cmdline.is_none()) { 2 } else { 5 }
+    }
+
+    /// Put the cursor at `p` and scroll it into view.
+    pub fn go_to(&mut self, p: Pos) {
+        self.doc.move_to(p, false);
+        if let Some(v) = self.vim.as_mut() {
+            v.settle(&mut self.doc);
+        }
+        self.follow = true;
     }
 
     /// Put the cursor on the heading with this text (ignoring case), at the top of the pane.
@@ -302,19 +314,37 @@ impl EditorPane {
     }
 
     /// The block state (code, front matter...) of line `li`.
-    fn state(&self, li: usize) -> BlockState {
-        let mut states = self.states.borrow_mut();
+    /// The block states (code, front matter, tables...) and tables of the lines, up to date.
+    fn blocks(&self) -> std::cell::RefMut<'_, Blocks> {
+        let mut b = self.states.borrow_mut();
         // Keyed by the document too: every newly opened note starts again at version 0.
-        if (states.0, states.1) != (self.doc_id, self.doc.version) {
-            *states = (self.doc_id, self.doc.version, line_states(&self.doc.lines));
+        if (b.0, b.1) != (self.doc_id, self.doc.version) {
+            let states = line_states(&self.doc.lines);
+            let tables = tables(&self.doc.lines, &states);
+            *b = (self.doc_id, self.doc.version, states, tables);
         }
-        states.2[li]
+        b
+    }
+
+    /// The block state (code, front matter, table...) of line `li`.
+    fn state(&self, li: usize) -> BlockState {
+        self.blocks().2[li]
+    }
+
+    /// The table line `li` is in, if any.
+    fn table(&self, li: usize) -> Option<TableRow> {
+        self.blocks().3[li].clone()
     }
 
     /// Whether line `li` shows its source: always in the raw view, in live preview only the
-    /// line being edited.
+    /// line being edited, or the whole table it is in (so its columns don't jump while typing).
     fn revealed(&self, li: usize) -> bool {
-        self.view != ViewMode::Live || (self.focused && li == self.doc.cur.0)
+        let cur = self.doc.cur.0;
+        let same_table = || match (self.table(li), self.table(cur)) {
+            (Some(a), Some(b)) => Rc::ptr_eq(&a.table, &b.table),
+            _ => false,
+        };
+        self.view != ViewMode::Live || (self.focused && (li == cur || same_table()))
     }
 
     /// Line `li` as it is shown: in the text, or on the rendered side (`rendered`) where every
@@ -322,7 +352,11 @@ impl EditorPane {
     fn view_with(&self, li: usize, rendered: bool, resolved: &mut dyn FnMut(&str) -> bool) -> View {
         let (line, state) = (&self.doc.lines[li], self.state(li));
         let spans = highlight(line, state, resolved);
-        if rendered || !self.revealed(li) { View::rendered(line, state, &spans) } else { View::source(line, &spans) }
+        if rendered || !self.revealed(li) {
+            View::rendered(line, state, &spans, self.table(li).as_ref())
+        } else {
+            View::source(line, &spans)
+        }
     }
 
     /// Line `li` as it is shown, for layout.
@@ -851,6 +885,18 @@ mod tests {
         assert!(p.jump_to_heading("far away"));
         assert_eq!((p.doc.cur, p.top), ((41, 11), (41, 0)));
         assert!(!p.jump_to_heading("Nowhere"));
+    }
+
+    #[test]
+    fn live_preview_shows_a_table_as_typed_while_the_cursor_is_in_it() {
+        let (_d, v) = vault();
+        let mut p = pane(&v, "x\n| a | b |\n|---|--:|\n| **c** | 1 |", (0, 0));
+        p.view = ViewMode::Live;
+        let s = draw(&mut p, &v);
+        assert_eq!([s.row_text(3).trim(), s.row_text(4).trim(), s.row_text(5).trim()], ["a │ b", "──┼──", "c │ 1"]);
+        p.doc.move_to((3, 0), false); // on one row: the whole table shows its source
+        let s = draw(&mut p, &v);
+        assert_eq!([s.row_text(3).trim(), s.row_text(5).trim()], ["| a | b |", "| **c** | 1 |"]);
     }
 
     #[test]
