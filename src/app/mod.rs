@@ -1283,16 +1283,22 @@ mod tests {
         assert_eq!(app.graph.keys, ["Home", "?missing"]); // the oldest note, and its unresolved link
         let mut canvas = KittyCanvas::new(crate::kitty::Transport::Direct);
         let (mut most, mut settled_at) = (0, None);
-        let deadline = clock::now() + 20.0;
-        while app.recorder.is_some() && clock::now() < deadline {
+        // Frames are few and steps don't wait: how fast the machine is mustn't matter.
+        let deadline = clock::now() + 60.0;
+        for step in 0.. {
+            if app.recorder.is_none() || clock::now() > deadline {
+                break;
+            }
             app.graph.update(1.0 / 60.0);
-            app.graph_frame(&mut canvas);
+            if step % 10 == 0 {
+                app.graph_frame(&mut canvas);
+            }
             app.tick();
             most = most.max(app.graph.n());
             if app.timelapse.is_none() && !app.graph.sim.active() {
                 settled_at.get_or_insert(clock::now());
             }
-            std::thread::sleep(std::time::Duration::from_millis(16));
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         // every note and the unresolved link came in, and it ran on a beat after settling
         assert_eq!((most, app.graph.n(), app.graph.calm), (3, 3, false));
