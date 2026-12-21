@@ -1,13 +1,16 @@
 //! tiny-skia renderer: draws a Frame of graph primitives into an RGBA buffer, ready for Kitty.
 //!
 //! tiny-skia has no text and no blur, so this file adds both: glyph outlines from the system
-//! fonts (shaped with rustybuzz, with fallback fonts for scripts the main font lacks), and a
-//! box-blurred mask for glows.
+//! fonts (shaped with rustybuzz, with fallback fonts for scripts the main font lacks, and colour
+//! bitmaps from the system's emoji font), and a box-blurred mask for glows.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-use tiny_skia::{Color, FillRule, LineCap, Mask, Paint, Path, PathBuilder, Pixmap, Stroke, StrokeDash, Transform};
+use tiny_skia::{
+    Color, FillRule, FilterQuality, LineCap, Mask, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Stroke, StrokeDash,
+    Transform,
+};
 
 use crate::raster::Coverage;
 use crate::theme::{Rgb, Theme};
@@ -77,6 +80,8 @@ struct Face {
 /// The UI font and fallbacks for characters it lacks, loaded once per process.
 struct Fonts {
     faces: Vec<Face>,
+    /// the colour emoji font, last in `faces`
+    emoji: Option<usize>,
 }
 
 const FAMILIES: &[&str] = &["Inter", "Helvetica Neue", "Arial", "DejaVu Sans", "Noto Sans"];
@@ -93,31 +98,67 @@ const FALLBACKS: &[&str] = &[
     "Noto Sans Symbols2",
     "DejaVu Sans",
 ];
+const EMOJI: &[&str] = &["Apple Color Emoji", "Noto Color Emoji"];
+
+fn load_face(db: &mut fontdb::Database, family: &str) -> Option<Face> {
+    let id = db.query(&fontdb::Query { families: &[fontdb::Family::Name(family)], ..Default::default() })?;
+    // Font files are mapped, not read: the emoji font alone is ~200 MB, and only the glyphs drawn
+    // are ever paged in. Safety: system font files are not modified while we run.
+    let (data, index) = unsafe { db.make_shared_face_data(id) }?;
+    // Fonts live for the whole process; leaking keeps the shaping faces borrow-free.
+    let data: &'static [u8] = (*Box::leak(Box::new(data))).as_ref().as_ref();
+    let face = rustybuzz::Face::from_slice(data, index)?;
+    let upem = face.units_per_em() as f32;
+    Some(Face { face, upem })
+}
 
 fn fonts() -> &'static Fonts {
     static FONTS: OnceLock<Fonts> = OnceLock::new();
     FONTS.get_or_init(|| {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
-        let load = |family: &str| -> Option<Face> {
-            let id = db.query(&fontdb::Query { families: &[fontdb::Family::Name(family)], ..Default::default() })?;
-            let (data, index) = db.with_face_data(id, |data, index| (data.to_vec(), index))?;
-            // Fonts live for the whole process; leaking keeps the shaping faces borrow-free.
-            let data: &'static [u8] = Box::leak(data.into_boxed_slice());
-            let face = rustybuzz::Face::from_slice(data, index)?;
-            let upem = face.units_per_em() as f32;
-            Some(Face { face, upem })
-        };
-        let mut faces: Vec<Face> = FAMILIES.iter().find_map(|f| load(f)).into_iter().collect();
+        let mut faces: Vec<Face> = FAMILIES.iter().find_map(|f| load_face(&mut db, f)).into_iter().collect();
         if faces.is_empty() {
             // Any sans-serif the system has.
             let id = db.query(&fontdb::Query { families: &[fontdb::Family::SansSerif], ..Default::default() });
             let name = id.and_then(|id| db.face(id)).and_then(|f| f.families.first().map(|(n, _)| n.clone()));
-            faces.extend(name.and_then(|n| load(&n)));
+            faces.extend(name.and_then(|n| load_face(&mut db, &n)));
         }
-        faces.extend(FALLBACKS.iter().filter_map(|f| load(f)));
-        Fonts { faces }
+        faces.extend(FALLBACKS.iter().filter_map(|f| load_face(&mut db, f)));
+        let emoji = EMOJI.iter().find_map(|f| load_face(&mut db, f)).map(|f| {
+            faces.push(f);
+            faces.len() - 1
+        });
+        Fonts { faces, emoji }
     })
+}
+
+/// Characters shown as emoji by default (Unicode's Emoji_Presentation), or any character asked to
+/// be one with U+FE0F. Text-style symbols (→, ★, ☺) stay with the text fonts.
+fn emoji_presentation(c: char, next: Option<char>) -> bool {
+    if next == Some('\u{FE0F}') {
+        return true;
+    }
+    matches!(c as u32,
+        0x1F004 | 0x1F0CF | 0x1F18E | 0x1F191..=0x1F19A | 0x1F1E6..=0x1F1FF | 0x1F201 | 0x1F21A | 0x1F22F
+        | 0x1F232..=0x1F236 | 0x1F238..=0x1F23A | 0x1F250..=0x1F251 | 0x1F300..=0x1F320 | 0x1F32D..=0x1F335
+        | 0x1F337..=0x1F37C | 0x1F37E..=0x1F393 | 0x1F3A0..=0x1F3CA | 0x1F3CF..=0x1F3D3 | 0x1F3E0..=0x1F3F0
+        | 0x1F3F4 | 0x1F3F8..=0x1F43E | 0x1F440 | 0x1F442..=0x1F4FC | 0x1F4FF..=0x1F53D | 0x1F54B..=0x1F54E
+        | 0x1F550..=0x1F567 | 0x1F57A | 0x1F595..=0x1F596 | 0x1F5A4 | 0x1F5FB..=0x1F64F | 0x1F680..=0x1F6C5
+        | 0x1F6CC | 0x1F6D0..=0x1F6D2 | 0x1F6D5..=0x1F6D7 | 0x1F6DC..=0x1F6DF | 0x1F6EB..=0x1F6EC
+        | 0x1F6F4..=0x1F6FC | 0x1F7E0..=0x1F7EB | 0x1F7F0 | 0x1F90C..=0x1F93A | 0x1F93C..=0x1F945
+        | 0x1F947..=0x1F9FF | 0x1FA70..=0x1FAFF
+        | 0x231A..=0x231B | 0x23E9..=0x23EC | 0x23F0 | 0x23F3 | 0x25FD..=0x25FE | 0x2614..=0x2615
+        | 0x2648..=0x2653 | 0x267F | 0x2693 | 0x26A1 | 0x26AA..=0x26AB | 0x26BD..=0x26BE | 0x26C4..=0x26C5
+        | 0x26CE | 0x26D4 | 0x26EA | 0x26F2..=0x26F3 | 0x26F5 | 0x26FA | 0x26FD | 0x2705 | 0x270A..=0x270B
+        | 0x2728 | 0x274C | 0x274E | 0x2753..=0x2755 | 0x2757 | 0x2795..=0x2797 | 0x27B0 | 0x27BF
+        | 0x2B1B..=0x2B1C | 0x2B50 | 0x2B55)
+}
+
+/// Characters that belong to the emoji before them: joiner, variation selector, skin tones,
+/// keycap, flag tags.
+fn emoji_continues(c: char) -> bool {
+    matches!(c as u32, 0x200D | 0xFE0F | 0x20E3 | 0x1F3FB..=0x1F3FF | 0xE0020..=0xE007F)
 }
 
 /// Start loading the fonts in the background (a system font scan takes a moment).
@@ -140,15 +181,26 @@ fn shape(text: &str) -> Layout {
     if faces.is_empty() {
         return Layout { glyphs, advance: 0.0 };
     }
-    // Runs of characters that the same face covers (the first face that has the glyph).
-    let face_for = |c: char| {
+    let emoji = fonts().emoji;
+    // Runs of characters that the same face covers: the emoji font for emoji, else the first
+    // face that has the glyph.
+    let face_for = |c: char, next: Option<char>| {
+        if let Some(e) = emoji.filter(|&e| emoji_presentation(c, next) && faces[e].face.glyph_index(c).is_some()) {
+            return e;
+        }
         faces.iter().position(|f| f.face.glyph_index(c).is_some() || c.is_whitespace() || c.is_control()).unwrap_or(0)
     };
     let mut runs: Vec<(usize, String)> = vec![];
-    for c in text.chars() {
-        let f = face_for(c);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let f = face_for(c, chars.peek().copied());
         match runs.last_mut() {
-            Some((g, s)) if *g == f || c.is_whitespace() => s.push(c),
+            // Spaces join the run before them, except an emoji's: the emoji font's space is wide.
+            Some((g, s))
+                if *g == f || (c.is_whitespace() && Some(*g) != emoji) || (Some(*g) == emoji && emoji_continues(c)) =>
+            {
+                s.push(c)
+            }
             _ => runs.push((f, c.to_string())),
         }
     }
@@ -290,9 +342,40 @@ fn blend_mask(pm: &mut Pixmap, mask: &[u8], w: usize, h: usize, x0: i32, y0: i32
     }
 }
 
+/// A PNG (an emoji bitmap) as a premultiplied pixmap.
+fn decode_png(data: &[u8]) -> Option<Pixmap> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let rgba: Vec<u8> = match info.color_type {
+        png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
+        png::ColorType::Rgb => buf[..info.buffer_size()].chunks(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+        png::ColorType::GrayscaleAlpha => {
+            buf[..info.buffer_size()].chunks(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect()
+        }
+        png::ColorType::Grayscale => buf[..info.buffer_size()].iter().flat_map(|&g| [g, g, g, 255]).collect(),
+        png::ColorType::Indexed => return None, // expanded above
+    };
+    let mut pm = Pixmap::new(info.width, info.height)?;
+    for (dst, src) in pm.pixels_mut().iter_mut().zip(rgba.chunks(4)) {
+        *dst = tiny_skia::ColorU8::from_rgba(src[0], src[1], src[2], src[3]).premultiply();
+    }
+    Some(pm)
+}
+
 /// A rasterised glyph: coverage, and where its top-left sits relative to the pen position.
 struct GlyphMask {
     mask: Mask,
+    left: i32,
+    top: i32,
+}
+
+/// A colour (emoji) glyph scaled to a text size: premultiplied pixels, and where its top-left
+/// sits relative to the pen position.
+struct ColorGlyph {
+    pixmap: Pixmap,
     left: i32,
     top: i32,
 }
@@ -312,6 +395,8 @@ pub struct Renderer {
     outlines: HashMap<(usize, u16), Option<Path>>,
     /// (face, glyph, size in quarter pixels, subpixel offset) -> mask
     masks: HashMap<(usize, u16, u32, u8), Option<GlyphMask>>,
+    /// (glyph, size in quarter pixels) -> emoji bitmap
+    color_glyphs: HashMap<(u16, u32), Option<ColorGlyph>>,
     /// blur the whole frame by this sigma (0: sharp), e.g. behind the cheatsheet
     pub blur: f64,
     /// where the static edges of one paint are drawn before they are painted
@@ -327,6 +412,7 @@ impl Renderer {
             layouts: HashMap::new(),
             outlines: HashMap::new(),
             masks: HashMap::new(),
+            color_glyphs: HashMap::new(),
             blur: 0.0,
             coverage: Coverage::default(),
         }
@@ -388,6 +474,36 @@ impl Renderer {
             .as_ref()
     }
 
+    fn color_glyph(&mut self, fi: usize, gid: u16, size_q: u32) -> Option<&ColorGlyph> {
+        if self.color_glyphs.len() > 2000 {
+            self.color_glyphs.clear();
+        }
+        self.color_glyphs
+            .entry((gid, size_q))
+            .or_insert_with(|| {
+                let px = size_q as f64 / 4.0;
+                // The smallest strike at least this big (the largest when none is), scaled down.
+                let ppem = (px.ceil() as u16).max(1);
+                let img = fonts().faces[fi].face.glyph_raster_image(rustybuzz::ttf_parser::GlyphId(gid), ppem)?;
+                if img.format != rustybuzz::ttf_parser::RasterImageFormat::PNG {
+                    return None;
+                }
+                let src = decode_png(img.data)?;
+                let s = px / img.pixels_per_em as f64;
+                let left = (img.x as f64 * s).floor() as i32;
+                let top = (-(img.y as f64 + img.height as f64) * s).floor() as i32;
+                let w = ((img.width as f64 * s).ceil() as u32).max(1) + 1;
+                let h = ((img.height as f64 * s).ceil() as u32).max(1) + 1;
+                let mut pixmap = Pixmap::new(w, h)?;
+                let sx = s * img.width as f64 / src.width() as f64;
+                let sy = s * img.height as f64 / src.height() as f64;
+                let paint = PixmapPaint { quality: FilterQuality::Bicubic, ..PixmapPaint::default() };
+                pixmap.draw_pixmap(0, 0, src.as_ref(), &paint, Transform::from_scale(sx as f32, sy as f32), None);
+                Some(ColorGlyph { pixmap, left, top })
+            })
+            .as_ref()
+    }
+
     /// Draw `text` with its baseline starting at (x, y), `px` pixels high.
     pub(crate) fn draw_text(&mut self, pm: &mut Pixmap, text: &str, x: f64, y: f64, px: f64, c: Color) {
         let size_q = (px * 4.0).round().max(1.0) as u32;
@@ -401,7 +517,13 @@ impl Renderer {
                 (xi, sub) = (xi + 1.0, 0);
             }
             let yi = (y - gy as f64 * px).round() as i32;
-            if let Some(g) = self.glyph_mask(fi, gid, size_q, sub) {
+            if Some(fi) == fonts().emoji
+                && let Some(g) = self.color_glyph(fi, gid, size_q)
+            {
+                // Emoji keep their own colours; only the text's opacity applies (labels fade).
+                let paint = PixmapPaint { opacity: c.alpha(), ..PixmapPaint::default() };
+                pm.draw_pixmap(xi as i32 + g.left, yi + g.top, g.pixmap.as_ref(), &paint, Transform::identity(), None);
+            } else if let Some(g) = self.glyph_mask(fi, gid, size_q, sub) {
                 let (w, h) = (g.mask.width() as usize, g.mask.height() as usize);
                 let (gx0, gy0) = (xi as i32 + g.left, yi + g.top);
                 blend_mask(pm, g.mask.data(), w, h, gx0, gy0, c);
@@ -598,5 +720,27 @@ mod tests {
         let lit = px.chunks(4).filter(|p| p[0] != bg[0]).count();
         assert!(lit > 50, "no text drawn ({lit} pixels)");
         assert!(r.text_width("Graph view", 12.0) > 40.0);
+    }
+
+    #[test]
+    fn emoji_sequences_are_one_colour_glyph_and_symbols_stay_text() {
+        let Some(e) = fonts().emoji else { return }; // no emoji font installed (e.g. a bare Linux machine)
+        let faces = |text: &str| shape(text).glyphs.iter().map(|g| g.0).collect::<Vec<_>>();
+        for seq in ["🚀", "👩\u{200d}💻", "🇯🇵", "👍🏽", "❤\u{fe0f}"] {
+            assert_eq!(faces(seq), vec![e], "{seq:?}");
+        }
+        // text-style symbols, and the spaces around an emoji, stay with the text fonts
+        assert!(faces("★ → ☺").iter().all(|&f| f != e));
+        let rocket = faces("a 🚀 b");
+        assert_eq!(rocket.iter().filter(|&&f| f == e).count(), 1, "{rocket:?}");
+        let mut r = Renderer::new(Arc::new(Theme::default()));
+        let one = r.text_width("🚀", 20.0);
+        assert!((r.text_width("👩\u{200d}💻", 20.0) - one).abs() < 1.0);
+        // drawn in its own colours, not the label colour (a grey)
+        let f =
+            Frame { labels: vec![("🚀".into(), 30.0, 40.0, 30.0, [160.0, 160.0, 160.0, 255.0])], ..Frame::default() };
+        let px = r.render(60, 60, 1.0, &f).to_vec();
+        let colourful = px.chunks(4).filter(|p| (p[0] as i32 - p[2] as i32).abs() > 60).count();
+        assert!(colourful > 20, "{colourful} coloured pixels");
     }
 }
