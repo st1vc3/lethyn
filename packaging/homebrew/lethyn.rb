@@ -7,6 +7,8 @@ class Lethyn < Formula
 
   depends_on "rust" => :build
 
+  conflicts_with "lethyn-python", because: "both install a `lethyn` binary (lethyn-python is the Python version)"
+
   def install
     system "cargo", "install", "--locked", *std_cargo_args
   end

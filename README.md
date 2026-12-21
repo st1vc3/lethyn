@@ -23,6 +23,9 @@ brew install st1vc3/tap/lethyn     # once the tap is published (see packaging/ho
 lethyn ~/path/to/vault
 ```
 
+`st1vc3/tap/lethyn-python` is the Python version of the same app (the `main` branch). The two
+install the same `lethyn` command, so pick one.
+
 See [navigation.md](navigation.md) for how to get around, and for the usability review.
 
 ```

@@ -4,3 +4,10 @@
 
 # Tooling
 .claude/settings.local.json
+
+# Left behind by the Python version (the main branch) when switching branches
+__pycache__/
+*.py[oc]
+.venv
+.pytest_cache/
+.ruff_cache/
