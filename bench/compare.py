@@ -9,7 +9,8 @@ harness from that checkout's tests/):
     cd <python checkout> && uv sync
     .venv/bin/python bench/compare.py <python checkout> <rust checkout>/target/release/lethyn out.json
 
-It takes about 10 minutes and needs nothing else running.
+It takes about 15 minutes and needs nothing else running. With --views as a fourth argument it only
+measures typing in each view (about 5 minutes).
 """
 
 from __future__ import annotations
@@ -62,10 +63,10 @@ IMPLS = {
 ENV = {"XDG_CONFIG_HOME": str(CONFIG), "PYTHONPATH": str(PY_ROOT)}
 
 
-def start(impl: str, vault: Path, *args: str) -> tuple[harness.FakeKitty, float]:
+def start(impl: str, vault: Path, *args: str, **size: int) -> tuple[harness.FakeKitty, float]:
     TARGET[:] = IMPLS[impl]
     t0 = time.perf_counter()
-    k = harness.FakeKitty([str(vault), *args], env=ENV)
+    k = harness.FakeKitty([str(vault), *args], env=ENV, **size)
     return k, t0
 
 
@@ -142,15 +143,7 @@ def session(impl: str, vault: Path) -> dict:
     idle_cpu_pct = (cpu_after - settled_cpu) / 10 * 100
 
     # typing: one character at a time, time until it is on screen
-    k.key("ctrl+end")
-    time.sleep(0.5)
-    lat = []
-    for _ in range(40):
-        before = k.text().count("q")
-        t0 = time.perf_counter()
-        k.type("q")
-        lat.append(wait(lambda b=before: k.text().count("q") > b, 10) - t0)
-        time.sleep(0.05)
+    typing = keystrokes(k)
 
     # a link typed out: the graph animates the new edge
     k.type(" [[")
@@ -166,10 +159,8 @@ def session(impl: str, vault: Path) -> dict:
     _, rss_end = proc_stats(k.pid)
     k.close()
     shutil.rmtree(v)
-    lat_ms = sorted(x * 1000 for x in lat)
     return {
-        "keystroke_ms": {"median": round(statistics.median(lat_ms), 2),
-                         "p95": round(lat_ms[int(len(lat_ms) * 0.95) - 1], 2), "n": len(lat_ms)},
+        "keystroke_ms": {**typing, "n": 40},
         "link_first_frame_ms": round(link_first_frame * 1000, 1),
         "idle_cpu_percent": round(idle_cpu_pct, 2),
         "rss_mb_settled": round(rss_settled / 1024, 1),
@@ -211,7 +202,57 @@ def process_start(impl: str, runs: int) -> dict:
     return ms(times)
 
 
+def keystrokes(k: harness.FakeKitty, n: int = 40) -> dict:
+    """Type `n` characters one at a time at the end of the note: time from the key to it on screen."""
+    k.key("ctrl+end")
+    time.sleep(0.5)
+    lat = []
+    for _ in range(n):
+        before = k.text().count("q")
+        t0 = time.perf_counter()
+        k.type("q")
+        lat.append(wait(lambda b=before: k.text().count("q") > b, 10) - t0)
+        time.sleep(0.05)
+    lat_ms = sorted(x * 1000 for x in lat)
+    return {"median": round(statistics.median(lat_ms), 2), "p95": round(lat_ms[int(len(lat_ms) * 0.95) - 1], 2)}
+
+
+def view_typing(impl: str, vault: Path, view: str) -> dict:
+    """Typing in one view (raw, live or split) in a 200x50 window, wide enough that side by side
+    keeps the graph."""
+    (CONFIG / "lethyn").mkdir(exist_ok=True)
+    (CONFIG / "lethyn" / "lethyn.yml").write_text(f"editor: {{view: {view}}}\n")
+    try:
+        v = fresh(vault)
+        k, _ = start(impl, v, "--open", "by-area", cols=200, rows=50)
+        wait(lambda: "by-area" in k.lines()[0])
+        k.settle(quiet=1.0, timeout=120)
+        out = keystrokes(k)
+        k.close()
+        shutil.rmtree(v)
+        return out
+    finally:
+        (CONFIG / "lethyn" / "lethyn.yml").unlink()
+
+
+def views(sizes: dict[int, Path]) -> dict:
+    res: dict = {}
+    for extra in (800, 10000):
+        n = notes_in(sizes[extra])
+        for impl in IMPLS:
+            row = res.setdefault(str(n), {}).setdefault(impl, {})
+            for view in ("raw", "live", "split"):
+                row[view] = view_typing(impl, sizes[extra], view)
+            print(n, impl, "views", json.dumps(row), flush=True)
+    return res
+
+
 def main() -> None:
+    if sys.argv[4:] == ["--views"]:
+        res = {"machine": machine(), "views": views({800: make_vault(800), 10000: make_vault(10000)})}
+        OUT.write_text(json.dumps(res, indent=2))
+        shutil.rmtree(WORK, ignore_errors=True)
+        return
     sizes = {0: make_vault(0), 800: make_vault(800), 3000: make_vault(3000), 10000: make_vault(10000)}
     res: dict = {"machine": machine(), "vaults": {}, "huge_note": {}, "process_start_ms": {}}
     for impl in IMPLS:
@@ -228,6 +269,7 @@ def main() -> None:
                 **session(impl, vault),
             }
             print(n, impl, json.dumps(row[impl]), flush=True)
+    res["views"] = views(sizes)
     OUT.write_text(json.dumps(res, indent=2))
     shutil.rmtree(WORK, ignore_errors=True)
 
