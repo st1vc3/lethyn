@@ -23,21 +23,12 @@ brew install st1vc3/tap/lethyn     # once the tap is published (see packaging/ho
 lethyn ~/path/to/vault
 ```
 
-`st1vc3/tap/lethyn-python` is the Python version of the same app (the `main` branch). The two
+`st1vc3/tap/lethyn-python` is the Python version of the same app (the `python` branch). The two
 install the same `lethyn` command, so pick one.
 
 See [navigation.md](navigation.md) for how to get around, and for the usability review.
 
-```
-┌ graph ─────────────┬ editor ─────────────────────┐
-│     ●──●           │ ‹ ›  Movies / The Iron Hour │
-│    ╱    ╲          │                             │
-│   ●──────●         │ # The Iron Hour             │
-├ Files ─────────────┤ Watched with [[Ada Quinn]]  │
-│ ▾ Movies        18 │                             │
-│     The Iron Hour  │                             │
-└────────────────────┴─────────────────────────────┘
-```
+![lethyn: the graph and the files on the left, a note in live preview on the right](docs/media/live-preview.png)
 
 ## What animates
 
@@ -49,6 +40,14 @@ See [navigation.md](navigation.md) for how to get around, and for the usability 
   when you hover another node.
 - **The link under the cursor**, or a link or file under the mouse, gets a pulsing ring in the graph.
 - **New files** flash in the file browser. Notes linked to or from the open note are shown in purple.
+
+![Typing two links: the first one picked from the list, the second a note that does not exist yet](docs/media/link.gif)
+
+**The graph growing again**, like Obsidian's time-lapse: `a` in the graph (`ctrl+g`) starts it
+over from nothing, with the notes coming in oldest first and linking up as the layout arranges
+itself. `F6` records it to a GIF, and stops once the layout has settled (or on `F6` again):
+
+![The demo vault's graph growing note by note](docs/media/time-lapse.gif)
 
 ## Keys
 
@@ -83,21 +82,33 @@ itself, git) are picked up every 2 s. A clean buffer reloads; a buffer with unsa
 The editor shows Markdown three ways. `F3` (or `ctrl+r`) opens a picker: `1` `2` `3` or the arrows
 and `enter`; it starts on the next view, so `F3` `enter` switches.
 
+![Switching from raw to side by side to live preview with F3](docs/media/views.gif)
+
 - **Raw** (the default): the Markdown as written, with Obsidian-like highlighting.
 - **Live preview**, like Obsidian's: Markdown renders as you type. Every line but the one you are
   editing hides its markers: `**bold**` shows as **bold**, `[[Note|alias]]` as an underlined
   alias, `[text](url)` as its text, `# ` before a heading, backticks, `~~` and `==` disappear.
   Bullets become `•`, tasks `☐` and `☑` (click a box to tick it), quotes get a bar, `---` a rule
-  across the page, and code fences fold away around their code block. The line under the cursor
-  shows its source, so you always edit the Markdown itself, and the file never changes unless you
-  do. With the graph or the files focused, every line is rendered.
+  across the page, and code fences fold away around their code block. Tables line up in columns
+  (with their alignment, `│` between cells and a rule under the header), and footnotes show as
+  superscripts: `[^1]` as `¹`. The line under the cursor shows its source, so you always edit the
+  Markdown itself, and the file never changes unless you do; in a table, the whole table does,
+  so its columns don't move while you type. With the graph or the files focused, every line is
+  rendered.
 - **Side by side**: raw on the left, every line rendered on the right, scrolled together; `▎`
   marks the line you are on. On the rendered side a click puts the cursor there, `ctrl+click`
   follows a link and a click on a box ticks the task. From 180 columns the graph and files stay
   on the left (drag the divider to share the width); in a narrower window they fold away, and
   `ctrl+g` or `ctrl+e` opens them over the rendered side until `esc`.
 
+![Raw on the left, rendered on the right: a table in its columns and a footnote](docs/media/side-by-side.png)
+
 `editor: view:` in the settings picks the one lethyn starts in.
+
+Links to a heading, `[[#Heading]]` or `[[Note#Heading]]`, show as "Heading" and "Note > Heading",
+and following one (`ctrl+enter`, `ctrl+click`, `gf`) puts that heading at the top, so a list of
+them is a table of contents. Following a footnote jumps to where it is written out, and back.
+The demo vault has a `test.md` with every kind of Markdown to try all of this on.
 
 ## Notes and folders
 
@@ -113,13 +124,13 @@ path ("Archive/Old idea") to move a note or folder. `d` moves a note or folder i
 modes, counts, operators with motions and text objects (`dw`, `ciw`, `y$`, `3dd`), `p` `P` `u`
 `ctrl+r`, `/` `?` `n` `N` search, `gf` to follow a link, `ctrl+o` `ctrl+i` back and forward,
 `ctrl+w h j k l` between panes, and `:w` `:q` `:e name` `:rename name` `:view [raw|live|split]`. Yanks go to the system
-clipboard too.
+clipboard too. The cursor is a block in normal mode and a bar in insert mode, and the status bar
+shows the mode. Hold `esc` for the full list.
 
 With vim on, every ctrl key is vim's (`ctrl+o`, `ctrl+r`, `ctrl+d`, `ctrl+e`, `ctrl+w`...), so the
 app's own shortcuts move to cmd, like a Mac app: `cmd+p` open, `cmd+g` graph, `cmd+e` files,
 `cmd+s` save, `cmd+[` / `cmd+]` back / forward, `cmd+shift+n` new note (kitty keeps `cmd+n`),
-`cmd+/` keys. The function keys and `ctrl+q` stay as they are. The cursor is a block in normal mode and a bar in insert mode, and the status bar
-shows the mode. Hold `esc` for the full list.
+`cmd+/` keys. The function keys and `ctrl+q` stay as they are.
 
 ## Settings
 

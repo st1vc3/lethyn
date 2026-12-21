@@ -1,7 +1,7 @@
 # Benchmark: Rust vs Python
 
 lethyn exists twice: the Rust version (`rust` branch, `lethyn` in the Homebrew tap) and the
-Python version (`main` branch, `lethyn-python`). They have the same features, keys, settings and
+Python version (`python` branch, `lethyn-python`). They have the same features, keys, settings and
 command line, and the same 28 end-to-end scenarios pass on both. This compares what they cost.
 
 Measured on 2026-12-21 with [`bench/compare.py`](bench/compare.py).
@@ -32,7 +32,7 @@ stays smooth while the graph moves.
 
 ## How it was measured
 
-Both apps run in the same fake kitty: the Python test harness (`tests/harness.py` on `main`), a
+Both apps run in the same fake kitty: the Python test harness (`tests/harness.py` on `python`), a
 pseudo-terminal that answers kitty's capability queries, receives the graph images over shared
 memory, and keeps an emulated screen. Each app gets the same 120x40 terminal (10x20 pixel cells),
 the same input bytes, default settings (never the user's), and a fresh copy of the same vault.
@@ -164,7 +164,7 @@ The CPU and memory rows are from the run on 2026-12-20 (a separate probe, not pa
 
 ```sh
 cargo build --release                                   # on the rust branch
-cd <python checkout> && uv sync                         # on main
+cd <python checkout> && uv sync                         # on python
 .venv/bin/python bench/compare.py <python checkout> <rust checkout>/target/release/lethyn out.json
 ```
 
