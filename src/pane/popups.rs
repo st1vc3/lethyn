@@ -1,10 +1,11 @@
-//! The overlays on the editor: the quick switcher, [[link]] completion and the one-line
-//! prompts (new note, rename, trash).
+//! The overlays on the editor: the quick switcher, [[link]] completion, the one-line prompts
+//! (new note, rename, trash) and the view picker.
 
 use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::config::ViewMode;
 use crate::editor::{EditKind, Pos, text_width};
 use crate::kitty::Event;
 use crate::screen::{Style, Surface};
@@ -288,6 +289,75 @@ impl EditorPane {
             self.switcher = None;
         }
         None
+    }
+
+    // --- the view picker (F3) ----------------------------------------------------------------
+    /// F3: pick how Markdown shows, starting on the view after this one (so F3 enter switches).
+    pub fn open_picker(&mut self) {
+        let next = ViewMode::ALL.iter().position(|&m| m == self.view.next()).unwrap_or(0);
+        (self.picker, self.switcher, self.completion) = (Some(next), None, None);
+    }
+
+    /// A key while the picker is open. Returns the view picked, if one was.
+    pub fn picker_key(&mut self, ev: &Event) -> Option<ViewMode> {
+        let (Event::Key(key), Some(sel)) = (ev, self.picker) else { return None };
+        let n = ViewMode::ALL.len();
+        let pick = match key.as_str() {
+            "enter" | " " => Some(sel),
+            "esc" => {
+                self.picker = None;
+                None
+            }
+            "down" | "tab" | "j" | "f3" | "ctrl+r" => {
+                self.picker = Some((sel + 1) % n);
+                None
+            }
+            "up" | "shift+tab" | "k" => {
+                self.picker = Some((sel + n - 1) % n);
+                None
+            }
+            k => k.parse::<usize>().ok().filter(|d| (1..=n).contains(d)).map(|d| d - 1),
+        };
+        pick.map(|i| {
+            self.picker = None;
+            ViewMode::ALL[i]
+        })
+    }
+
+    /// A click while the picker is open: on a view picks it, anywhere else closes the picker.
+    pub fn picker_click(&mut self, col: i32, row: i32) -> Option<ViewMode> {
+        let (x, y, w) = self.picker_rect;
+        let i = row - y;
+        if (x..x + w).contains(&col) && (0..ViewMode::ALL.len() as i32).contains(&i) {
+            self.picker = None;
+            return Some(ViewMode::ALL[i as usize]);
+        }
+        self.picker = None;
+        None
+    }
+
+    pub(super) fn draw_picker(&mut self, s: &mut Surface) {
+        let Some(sel) = self.picker else { return };
+        let t = self.theme.clone();
+        let w = (self.w - 4).min(44);
+        let (x, y) = ((self.w - w).div_euclid(2), 2);
+        let right = Some(x + w - 2);
+        self.draw_box(s, x, y, w, ViewMode::ALL.len() as i32 + 3);
+        s.put(x + 2, y + 1, "View", Style::new(t.accent, t.panel).bold(true), right);
+        let hint = "1 2 3 · enter";
+        s.put(x + w - 2 - text_width(hint) as i32, y + 1, hint, Style::new(t.faint, t.panel), right);
+        for (i, &m) in ViewMode::ALL.iter().enumerate() {
+            let yy = y + 2 + i as i32;
+            let st = Style::new(t.foreground, if i == sel { t.panel_highlight } else { t.panel });
+            s.fill(x + 1, yy, w - 2, st, ' ');
+            s.put(x + 2, yy, &(i + 1).to_string(), st.fg(t.muted), right);
+            let end = s.put(x + 4, yy, m.title(), st, right);
+            s.put((x + 18).max(end + 1), yy, m.about(), st.fg(t.muted), Some(x + w - 4));
+            if m == self.view {
+                s.put(x + w - 3, yy, "✓", st.fg(t.accent), right);
+            }
+        }
+        self.picker_rect = (x, y + 2, w);
     }
 
     fn draw_box(&self, s: &mut Surface, x: i32, y: i32, w: i32, h: i32) {

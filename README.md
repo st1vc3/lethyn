@@ -65,6 +65,7 @@ See [navigation.md](navigation.md) for how to get around, and for the usability 
 | `F5` / `F6` | save a PNG of the graph / start-stop a GIF recording (to `~/Pictures`, or `--export-dir`) |
 | `ctrl+n` | new note |
 | `F2` | rename the open note (links to it are updated) |
+| `F3`, `ctrl+r` | pick the view: raw · live preview · side by side (see below) |
 | `ctrl+s` | save now (notes also autosave 1.5 s after you stop typing; see Settings) |
 | `ctrl+z` / `ctrl+shift+z` | undo / redo |
 | `ctrl+x/c/v`, `ctrl+a` | cut / copy (to the system clipboard via OSC 52) / paste, select all |
@@ -74,9 +75,29 @@ See [navigation.md](navigation.md) for how to get around, and for the usability 
 With the mouse you can click nodes or files to open them, drag nodes, pan and zoom the graph,
 select text, double-click a word, and drag either divider to resize the panes.
 
-The editor shows Markdown source with Obsidian-like highlighting. It soft-wraps lines, continues
-lists when you press enter, and closes `[[` for you. Changes made on disk by other apps (Obsidian
+The editor soft-wraps lines, continues lists when you press enter, and closes `[[` for you. Changes made on disk by other apps (Obsidian
 itself, git) are picked up every 2 s. A clean buffer reloads; a buffer with unsaved edits keeps them.
+
+## Views
+
+The editor shows Markdown three ways. `F3` (or `ctrl+r`) opens a picker: `1` `2` `3` or the arrows
+and `enter`; it starts on the next view, so `F3` `enter` switches.
+
+- **Raw** (the default): the Markdown as written, with Obsidian-like highlighting.
+- **Live preview**, like Obsidian's: Markdown renders as you type. Every line but the one you are
+  editing hides its markers: `**bold**` shows as **bold**, `[[Note|alias]]` as an underlined
+  alias, `[text](url)` as its text, `# ` before a heading, backticks, `~~` and `==` disappear.
+  Bullets become `•`, tasks `☐` and `☑` (click a box to tick it), quotes get a bar, `---` a rule
+  across the page, and code fences fold away around their code block. The line under the cursor
+  shows its source, so you always edit the Markdown itself, and the file never changes unless you
+  do. With the graph or the files focused, every line is rendered.
+- **Side by side**: raw on the left, every line rendered on the right, scrolled together; `▎`
+  marks the line you are on. On the rendered side a click puts the cursor there, `ctrl+click`
+  follows a link and a click on a box ticks the task. From 180 columns the graph and files stay
+  on the left (drag the divider to share the width); in a narrower window they fold away, and
+  `ctrl+g` or `ctrl+e` opens them over the rendered side until `esc`.
+
+`editor: view:` in the settings picks the one lethyn starts in.
 
 ## Notes and folders
 
@@ -91,7 +112,7 @@ path ("Archive/Old idea") to move a note or folder. `d` moves a note or folder i
 `editor: vim: true` in the settings turns the editor modal: normal, insert, visual and visual-line
 modes, counts, operators with motions and text objects (`dw`, `ciw`, `y$`, `3dd`), `p` `P` `u`
 `ctrl+r`, `/` `?` `n` `N` search, `gf` to follow a link, `ctrl+o` `ctrl+i` back and forward,
-`ctrl+w h j k l` between panes, and `:w` `:q` `:e name` `:rename name`. Yanks go to the system
+`ctrl+w h j k l` between panes, and `:w` `:q` `:e name` `:rename name` `:view [raw|live|split]`. Yanks go to the system
 clipboard too.
 
 With vim on, every ctrl key is vim's (`ctrl+o`, `ctrl+r`, `ctrl+d`, `ctrl+e`, `ctrl+w`...), so the
@@ -115,6 +136,7 @@ editor:
   max_width: 92            # text column, in cells
   autosave: 1.5            # seconds
   vim: false               # modal editing (see Vim mode)
+  view: raw                # raw, live (renders as you type) or split (side by side); see Views
 graph:
   labels: true
   color_folders: true

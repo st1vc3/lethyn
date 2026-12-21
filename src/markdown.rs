@@ -239,6 +239,116 @@ pub fn link_at(line: &str, col: usize) -> Option<String> {
     None
 }
 
+/// A run of a line as it is shown: the source range `src` stands for `View::text[at..]` up to
+/// the next piece. A verbatim piece shows its source as it is; others replace or hide it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Piece {
+    pub at: usize,
+    pub src: (usize, usize),
+    pub kind: Kind,
+    pub verbatim: bool,
+}
+
+/// A line as the editor shows it: its source, or with live preview its Markdown rendered, like
+/// Obsidian: markers hidden (`**`, `[[ ]]`, `# `, a link's url) and some drawn as what they mean
+/// (bullets, task boxes, quote bars). Offsets map both ways, so the cursor, selection and mouse
+/// still work in the source.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct View {
+    pub text: String,
+    pub pieces: Vec<Piece>,
+}
+
+impl View {
+    /// The source as it is, styled by `spans`.
+    pub fn source(line: &str, spans: &[Span]) -> View {
+        let mut v = View::default();
+        for &(s, e, kind) in spans.iter().filter(|(s, e, _)| s < e) {
+            v.show(line, (s, e), kind);
+        }
+        v
+    }
+
+    /// Live preview of a line that the cursor is not on.
+    pub fn rendered(line: &str, state: BlockState, spans: &[Span]) -> View {
+        let task = spans.iter().any(|&(_, _, k)| matches!(k, Kind::Task | Kind::TaskDone));
+        let mut v = View::default();
+        for &(s, e, kind) in spans.iter().filter(|(s, e, _)| s < e) {
+            let text = &line[s..e];
+            match kind {
+                Kind::HeadingMark | Kind::MdMark | Kind::LinkMark | Kind::Url => v.replace((s, e), kind, ""),
+                Kind::Bullet if task => v.replace((s, e), kind, ""),
+                Kind::Bullet if matches!(text.as_bytes()[0], b'-' | b'*' | b'+') => {
+                    v.replace((s, s + 1), kind, "•");
+                    v.show(line, (s + 1, e), kind);
+                }
+                Kind::Task => v.replace((s, e), kind, "☐"),
+                Kind::TaskDone => v.replace((s, e), kind, "☑"),
+                Kind::QuoteMark => v.replace((s, e), kind, &text.replace('>', "│")),
+                Kind::Strike | Kind::Mark => v.inner(line, (s, e), 2, kind),
+                Kind::Code => v.inner(line, (s, e), 1, kind),
+                Kind::Fence if state == BlockState::Code => {
+                    let fence = FENCE.find(text).map_or(0, |m| m.end());
+                    v.replace((s, s + fence), kind, "");
+                    v.show(line, (s + fence, e), kind);
+                }
+                Kind::Hr => v.replace((s, e), kind, "─"),
+                _ => v.show(line, (s, e), kind),
+            }
+        }
+        v
+    }
+
+    fn show(&mut self, line: &str, src: (usize, usize), kind: Kind) {
+        if src.0 < src.1 {
+            self.pieces.push(Piece { at: self.text.len(), src, kind, verbatim: true });
+            self.text.push_str(&line[src.0..src.1]);
+        }
+    }
+
+    fn replace(&mut self, src: (usize, usize), kind: Kind, text: &str) {
+        self.pieces.push(Piece { at: self.text.len(), src, kind, verbatim: false });
+        self.text.push_str(text);
+    }
+
+    /// `src` without its `n`-byte markers on both sides.
+    fn inner(&mut self, line: &str, (s, e): (usize, usize), n: usize, kind: Kind) {
+        self.replace((s, s + n), Kind::MdMark, "");
+        self.show(line, (s + n, e - n), kind);
+        self.replace((e - n, e), Kind::MdMark, "");
+    }
+
+    /// The end of piece `i` in the text.
+    fn end(&self, i: usize) -> usize {
+        self.pieces.get(i + 1).map_or(self.text.len(), |p| p.at)
+    }
+
+    /// The source offset shown at text offset `at`: inside a replaced piece, its start.
+    pub fn to_source(&self, at: usize, line_len: usize) -> usize {
+        for (i, p) in self.pieces.iter().enumerate() {
+            if at < self.end(i) {
+                return if p.verbatim { p.src.0 + (at - p.at) } else { p.src.0 };
+            }
+        }
+        line_len
+    }
+
+    /// Where source offset `src` shows in the text: inside a hidden or replaced piece, at its start.
+    pub fn to_text(&self, src: usize) -> usize {
+        for p in &self.pieces {
+            if src < p.src.1 {
+                return if p.verbatim && src >= p.src.0 { p.at + (src - p.src.0) } else { p.at };
+            }
+        }
+        self.text.len()
+    }
+
+    /// The piece shown at text offset `at`, if any.
+    pub fn piece_at(&self, at: usize) -> Option<&Piece> {
+        self.pieces.iter().enumerate().find(|&(i, p)| p.at <= at && at < self.end(i)).map(|(_, p)| p)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,6 +433,50 @@ mod tests {
             styles("- [x] done", true)[..4],
             [("- ", Kind::Bullet), ("[x]", Kind::TaskDone), (" ", Kind::Text), ("done", Kind::Done)]
         );
+    }
+
+    fn rendered(line: &str, state: BlockState) -> View {
+        View::rendered(line, state, &highlight(line, state, &mut |_| true))
+    }
+
+    #[test]
+    fn live_preview_hides_markers_and_draws_blocks() {
+        for (line, shown) in [
+            ("## Title **b**", "Title b"),
+            ("  * item", "  • item"),
+            ("- [ ] open", "☐ open"),
+            ("1. one", "1. one"),
+            ("> q", "│ q"),
+            (">> q", "││ q"),
+            ("[[T|alias]] [[x]] ![[pic.png]]", "alias x pic.png"),
+            ("[text](https://x.y) `c` ~~s~~ ==m== _i_", "text c s m i"),
+            ("***", "─"),
+            ("#tag and https://x.y stay", "#tag and https://x.y stay"),
+        ] {
+            assert_eq!(rendered(line, BlockState::Plain).text, shown, "{line:?}");
+        }
+        assert_eq!(rendered("```py", BlockState::Code).text, "py");
+        assert_eq!(rendered("```", BlockState::Code).text, "");
+        assert_eq!(rendered("a: **1**", BlockState::FrontMatter).text, "a: **1**");
+    }
+
+    #[test]
+    fn live_preview_offsets_map_both_ways() {
+        let line = "- [x] **Bold** [[T|alias]]";
+        let v = rendered(line, BlockState::Plain);
+        assert_eq!(v.text, "☑ Bold alias");
+        let (bold, shown) = (line.find("Bold").unwrap(), v.text.find("Bold").unwrap());
+        assert_eq!((v.to_text(bold), v.to_source(shown, line.len())), (shown, bold));
+        assert_eq!(v.to_text(bold - 1), shown); // inside a hidden marker: where it would be
+        assert_eq!(v.to_source(0, line.len()), 2); // the box stands for `[x]`
+        assert_eq!(v.to_source(v.text.find("alias").unwrap(), line.len()), line.find("alias").unwrap());
+        assert_eq!((v.to_text(line.len()), v.to_source(v.text.len(), line.len())), (v.text.len(), line.len()));
+        let task = v.piece_at(0).unwrap();
+        assert_eq!((task.kind, task.src), (Kind::TaskDone, (2, 5)));
+
+        let src = View::source(line, &highlight(line, BlockState::Plain, &mut |_| true));
+        assert_eq!(src.text, line);
+        assert!((0..=line.len()).all(|i| src.to_text(i) == i && src.to_source(i, line.len()) == i));
     }
 
     #[test]

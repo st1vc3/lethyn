@@ -21,6 +21,70 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+/// How the editor shows Markdown. F3 goes to the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    /// the Markdown as it is written, highlighted
+    Raw,
+    /// rendered as you type, except on the line being edited (Obsidian's live preview)
+    Live,
+    /// raw on the left, rendered on the right
+    Split,
+}
+
+impl ViewMode {
+    pub const ALL: [ViewMode; 3] = [ViewMode::Raw, ViewMode::Live, ViewMode::Split];
+
+    /// As written in the settings file.
+    pub fn name(self) -> &'static str {
+        match self {
+            ViewMode::Raw => "raw",
+            ViewMode::Live => "live",
+            ViewMode::Split => "split",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ViewMode::Raw => "raw Markdown",
+            ViewMode::Live => "live preview",
+            ViewMode::Split => "side by side",
+        }
+    }
+
+    /// For the F3 picker.
+    pub fn title(self) -> &'static str {
+        match self {
+            ViewMode::Raw => "Raw",
+            ViewMode::Live => "Live preview",
+            ViewMode::Split => "Side by side",
+        }
+    }
+
+    pub fn about(self) -> &'static str {
+        match self {
+            ViewMode::Raw => "Markdown as written",
+            ViewMode::Live => "renders as you type",
+            ViewMode::Split => "raw | rendered",
+        }
+    }
+
+    /// "raw, live or split"
+    pub fn names() -> String {
+        let names: Vec<_> = ViewMode::ALL.iter().map(|m| m.name()).collect();
+        format!("{} or {}", names[..names.len() - 1].join(", "), names[names.len() - 1])
+    }
+
+    pub fn from_name(name: &str) -> Option<ViewMode> {
+        ViewMode::ALL.into_iter().find(|m| m.name() == name)
+    }
+
+    pub fn next(self) -> ViewMode {
+        let i = ViewMode::ALL.iter().position(|&m| m == self).unwrap();
+        ViewMode::ALL[(i + 1) % ViewMode::ALL.len()]
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub theme: Theme,
@@ -30,6 +94,8 @@ pub struct Config {
     pub autosave: f64,
     /// vim-style modal editing
     pub vim: bool,
+    /// how Markdown is shown
+    pub view: ViewMode,
     pub fps: f64,
     pub labels: bool,
     pub color_folders: bool,
@@ -49,6 +115,7 @@ impl Default for Config {
             max_width: 92,
             autosave: 1.5,
             vim: false,
+            view: ViewMode::Raw,
             fps: 60.0,
             labels: true,
             color_folders: true,
@@ -222,6 +289,13 @@ fn boolean(v: &Yaml) -> Result<bool, String> {
     }
 }
 
+fn view_mode(v: &Yaml) -> Result<ViewMode, String> {
+    match v {
+        Yaml::String(s) if ViewMode::from_name(s.trim()).is_some() => Ok(ViewMode::from_name(s.trim()).unwrap()),
+        _ => Err(format!("expected {}, got {}", ViewMode::names(), repr(v))),
+    }
+}
+
 fn number(v: &Yaml, lo: f64, hi: f64, integer: bool) -> Result<f64, String> {
     let x = match v {
         Yaml::Integer(i) => Some(*i as f64),
@@ -276,6 +350,10 @@ const SECTIONS: &[(&str, &[(&str, Setter)])] = &[
             }),
             ("vim", |v, c| {
                 c.vim = boolean(v)?;
+                Ok(())
+            }),
+            ("view", |v, c| {
+                c.view = view_mode(v)?;
                 Ok(())
             }),
         ],
@@ -479,6 +557,7 @@ pub fn template() -> String {
         format!("#   max_width: {}  # width of the text column, in cells", c.max_width),
         format!("#   autosave: {}  # seconds after you stop typing", c.autosave),
         format!("#   vim: {}  # modal editing: normal, insert and visual modes (hold Esc for the keys)", c.vim),
+        format!("#   view: {}  # raw, live (renders except on the edited line) or split (F3 picks)", c.view.name()),
         String::new(),
         "# graph:".into(),
         format!("#   fps: {}", c.fps),
@@ -524,7 +603,7 @@ mod tests {
             r##"
 transparent: true
 colors: {accent: "#ff0000", link: "#0f0", status_bar: none, foreground: [1, 2, 3]}
-editor: {max_width: 120, autosave: 0.5, vim: true}
+editor: {max_width: 120, autosave: 0.5, vim: true, view: live}
 graph: {fps: 30, labels: false, color_folders: false, folder_colors: ["#000000", [9, 9, 9]]}
 export: {folder: ~/Desktop, gif_fps: 15, gif_max_width: 640, gif_max_seconds: 10}
 "##,
@@ -538,7 +617,7 @@ export: {folder: ~/Desktop, gif_fps: 15, gif_max_width: 640, gif_max_seconds: 10
             (cfg.max_width, cfg.autosave, cfg.fps, cfg.labels, cfg.color_folders),
             (120, 0.5, 30.0, false, false)
         );
-        assert!(cfg.vim);
+        assert!(cfg.vim && cfg.view == ViewMode::Live);
         assert_eq!(cfg.export_dir, Some(home().join("Desktop")));
         assert_eq!((cfg.gif_fps, cfg.gif_max_width, cfg.gif_max_seconds), (15, 640, 10.0));
     }
@@ -550,7 +629,7 @@ export: {folder: ~/Desktop, gif_fps: 15, gif_max_width: 640, gif_max_seconds: 10
 transparnt: true
 colors: {acent: "#fff", link: blue, background: none, accent: null}
 graph: {fps: 0, labels: "yes", folder_colors: ["#fff", nope]}
-editor: {max_width: 40.5, wrap: 1}
+editor: {max_width: 40.5, wrap: 1, view: side}
 export: 3
 "##,
         ))
@@ -566,7 +645,8 @@ export: 3
             "graph.labels: expected true or false",
             "graph.folder_colors: item 2: expected a colour",
             "editor.max_width: expected a whole number",
-            "editor.wrap: unknown setting (known: max_width, autosave, vim)",
+            "editor.wrap: unknown setting (known: max_width, autosave, vim, view)",
+            "editor.view: expected raw, live or split, got 'side'",
             "export: expected a section of settings, got 3",
         ] {
             assert!(err.contains(expected), "{expected:?} not in\n{err}");

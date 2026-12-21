@@ -35,6 +35,8 @@ pub enum Action {
     Open(String),
     /// `:rename name`
     Rename(String),
+    /// `:view [name]`: show Markdown another way (the next view, or the one named)
+    View(String),
     /// `gf`: follow the link under the cursor
     Follow,
     /// `ctrl+o` / `ctrl+i`
@@ -991,6 +993,7 @@ fn command(doc: &mut Document, cmd: &str) -> Vec<Action> {
         "wq" | "x" | "xit" | "wqa" => vec![Action::SaveQuit],
         "e" | "edit" | "o" | "open" if !arg.is_empty() => vec![Action::Open(arg.into())],
         "rename" | "ren" | "mv" if !arg.is_empty() => vec![Action::Rename(arg.into())],
+        "view" => vec![Action::View(arg.into())],
         "noh" | "nohlsearch" => vec![],
         n if n.chars().all(|c| c.is_ascii_digit()) => {
             let r = n.parse::<usize>().unwrap_or(1).clamp(1, doc.lines.len()) - 1;
@@ -1189,6 +1192,8 @@ mod tests {
         assert_eq!(run("wq"), [Action::SaveQuit]);
         assert_eq!(run("e Fresh note"), [Action::Open("Fresh note".into())]);
         assert_eq!(run("rename New"), [Action::Rename("New".into())]);
+        assert_eq!(run("view"), [Action::View(String::new())]);
+        assert_eq!(run("view live"), [Action::View("live".into())]);
         assert!(matches!(run("bogus")[0], Action::Message(_)));
     }
 

@@ -179,6 +179,118 @@ fn a_followed_link_is_still_there_after_going_back() {
     assert!(read(&home).contains("Also [[Ghosty]] more"), "{}", read(&home));
 }
 
+#[test]
+fn live_preview_renders_markdown_off_the_cursor_line() {
+    let c = ctx();
+    let home = c.vault.join("Home.md");
+    std::fs::write(&home, "# Home\n\nSee [[Other|the other]] and **bold**.\n  - [ ] task\n> quote\n\nlast").unwrap();
+    let settings = c.config.join("lethyn/lethyn.yml");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(&settings, "editor: {view: live}\n").unwrap();
+    let mut k = c.run();
+    // The note opens below its title: that line shows its source, the others are rendered.
+    k.wait_text("See [[Other|the other]] and **bold**.", 5.0);
+    let text = k.text();
+    assert!(text.contains("   ☐ task") && text.contains("│ quote") && !text.contains("# Home"), "{text}");
+    let (x, y) = find_right(&k, "Home");
+    assert_eq!(k.line(y as usize).chars().nth(x as usize - 1), Some(' ')); // the heading without its #
+    k.key(&["down"]);
+    k.wait_text("See the other and bold.", 3.0);
+    k.wait_text("  - [ ] task", 3.0);
+    assert!(k.underlined(find_right(&k, "the other").0 as u16, 4));
+
+    // Clicking a box ticks the task and leaves the cursor where it was.
+    k.key(&["ctrl+end"]);
+    k.wait_text("☐ task", 3.0);
+    let (x, y) = find_right(&k, "☐");
+    k.mouse(x, y, "click");
+    k.wait_text("☑ task", 3.0);
+    k.type_text("!"); // the cursor is still at the end
+    k.wait_for("autosave", 4.0, |_| read(&home).ends_with("  - [x] task\n> quote\n\nlast!"));
+
+    // ctrl+click on a rendered link follows it.
+    let (x, y) = find_right(&k, "the other");
+    k.mouse_with(x + 2.0, y, "click", true, false, None);
+    k.wait_for("following the link", 3.0, |k| header(k).contains("Other"));
+    k.key(&["ctrl+-"]);
+    k.wait_for("going back", 3.0, |k| header(k).contains("Home"));
+
+    // The picker's 1 shows the raw Markdown everywhere, 2 live preview again.
+    k.key(&["f3", "1"]);
+    k.wait_text("# Home", 3.0);
+    k.wait_text("View: raw Markdown", 3.0);
+    k.key(&["f3", "2"]);
+    k.wait_for("the title rendered", 3.0, |k| !k.text().contains("# Home"));
+}
+
+#[test]
+fn the_raw_view_is_the_default_and_f3_picks_another() {
+    let c = ctx();
+    let mut k = c.run();
+    k.wait_text("# Home", 5.0);
+    k.key(&["f3"]);
+    k.wait_text("3 Side by side", 3.0);
+    k.key(&["esc"]);
+    k.wait_for("the picker to close", 3.0, |k| !k.text().contains("Side by side"));
+    k.key(&["f3", "enter"]); // the picker starts on the next view
+    k.wait_text("View: live preview", 3.0);
+    k.wait_for("the title rendered", 3.0, |k| !k.text().contains("# Home"));
+}
+
+/// Cell of `text` anywhere on screen.
+fn find(k: &FakeKitty, text: &str) -> (f64, f64) {
+    for (y, line) in k.lines().iter().enumerate() {
+        if let Some(x) = line.find(text) {
+            return (line[..x].chars().count() as f64, y as f64);
+        }
+    }
+    panic!("{text:?} not on screen\n{}", k.text());
+}
+
+#[test]
+fn side_by_side_shows_raw_and_rendered() {
+    let c = ctx();
+    let home = c.vault.join("Home.md");
+    std::fs::write(&home, "# Home\n\nSee [[Other|the other]] and **bold**.\n- [ ] task\n").unwrap();
+    let settings = c.config.join("lethyn/lethyn.yml");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(&settings, "editor: {view: split}\n").unwrap();
+    let mut k = c.run();
+
+    // 120 columns: raw on the left, rendered on the right, and no room for the graph.
+    k.wait_text("See the other and bold.", 5.0);
+    let (raw, _) = find(&k, "See [[Other|the other]] and **bold**.");
+    let (rendered, y) = find(&k, "See the other and bold.");
+    assert!(raw < 59.0 && rendered > 60.0, "{}", k.text());
+    assert_eq!(k.line(y as usize).chars().nth(rendered as usize - 2), Some('▎')); // the cursor's line
+    assert!(!k.has_image());
+
+    // The rendered side: a box ticks the task, ctrl+click follows a link.
+    let (x, y) = find(&k, "☐");
+    k.mouse(x, y, "click");
+    k.wait_text("☑ task", 3.0);
+    k.wait_for("autosave", 4.0, |_| read(&home).contains("- [x] task"));
+    let (x, y) = find(&k, "the other and");
+    k.mouse_with(x + 1.0, y, "click", true, false, None);
+    k.wait_for("following the link", 3.0, |k| header(k).contains("Other"));
+    k.key(&["ctrl+-"]);
+    k.wait_for("going back", 3.0, |k| header(k).contains("Home"));
+
+    // The graph and files open over the rendered side, and esc gives it back.
+    k.key(&["ctrl+g"]);
+    k.wait_for("the graph drawer", 3.0, |k| k.has_image() && k.image().keys["c"] == "60");
+    k.wait_text("Files", 3.0);
+    assert!(!k.text().contains("See the other"));
+    k.key(&["esc"]);
+    k.wait_text("See the other and bold.", 3.0);
+
+    // A wide window keeps the graph and files next to both.
+    k.resize(200, 40);
+    k.wait_for("the graph column", 3.0, |k| k.image().keys["c"] == "56");
+    k.wait_text("See the other and bold.", 3.0);
+    k.wait_text("Files", 3.0);
+}
+
 fn idea_in_tree(k: &FakeKitty) -> bool {
     k.lines()[23..].iter().any(|l| l.chars().take(60).collect::<String>().contains("Idea"))
 }

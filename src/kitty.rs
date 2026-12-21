@@ -277,6 +277,11 @@ impl KittyCanvas {
         out
     }
 
+    /// Take the graph off the screen.
+    pub fn clear(&self) -> Vec<u8> {
+        IDS.iter().flat_map(|id| apc(&format!("a=d,d=I,i={id},q=2"), b"")).collect()
+    }
+
     pub fn remove_overlay(&self) -> Vec<u8> {
         apc(&format!("a=d,d=I,i={OVERLAY_ID},q=2"), b"")
     }

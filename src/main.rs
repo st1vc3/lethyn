@@ -281,8 +281,9 @@ fn main_loop(
     let mut overlay = false; // the cheatsheet image is up
     let frame_dt = 1.0 / fps;
     let mut last_frame = clock::now() - frame_dt;
-    let mut last_split = (app.graph_cols, app.graph_rows);
+    let mut last_split = (app.graph_cols, app.graph_rows, app.left_x, app.left_on);
     let (mut moving, mut pending, mut full) = (true, Vec::new(), true);
+    let mut pending_clear = false;
     loop {
         let mut wait = app.next_timer();
         if moving {
@@ -310,6 +311,8 @@ fn main_loop(
             for ev in events {
                 if let Event::Mouse(m) = ev {
                     let (col, row, gx, gy) = cell_of(&m, &size);
+                    // graph pixels are from the left column's corner
+                    let gx = gx - (app.left_x as f64 * size.cell_w() * render_scale).round() as i32;
                     app.on_mouse(m, col, row, gx, gy);
                     let shape = app.pointer_shape(col, row);
                     if !m.leave && shape != app.pointer {
@@ -322,13 +325,16 @@ fn main_loop(
             }
             moving = true;
         }
-        if (app.graph_cols, app.graph_rows) != last_split {
-            last_split = (app.graph_cols, app.graph_rows);
+        if (app.graph_cols, app.graph_rows, app.left_x, app.left_on) != last_split {
+            if !app.left_on {
+                pending_clear = true; // side by side in a narrow window folded the graph away
+            }
+            last_split = (app.graph_cols, app.graph_rows, app.left_x, app.left_on);
             relayout(app, &mut size)?;
             full = true;
         }
         app.tick();
-        moving = moving || app.graph.wake || app.files.animating();
+        moving = app.left_on && (moving || app.graph.wake || app.files.animating()); // folded away: idle
         if !app.pane.message.is_empty() && clock::now() - app.pane.message_t > 4.0 {
             app.pane.message.clear();
         }
@@ -346,7 +352,11 @@ fn main_loop(
         if sheet_changed {
             app.graph.set_blur(if sheet { 4.0 } else { 0.0 });
         }
-        if full || sheet_changed || (!sheet && moving && now - last_frame >= frame_dt) {
+        if std::mem::take(&mut pending_clear) {
+            out.extend(canvas.clear());
+        }
+        // A folded-away graph is neither drawn nor moved.
+        if app.left_on && (full || sheet_changed || (!sheet && moving && now - last_frame >= frame_dt)) {
             let dt = (now - last_frame).min(0.1);
             if !sheet {
                 moving = app.graph.update(dt);

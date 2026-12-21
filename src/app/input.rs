@@ -2,6 +2,7 @@
 //! cheatsheet, and routing everything else to the graph, the file tree or the editor.
 
 use crate::clock;
+use crate::config::ViewMode;
 use crate::graph::is_unresolved;
 use crate::kitty::{Event, Mouse, osc52_copy};
 use crate::pane::{Action, Choice, Copied, Out, PromptKind};
@@ -34,6 +35,8 @@ pub enum Region {
     Graph,
     Files,
     Editor,
+    /// the rendered side, next to the raw text
+    Preview,
 }
 
 /// The app's own shortcuts (the editor's keys are the pane's).
@@ -51,6 +54,7 @@ enum Command {
     Back,
     Forward,
     Follow,
+    View,
 }
 
 /// The app shortcut for `key`. With vim on they use cmd, like a Mac app, and every ctrl key
@@ -61,6 +65,7 @@ fn command(key: &str, vim: bool) -> Option<Command> {
     let both = match key {
         "f1" => Some(Keys),
         "f2" => Some(Rename),
+        "f3" => Some(View),
         "f5" => Some(Picture),
         "f6" => Some(Record),
         "f12" | "alt+enter" => Some(Follow),
@@ -89,6 +94,7 @@ fn command(key: &str, vim: bool) -> Option<Command> {
             "ctrl+alt+left" | "ctrl+-" => Some(Back),
             "ctrl+alt+right" | "ctrl+shift+-" | "ctrl+_" => Some(Forward),
             "ctrl+enter" | "ctrl+]" => Some(Follow),
+            "ctrl+r" => Some(View),
             _ => None,
         }
     })
@@ -164,6 +170,12 @@ impl App {
             }
             return true;
         }
+        if self.pane.picker.is_some() {
+            if let Some(view) = self.pane.picker_key(ev) {
+                self.set_view(view);
+            }
+            return true;
+        }
         if self.pane.switcher.is_some() {
             match self.pane.switcher_key(&self.vault, ev) {
                 Some(Choice::Open(nid)) => self.open(&nid, true),
@@ -212,6 +224,11 @@ impl App {
             }
             Some(Command::Record) => {
                 self.toggle_recording();
+                return true;
+            }
+            Some(Command::View) => {
+                self.set_focus(Focus::Editor);
+                self.pane.open_picker();
                 return true;
             }
             Some(Command::Save) => {
@@ -287,6 +304,11 @@ impl App {
             vim::Action::Forward => self.go(1),
             vim::Action::Pane(c) => self.switch_pane(c),
             vim::Action::Yanked => self.clipboard_out.extend(osc52_copy(&self.pane.clipboard)),
+            vim::Action::View(name) if name.is_empty() => self.pane.open_picker(),
+            vim::Action::View(name) => match ViewMode::from_name(&name) {
+                Some(view) => self.set_view(view),
+                None => self.pane.flash(&format!("No view “{name}”: {}", ViewMode::names())),
+            },
             vim::Action::Scroll(_) | vim::Action::Message(_) => {}
         }
         true
@@ -360,19 +382,33 @@ impl App {
         self.graph.focused = focus == Focus::Graph;
         self.files.focused = focus == Focus::Files;
         self.pane.update_completion(&self.vault);
+        if self.pane.view == ViewMode::Split && self.cols > 0 {
+            self.layout(self.cols, self.rows); // a narrow window opens the graph and files as a drawer
+        }
+    }
+
+    /// Show Markdown another way; side by side changes the layout.
+    pub fn set_view(&mut self, view: ViewMode) {
+        self.pane.set_view(view);
+        self.layout(self.cols, self.rows);
     }
 
     pub fn region(&self, col: i32, row: i32) -> Region {
-        if col == self.graph_cols {
-            Region::Cols
-        } else if col > self.graph_cols {
-            Region::Editor
-        } else if row < self.graph_rows {
-            Region::Graph
-        } else if row == self.graph_rows {
-            Region::Rows
-        } else {
-            Region::Files
+        if self.left_on && (self.left_x..self.left_x + self.graph_cols).contains(&col) {
+            return if row < self.graph_rows {
+                Region::Graph
+            } else if row == self.graph_rows {
+                Region::Rows
+            } else {
+                Region::Files
+            };
+        }
+        if self.left_on && self.left_x == 0 && col == self.graph_cols {
+            return Region::Cols;
+        }
+        match self.pane.preview {
+            Some((x, _)) if col >= x => Region::Preview,
+            _ => Region::Editor,
         }
     }
 
@@ -400,7 +436,12 @@ impl App {
         }
         if let Some(divider) = self.dragging {
             if m.motion && divider == Region::Cols {
-                self.split = (col as f64 + 0.5) / self.cols.max(1) as f64;
+                let share = (col as f64 + 0.5) / self.cols.max(1) as f64;
+                if self.pane.view == ViewMode::Split {
+                    self.side_split = share;
+                } else {
+                    self.split = share;
+                }
             } else if m.motion {
                 self.vsplit = (row as f64 + 0.5) / self.rows.max(1) as f64;
             } else if !m.press {
@@ -418,7 +459,7 @@ impl App {
         if region != Region::Files {
             self.files.hover = None;
         }
-        if region != Region::Editor {
+        if !matches!(region, Region::Editor | Region::Preview) {
             self.pane.hover_link = None;
         }
 
@@ -446,11 +487,15 @@ impl App {
                     self.set_focus(Focus::Editor);
                 }
             }
-            Region::Editor => {
+            Region::Editor | Region::Preview => {
                 if click && self.focus != Focus::Editor {
                     self.set_focus(Focus::Editor);
                 }
-                match self.pane.on_mouse(&self.vault, m, col - self.pane.x0, row) {
+                let action = match (region, self.pane.preview) {
+                    (Region::Preview, Some((x, _))) => self.pane.on_preview_mouse(&self.vault, m, col - x, row),
+                    _ => self.pane.on_mouse(&self.vault, m, col - self.pane.x0, row),
+                };
+                match action {
                     Some(Action::Back) => self.go(-1),
                     Some(Action::Forward) => self.go(1),
                     Some(Action::Follow) => {
@@ -459,6 +504,7 @@ impl App {
                     }
                     Some(Action::Choose(Choice::Open(nid))) => self.open(&nid, true),
                     Some(Action::Choose(Choice::Create(name))) => self.create(&name),
+                    Some(Action::View(view)) => self.set_view(view),
                     None => {}
                 }
             }
@@ -486,6 +532,13 @@ impl App {
                     "pointer"
                 } else if (2..self.rows - 1).contains(&row) && p.switcher.is_none() {
                     "text"
+                } else {
+                    "default"
+                }
+            }
+            Region::Preview => {
+                if self.pane.hover_link.is_some() || self.pane.over_task(col, row) {
+                    "pointer"
                 } else {
                     "default"
                 }

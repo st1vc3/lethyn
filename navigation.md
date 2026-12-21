@@ -280,7 +280,7 @@ the fake terminal can't stand in for.
 
 - **Graph speed on big vaults:** the layout physics is O(N²). It is smooth to a few hundred notes and
   manages about 20 fps at ~950.
-- **Source-mode editing only:** Markdown shows with highlighting, not rendered as in Obsidian's live preview.
+- **Live preview renders text, not layout:** tables, images and heading sizes show as text (`F3` switches back to raw).
 - **No rename, move or delete of notes yet.** Use the file manager; changes are picked up within 2 s.
 - **Some shortcuts depend on the terminal and OS:** macOS may claim `ctrl+←/→`
   (Mission Control); use `alt+←/→` for words. Some keys (`ctrl+enter`, `ctrl+-`) need the kitty

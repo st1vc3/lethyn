@@ -1,15 +1,18 @@
 //! The editor pane: the note being edited, its scrolling, and the keys and mouse that edit it.
 //! Drawing is in draw.rs, the switcher, link completion and prompts in popups.rs.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
 
 use crate::clock;
+use crate::config::ViewMode;
 use crate::editor::{Document, EditKind, Pos, col_at_x, prev_boundary, row_of, text_width, wrap};
 use crate::kitty::{Event, Mouse};
-use crate::markdown::{BlockState, Kind, link_at};
+use crate::markdown::{BlockState, Kind, View, highlight, line_states, link_at};
 use crate::screen::Style;
 use crate::theme::Theme;
 use crate::vault::Vault;
@@ -30,6 +33,8 @@ pub enum Action {
     Forward,
     Follow,
     Choose(Choice),
+    /// a view picked from the F3 picker
+    View(ViewMode),
 }
 
 /// What a key in the editor asks the app to do.
@@ -37,6 +42,14 @@ pub enum Action {
 pub enum Out {
     Copied(Copied),
     Vim(vim::Action),
+}
+
+/// A text row on screen: a wrapped row [a, b) of line `li` as it was drawn.
+struct Row {
+    li: usize,
+    a: usize,
+    b: usize,
+    view: Rc<View>,
 }
 
 /// What a copy key did, so the app can tell the user.
@@ -79,25 +92,36 @@ pub struct EditorPane {
     pub x0: i32,
     pub w: i32,
     pub h: i32,
-    /// screen text row -> (line, start, end)
-    rows: Vec<(usize, usize, usize)>,
+    /// the text rows on screen, top to bottom
+    rows: Vec<Row>,
+    /// side by side: where the rendered side is (x, width), while it shows
+    pub preview: Option<(i32, i32)>,
+    /// its text rows on screen, and the column its text starts at (in its own surface)
+    preview_rows: Vec<Row>,
+    preview_x: i32,
+    /// F3's view picker, while open: the highlighted view, and where its first item was drawn (x, y, w)
+    pub picker: Option<usize>,
+    picker_rect: (i32, i32, i32),
     pub cursor_xy: Option<(i32, i32)>,
+    /// how Markdown is shown
+    pub view: ViewMode,
     /// per-line block state cache: (document id, version, states)
-    states: (u64, u64, Vec<BlockState>),
+    states: RefCell<(u64, u64, Vec<BlockState>)>,
     /// word count cache: (document id, version, words); a big note is not recounted every frame
-    words: std::cell::Cell<(u64, u64, usize)>,
+    words: Cell<(u64, u64, usize)>,
     doc_id: u64,
     pub dragging: bool,
-    last_click: (f64, Pos),
+    /// time, cell and position of the last click, for double clicks
+    last_click: (f64, (i32, i32), Pos),
     pub clipboard: String,
 }
 
 static LIST_ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*([-*+]|\d+[.)])\s").unwrap());
 
-const NO_CLICK: (f64, Pos) = (0.0, (usize::MAX, usize::MAX));
+const NO_CLICK: (f64, (i32, i32), Pos) = (0.0, (-1, -1), (0, 0));
 
 impl EditorPane {
-    pub fn new(theme: Arc<Theme>, max_width: usize, vim: bool) -> EditorPane {
+    pub fn new(theme: Arc<Theme>, max_width: usize, vim: bool, view: ViewMode) -> EditorPane {
         EditorPane {
             styles: styles(&theme),
             theme,
@@ -125,9 +149,15 @@ impl EditorPane {
             w: 0,
             h: 0,
             rows: vec![],
+            preview: None,
+            preview_rows: vec![],
+            preview_x: 0,
+            picker: None,
+            picker_rect: (0, 0, 0),
             cursor_xy: None,
-            states: (u64::MAX, 0, vec![]),
-            words: std::cell::Cell::new((u64::MAX, 0, 0)),
+            view,
+            states: RefCell::new((u64::MAX, 0, vec![])),
+            words: Cell::new((u64::MAX, 0, 0)),
             doc_id: 0,
             dragging: false,
             last_click: NO_CLICK,
@@ -193,6 +223,13 @@ impl EditorPane {
         self.doc.text() != self.saved_text
     }
 
+    /// Show Markdown another way (F3 goes to the next view).
+    pub fn set_view(&mut self, view: ViewMode) {
+        self.view = view;
+        self.follow = true;
+        self.flash(&format!("View: {} · F3 to change", view.label()));
+    }
+
     pub fn flash(&mut self, msg: &str) {
         self.message = msg.into();
         self.message_t = clock::now();
@@ -247,8 +284,41 @@ impl EditorPane {
         (self.h - 3).max(1) as usize // header, spacer, status
     }
 
+    /// The block state (code, front matter...) of line `li`.
+    fn state(&self, li: usize) -> BlockState {
+        let mut states = self.states.borrow_mut();
+        // Keyed by the document too: every newly opened note starts again at version 0.
+        if (states.0, states.1) != (self.doc_id, self.doc.version) {
+            *states = (self.doc_id, self.doc.version, line_states(&self.doc.lines));
+        }
+        states.2[li]
+    }
+
+    /// Whether line `li` shows its source: always in the raw view, in live preview only the
+    /// line being edited.
+    fn revealed(&self, li: usize) -> bool {
+        self.view != ViewMode::Live || (self.focused && li == self.doc.cur.0)
+    }
+
+    /// Line `li` as it is shown: in the text, or on the rendered side (`rendered`) where every
+    /// line is rendered. `resolved(target)` says whether a link target exists.
+    fn view_with(&self, li: usize, rendered: bool, resolved: &mut dyn FnMut(&str) -> bool) -> View {
+        let (line, state) = (&self.doc.lines[li], self.state(li));
+        let spans = highlight(line, state, resolved);
+        if rendered || !self.revealed(li) { View::rendered(line, state, &spans) } else { View::source(line, &spans) }
+    }
+
+    /// Line `li` as it is shown, for layout.
+    fn view(&self, li: usize) -> View {
+        self.view_with(li, false, &mut |_| true)
+    }
+
     fn rows_of(&self, li: usize) -> usize {
-        wrap(&self.doc.lines[li], self.text_w()).len()
+        // a line's source needs no highlighting to be laid out
+        if self.revealed(li) {
+            return wrap(&self.doc.lines[li], self.text_w()).len();
+        }
+        wrap(&self.view(li).text, self.text_w()).len()
     }
 
     fn advance(&self, (mut li, mut sub): (usize, usize), mut n: isize) -> (usize, usize) {
@@ -256,14 +326,17 @@ impl EditorPane {
         // A position from before the text changed (e.g. reloaded shorter) starts at its line's top.
         if li >= lines {
             (li, sub) = (lines - 1, 0);
-        } else if sub >= self.rows_of(li) {
+        }
+        let mut rows = self.rows_of(li);
+        if sub >= rows {
             sub = 0;
         }
         while n > 0 {
-            if sub + 1 < self.rows_of(li) {
+            if sub + 1 < rows {
                 sub += 1;
             } else if li + 1 < lines {
                 (li, sub) = (li + 1, 0);
+                rows = self.rows_of(li);
             } else {
                 break;
             }
@@ -274,7 +347,8 @@ impl EditorPane {
                 sub -= 1;
             } else if li > 0 {
                 li -= 1;
-                sub = self.rows_of(li) - 1;
+                rows = self.rows_of(li);
+                sub = rows - 1;
             } else {
                 break;
             }
@@ -285,7 +359,8 @@ impl EditorPane {
 
     fn cursor_vrow(&self) -> (usize, usize) {
         let (r, c) = self.doc.cur;
-        (r, row_of(&wrap(&self.doc.lines[r], self.text_w()), c))
+        let view = self.view(r);
+        (r, row_of(&wrap(&view.text, self.text_w()), view.to_text(c)))
     }
 
     fn scroll_to_cursor(&mut self) {
@@ -314,21 +389,33 @@ impl EditorPane {
 
     /// Document position under a pane cell.
     pub fn pos_at(&self, col: i32, row: i32) -> Pos {
-        if self.rows.is_empty() {
+        self.pos_in(&self.rows, self.text_x(), col, row)
+    }
+
+    /// Document position under a cell of text drawn as `rows` from column `tx`.
+    fn pos_in(&self, rows: &[Row], tx: i32, col: i32, row: i32) -> Pos {
+        if rows.is_empty() {
             return self.doc.cur;
         }
-        let i = row - 2;
-        if i < 0 {
-            let (li, start, _) = self.rows[0];
-            return if self.top != (0, 0) { (li, start) } else { (0, 0) };
+        if row < 2 {
+            let first = &rows[0];
+            let line = &self.doc.lines[first.li.min(self.doc.lines.len() - 1)];
+            return if self.top != (0, 0) { (first.li, first.view.to_source(first.a, line.len())) } else { (0, 0) };
         }
-        let Some(&(li, start, end)) = self.rows.get(i as usize) else {
+        let Some((row, at)) = hit(rows, tx, col, row) else {
             let r = self.doc.lines.len() - 1;
             return (r, self.doc.lines[r].len());
         };
-        let line = &self.doc.lines[li];
-        let end = if end == line.len() { end } else { prev_boundary(line, end).max(start) };
-        (li, col_at_x(line, start, end, (col - self.text_x()) as i64))
+        let line = &self.doc.lines[row.li.min(self.doc.lines.len() - 1)];
+        (row.li, row.view.to_source(at, line.len()))
+    }
+
+    /// Tick or untick the task box at `p` (its `[`), leaving the cursor where it is.
+    fn toggle_task(&mut self, (r, c): Pos) {
+        let done = matches!(self.doc.lines[r].as_bytes().get(c + 1), Some(b'x' | b'X'));
+        let (cur, anchor) = (self.doc.cur, self.doc.anchor);
+        self.doc.replace((r, c + 1), (r, c + 2), if done { " " } else { "x" }, EditKind::Other);
+        (self.doc.cur, self.doc.anchor) = (cur, anchor);
     }
 
     // --- input ---------------------------------------------------------------------------
@@ -494,7 +581,14 @@ impl EditorPane {
     /// Mouse inside the pane (col/row relative to it).
     pub fn on_mouse(&mut self, vault: &Vault, m: Mouse, col: i32, row: i32) -> Option<Action> {
         if m.wheel != 0 {
+            self.last_click = NO_CLICK; // other text is under the mouse now
             self.scroll(-3 * m.wheel as isize);
+            return None;
+        }
+        if self.picker.is_some() {
+            if m.press && !m.motion && m.button == 0 {
+                return self.picker_click(col, row).map(Action::View);
+            }
             return None;
         }
         if self.switcher.is_some() {
@@ -527,12 +621,19 @@ impl EditorPane {
                 self.doc.move_to(p, false);
                 return Some(Action::Follow);
             }
-            if now - self.last_click.0 < 0.35 && self.last_click.1 == p {
-                self.doc.select_word(p);
+            if !m.shift
+                && let Some(task) = task_at(&self.rows, self.text_x(), col, row)
+            {
+                self.toggle_task(task);
+                return None;
+            }
+            // By cell: the first click shows the line's source, which moves the text under the mouse.
+            if now - self.last_click.0 < 0.35 && self.last_click.1 == (col, row) {
+                self.doc.select_word(self.last_click.2);
                 self.last_click = NO_CLICK;
             } else {
                 self.doc.move_to(p, m.shift);
-                self.last_click = (now, p);
+                self.last_click = (now, (col, row), p);
                 self.dragging = true;
             }
             if let Some(v) = self.vim.as_mut() {
@@ -562,9 +663,54 @@ impl EditorPane {
     }
 
     fn on_text(&self, col: i32, row: i32) -> bool {
-        let Some(&(li, a, b)) = usize::try_from(row - 2).ok().and_then(|i| self.rows.get(i)) else { return false };
-        let x = self.text_x();
-        x <= col && col < x + text_width(&self.doc.lines[li][a..b]) as i32
+        on_text(&self.rows, self.text_x(), col, row)
+    }
+
+    /// The mouse on the rendered side, next to the raw text (col/row relative to it): the wheel
+    /// scrolls both, a click puts the raw cursor there, ctrl+click follows a link, and a click on
+    /// a task box ticks it.
+    pub fn on_preview_mouse(&mut self, vault: &Vault, m: Mouse, col: i32, row: i32) -> Option<Action> {
+        if m.wheel != 0 {
+            self.scroll(-3 * m.wheel as isize);
+            return None;
+        }
+        if self.picker.is_some() && m.press && !m.motion {
+            self.picker = None; // a click elsewhere closes it
+        }
+        if self.switcher.is_some() || self.prompt.is_some() || self.picker.is_some() {
+            return None;
+        }
+        let tx = self.preview_x;
+        if m.motion {
+            self.hover_link = None;
+            if on_text(&self.preview_rows, tx, col, row) {
+                let (r, c) = self.pos_in(&self.preview_rows, tx, col, row);
+                self.hover_link = link_at(&self.doc.lines[r], c);
+            }
+            return None;
+        }
+        if !(m.press && m.button == 0) {
+            return None;
+        }
+        if !m.shift
+            && let Some(task) = task_at(&self.preview_rows, tx, col, row)
+        {
+            self.toggle_task(task);
+            return None;
+        }
+        let p = self.pos_in(&self.preview_rows, tx, col, row);
+        self.doc.move_to(p, m.shift);
+        self.follow = true;
+        if let Some(v) = self.vim.as_mut() {
+            v.settle(&mut self.doc);
+        }
+        self.update_completion(vault);
+        (m.ctrl || m.alt).then_some(Action::Follow)
+    }
+
+    /// Whether a window cell is on a task box of the rendered side.
+    pub fn over_task(&self, col: i32, row: i32) -> bool {
+        self.preview.is_some_and(|(x, _)| task_at(&self.preview_rows, self.preview_x, col - x, row).is_some())
     }
 
     fn click_completion(&mut self, vault: &Vault, col: i32, row: i32) -> bool {
@@ -577,6 +723,30 @@ impl EditorPane {
         }
         false
     }
+}
+
+/// The drawn row under a cell of text drawn as `rows` from column `tx`, and the offset in its
+/// text closest to the cell.
+fn hit(rows: &[Row], tx: i32, col: i32, row: i32) -> Option<(&Row, usize)> {
+    let row = rows.get(usize::try_from(row - 2).ok()?)?;
+    let text = &row.view.text;
+    let end = if row.b == text.len() { row.b } else { prev_boundary(text, row.b).max(row.a) };
+    Some((row, col_at_x(text, row.a, end, (col - tx) as i64)))
+}
+
+/// The task box `[ ]` under a cell, where rendered text draws it as a box.
+fn task_at(rows: &[Row], tx: i32, col: i32, row: i32) -> Option<Pos> {
+    let (row, at) = hit(rows, tx, col, row)?;
+    let p = row.view.piece_at(at)?;
+    let x = tx + text_width(&row.view.text[row.a..p.at.max(row.a)]) as i32;
+    let boxed = matches!(p.kind, Kind::Task | Kind::TaskDone) && !p.verbatim && (x..x + 2).contains(&col);
+    boxed.then_some((row.li, p.src.0))
+}
+
+/// Whether a cell is on the text of a drawn row.
+fn on_text(rows: &[Row], tx: i32, col: i32, row: i32) -> bool {
+    let Some(r) = usize::try_from(row - 2).ok().and_then(|i| rows.get(i)) else { return false };
+    tx <= col && col < tx + text_width(&r.view.text[r.a..r.b]) as i32
 }
 
 #[cfg(test)]
@@ -596,7 +766,7 @@ mod tests {
     }
 
     fn pane_sized(v: &Vault, text: &str, cur: Pos, w: i32, h: i32) -> EditorPane {
-        let mut p = EditorPane::new(Arc::new(Theme::default()), 92, false);
+        let mut p = EditorPane::new(Arc::new(Theme::default()), 92, false, ViewMode::Raw);
         p.load("Home", text);
         p.resize(0, w, h);
         p.doc.move_to(cur, false);
@@ -641,6 +811,30 @@ mod tests {
     }
 
     // --- keys --------------------------------------------------------------------------
+
+    #[test]
+    fn live_preview_renders_all_but_the_cursor_line() {
+        let (_d, v) = vault();
+        let mut p = pane(&v, "**a** [[Home]]\n**b** [[Home]]", (0, 0));
+        p.view = ViewMode::Live;
+        let s = draw(&mut p, &v);
+        assert!(s.row_text(2).contains("**a** [[Home]]") && s.row_text(3).contains("b Home"));
+        assert_eq!(p.pos_at(p.text_x() + 2, 3), (1, 8)); // the rendered link's H, in the source
+        p.focused = false; // the graph or the files have the keyboard
+        let s = draw(&mut p, &v);
+        assert!(s.row_text(2).contains("a Home"));
+    }
+
+    #[test]
+    fn live_preview_lays_out_the_text_as_shown() {
+        let (_d, v) = vault();
+        let mut p = pane_sized(&v, "x\n[[Home|abcdefghij]]", (0, 0), 20, 10);
+        p.view = ViewMode::Live;
+        assert_eq!(p.text_w(), 14);
+        assert_eq!(p.rows_of(1), 1); // "abcdefghij"
+        p.doc.move_to((1, 0), false);
+        assert_eq!(p.rows_of(1), 2); // its 19-character source
+    }
 
     #[test]
     fn editing_keys() {
@@ -1046,7 +1240,7 @@ mod tests {
     }
 
     fn vim_pane(text: &str) -> EditorPane {
-        let mut p = EditorPane::new(Arc::new(Theme::default()), 92, true);
+        let mut p = EditorPane::new(Arc::new(Theme::default()), 92, true, ViewMode::Raw);
         p.load("Home", text);
         p.resize(0, 60, 20);
         p.message.clear();
@@ -1102,7 +1296,7 @@ mod tests {
     #[test]
     fn header_shows_folder_and_unsaved_dot() {
         let (_d, v) = vault();
-        let mut p = EditorPane::new(Arc::new(Theme::default()), 92, false);
+        let mut p = EditorPane::new(Arc::new(Theme::default()), 92, false, ViewMode::Raw);
         p.load("Books/Dune", "x");
         p.resize(0, 60, 10);
         p.doc.insert("y");
@@ -1127,7 +1321,7 @@ mod tests {
     fn transparent_cells_leave_the_background_to_the_terminal() {
         let (_d, v) = vault();
         let t = Theme { transparent: true, status_bar: None, ..Theme::default() };
-        let mut p = EditorPane::new(Arc::new(t), 92, false);
+        let mut p = EditorPane::new(Arc::new(t), 92, false, ViewMode::Raw);
         p.load("Home", "# Home\n\n`code` and [[x]]\n");
         p.resize(0, 50, 10);
         let s = draw(&mut p, &v);

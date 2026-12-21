@@ -20,6 +20,11 @@ const KEYS: &[&str] = &[
     "*",
     "`",
     "|",
+    ">",
+    "=",
+    "_",
+    "(",
+    ")",
     "enter",
     "backspace",
     "delete",
@@ -53,6 +58,7 @@ const KEYS: &[&str] = &[
     "esc",
     "f1",
     "f2",
+    "f3",
     "ctrl+g",
     "ctrl+e",
     "ctrl+s",
@@ -86,7 +92,9 @@ const KEYS: &[&str] = &[
     "I",
     "$",
     "0",
+    "1",
     "2",
+    "3",
     "f",
     "t",
     "%",
@@ -115,7 +123,10 @@ const KEYS: &[&str] = &[
 fn run(seed: u32, vim: bool, events: usize) {
     let d = tempfile::tempdir().unwrap();
     let files = [
-        ("Home", "# Home\n\nSee [[Other]] and [[Notes/Idea]].\n- item\n```\ncode\n```\n"),
+        (
+            "Home",
+            "# Home\n\nSee [[Other]] and [[Notes/Idea|an idea]].\n- item\n  - [ ] task **b** `c`\n> quote\n---\n```\ncode\n```\n",
+        ),
         ("Other", "back to [[Home]]\n日本語 [[ghost]]"),
         ("Notes/Idea", "# Idea\n\n1. one\n2. two"),
     ];
@@ -125,7 +136,9 @@ fn run(seed: u32, vim: bool, events: usize) {
         std::fs::write(p, text).unwrap();
     }
     let out = d.path().join("out");
-    let cfg = Config { vim, ..Config::default() };
+    // each seed starts in another view; F3 switches between them along the way
+    let view = crate::config::ViewMode::ALL[seed as usize % 3];
+    let cfg = Config { vim, view, ..Config::default() };
     let mut app = App::new(Vault::new(d.path()), Some("Home"), Some(&out), cfg);
     app.layout(120, 40);
     app.graph.resize(300, 200, 1.0);
@@ -136,7 +149,7 @@ fn run(seed: u32, vim: bool, events: usize) {
                 let k = KEYS[rng.randbelow(KEYS.len())];
                 if !app.on_event(&Event::Key(k.into())) {
                     // quit asked for: carry on as a fresh app on the same vault
-                    app = App::new(Vault::new(d.path()), None, Some(&out), Config { vim, ..Config::default() });
+                    app = App::new(Vault::new(d.path()), None, Some(&out), Config { vim, view, ..Config::default() });
                     app.layout(120, 40);
                 }
                 if k == "esc" && rng.random() < 0.5 {

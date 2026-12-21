@@ -1,17 +1,18 @@
 //! Drawing the editor pane: header, soft-wrapped Markdown text, selection and status bar.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use crate::clock;
 use crate::editor::{Pos, text_width, wrap};
-use crate::markdown::{BlockState, Kind, highlight, line_states};
+use crate::markdown::{BlockState, Kind, View};
 use crate::plural;
 use crate::screen::{Style, Surface};
 use crate::theme::Theme;
 use crate::vault::Vault;
 use crate::vim::{self, Mode};
 
-use super::EditorPane;
+use super::{EditorPane, Row};
 
 /// Markdown span styles (see markdown::highlight) for a theme.
 pub(super) fn styles(t: &Theme) -> HashMap<Kind, Style> {
@@ -79,6 +80,10 @@ impl EditorPane {
         if self.completion.is_some() {
             self.draw_completion(s, vault);
         }
+        if self.picker.is_some() {
+            self.draw_picker(s);
+            return None;
+        }
         if self.switcher.is_some() {
             return Some(self.draw_switcher(s));
         }
@@ -110,11 +115,39 @@ impl EditorPane {
     }
 
     fn draw_text(&mut self, s: &mut Surface, vault: &Vault) {
-        let (tw, tx) = (self.text_w(), self.text_x());
-        // Keyed by the document too: every newly opened note starts again at version 0.
-        if (self.states.0, self.states.1) != (self.doc_id, self.doc.version) {
-            self.states = (self.doc_id, self.doc.version, line_states(&self.doc.lines));
+        let (rows, cursor) = self.draw_lines(s, vault, (self.text_x(), self.text_w()), self.top, false);
+        (self.rows, self.cursor_xy) = (rows, cursor);
+    }
+
+    /// Side by side: every line rendered, from the raw side's first line, and the line being
+    /// edited marked in the margin.
+    pub fn draw_preview(&mut self, s: &mut Surface, vault: &Vault) {
+        let Some((_, w)) = self.preview else { return };
+        let t = self.theme.clone();
+        let tw = (w - 6).clamp(8, self.max_width.max(8) as i32) as usize;
+        let tx = (w - tw as i32).div_euclid(2);
+        let (rows, _) = self.draw_lines(s, vault, (tx, tw), (self.top.0, 0), true);
+        let mark = Style::new(t.accent, t.base());
+        for (y, row) in rows.iter().enumerate() {
+            if row.li == self.doc.cur.0 {
+                s.put(tx - 2, 2 + y as i32, "▎", mark, None);
+            }
         }
+        (self.preview_rows, self.preview_x) = (rows, tx);
+        s.fill(0, self.h - 1, w, Style::new(t.muted, t.bg(t.status_bar)), ' ');
+    }
+
+    /// Lines from `top` down, wrapped at `tw` cells from column `tx`: as the text shows them, or
+    /// all rendered. Returns the rows drawn and the cursor's cell, if it was drawn.
+    fn draw_lines(
+        &self,
+        s: &mut Surface,
+        vault: &Vault,
+        (tx, tw): (i32, usize),
+        top: (usize, usize),
+        rendered: bool,
+    ) -> (Vec<Row>, Option<(i32, i32)>) {
+        let right = Some(tx + tw as i32 + 1);
         let mut resolved: HashMap<String, bool> = HashMap::new();
         let mut is_resolved = |t: &str| *resolved.entry(t.to_string()).or_insert_with(|| vault.resolve(t).is_some());
         let sel = match &self.vim {
@@ -122,63 +155,73 @@ impl EditorPane {
             None => self.doc.selection(),
         };
         let (cur_r, cur_c) = self.doc.cur;
-        self.rows.clear();
-        let (mut row, (mut li, mut sub)) = (2, self.top);
+        let (mut rows, mut cursor) = (vec![], None);
+        let (mut row, (mut li, mut sub)) = (2, top);
         let bottom = self.h - 1;
         while row < bottom && li < self.doc.lines.len() {
-            let line = &self.doc.lines[li];
-            let state = self.states.2[li];
-            let starts = wrap(line, tw);
-            let spans = highlight(line, state, &mut is_resolved);
+            let state = self.state(li);
+            let view = Rc::new(self.view_with(li, rendered, &mut is_resolved));
+            let text = &view.text;
+            let starts = wrap(text, tw);
+            // rendered text draws a horizontal rule across the text column
+            let rule = view.pieces.first().is_some_and(|p| p.kind == Kind::Hr && !p.verbatim);
             for k in sub..starts.len() {
                 if row >= bottom {
                     break;
                 }
                 let a = starts[k];
-                let b = starts.get(k + 1).copied().unwrap_or(line.len());
+                let b = starts.get(k + 1).copied().unwrap_or(text.len());
                 let last_row = k == starts.len() - 1;
                 if state == BlockState::Code {
                     s.fill(tx - 1, row, tw as i32 + 2, self.styles[&Kind::CodeBlock], ' ');
                 }
-                let mut x = tx;
-                for &(s0, s1, kind) in &spans {
-                    let (lo, hi) = (s0.max(a), s1.min(b));
-                    if lo < hi {
-                        x = s.put(x, row, &line[lo..hi], self.styles[&kind], Some(tx + tw as i32 + 1));
+                if rule {
+                    s.fill(tx, row, tw as i32, self.styles[&Kind::Hr], '─');
+                } else {
+                    let mut x = tx;
+                    for (i, p) in view.pieces.iter().enumerate() {
+                        let end = view.pieces.get(i + 1).map_or(text.len(), |n| n.at);
+                        let (lo, hi) = (p.at.max(a), end.min(b));
+                        if lo < hi {
+                            x = s.put(x, row, &text[lo..hi], self.styles[&p.kind], right);
+                        }
                     }
                 }
                 if let Some(sel) = sel {
-                    self.draw_selection(s, row, li, a, b, last_row, sel);
+                    self.draw_selection(s, (tx, row), li, &view, (a, b), last_row, sel);
                 }
-                if li == cur_r && a <= cur_c && (cur_c < b || last_row) {
-                    self.cursor_xy = Some((tx + text_width(&line[a..cur_c]) as i32, row));
+                let cur = view.to_text(cur_c);
+                if li == cur_r && a <= cur && (cur < b || last_row) {
+                    cursor = Some((tx + text_width(&text[a..cur]) as i32, row));
                 }
-                self.rows.push((li, a, b));
+                rows.push(Row { li, a, b, view: view.clone() });
                 row += 1;
             }
             (li, sub) = (li + 1, 0);
         }
+        (rows, cursor)
     }
 
+    /// The selection's part of a drawn row: [a, b) of line `li` as `view` shows it.
     #[allow(clippy::too_many_arguments)]
     fn draw_selection(
         &self,
         s: &mut Surface,
-        row: i32,
+        (tx, row): (i32, i32),
         li: usize,
-        a: usize,
-        b: usize,
+        view: &View,
+        (a, b): (usize, usize),
         last_row: bool,
         ((r0, c0), (r1, c1)): (Pos, Pos),
     ) {
         if !(r0..=r1).contains(&li) {
             return;
         }
-        let line = &self.doc.lines[li];
-        let lo = if li == r0 { a.max(c0) } else { a };
-        let hi = if li == r1 { b.min(c1) } else { b };
-        let x0 = self.text_x() + text_width(&line[a..lo.min(b).max(a)]) as i32;
-        let mut w = if hi > lo { text_width(&line[lo..hi]) as i32 } else { 0 };
+        let text = &view.text;
+        let lo = if li == r0 { a.max(view.to_text(c0)) } else { a };
+        let hi = if li == r1 { b.min(view.to_text(c1)) } else { b };
+        let x0 = tx + text_width(&text[a..lo.min(b).max(a)]) as i32;
+        let mut w = if hi > lo { text_width(&text[lo..hi]) as i32 } else { 0 };
         if last_row && li < r1 {
             w += 1; // the line break is selected too
         }

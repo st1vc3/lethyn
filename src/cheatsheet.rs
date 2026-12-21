@@ -56,6 +56,7 @@ const EDITING_VIM: Section = Section {
         ("ctrl+z  ctrl+shift+z", "undo / redo"),
         ("ctrl+x  c  v", "cut / copy / paste"),
         ("tab  shift+tab", "indent / outdent"),
+        ("F3  :view", "view: raw · live · side by side"),
         ("cmd+s  :w", "save (notes also autosave)"),
         ("ctrl+q  :q", "quit"),
     ],
@@ -81,6 +82,7 @@ const EDITING: Section = Section {
         ("ctrl+x  c  v", "cut / copy / paste"),
         ("ctrl+a", "select all"),
         ("tab  shift+tab", "indent / outdent"),
+        ("F3  ctrl+r", "view: raw · live · side by side"),
         ("ctrl+s", "save (notes also autosave)"),
     ],
 };
