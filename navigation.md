@@ -125,8 +125,8 @@ empty space pans, and the wheel zooms at the pointer. Panning or zooming stops a
   are settings: `export.gif_fps`, `gif_max_width`, `gif_max_seconds`). Frames only
   change while something moves, so idle time costs no file size.
 - GIF encoding runs in the background, so the app stays responsive.
-- Headless, without a terminal: `uv run main.py --snapshot graph.png` (settled layout) or
-  `uv run main.py --snapshot unfold.gif --seconds 4` (the layout unfolding).
+- Headless, without a terminal: `lethyn --snapshot graph.png` (settled layout) or
+  `lethyn --snapshot unfold.gif --seconds 4` (the layout unfolding).
 
 A typical capture: `F6`, then type a couple of `[[links]]` or click through a few notes, then `F6`.
 With `transparent: true`, exports are still opaque: they're drawn on `colors.background`.
@@ -233,20 +233,20 @@ of each screen at narrow and wide sizes. It was not tested with other people. Th
 
 ## Testing
 
-### Automated (`uv run pytest`, about 25 s)
+### Automated (`cargo test`, about 7 s)
 
 | Layer | What | How |
 |---|---|---|
-| Unit | vault, links, editor buffer, highlighting, graph diffing and animation, physics, file tree, export, input parser, screen diffing, every editor key and mouse action, settings file (parsing, every error message, template round trip), transparent rendering (straight alpha, opaque exports, unpainted cells) | plain pytest (`tests/test_*.py`) |
-| End-to-end | the real `lethyn` process: startup and capability probing, shared-memory and inline image transport, pixel- and cell-coordinate mouse, typing and autocomplete, autosave, clicking nodes and files, both dividers, selection by click/drag/double-click, ctrl+click, wheel, bracketed paste, OSC 52 copy, window resize (SIGWINCH), external edits, F5/F6 export, focus modes, the hold-Esc cheatsheet (with and without key release events), F1, new folder, rename with link updates and trash from the file browser, vim mode with the app's keys on cmd, leaving the window, wide characters, clean exit and terminal restore, a transparent theme from the settings file | `tests/harness.py`: a fake Kitty terminal on a pseudo-terminal (pyte screen); no window, no focus stealing (`tests/test_e2e.py`) |
+| Unit | vault, links, editor buffer, highlighting, graph diffing and animation, physics, file tree, export, input parser, screen diffing, every editor key and mouse action, settings file (parsing, every error message, template round trip), transparent rendering (straight alpha, opaque exports, unpainted cells), Barnes-Hut against the exact sum, huge notes, the cheatsheet fitting any window and font | `#[test]`s next to the code in each `src/*.rs` |
+| Random input | the whole app driven by seeded random keys, clicks, pastes, resizes and notes edited or deleted on disk, in both modes: it must never panic and the cursor must stay in its text (`LETHYN_STRESS_SEEDS` for a deeper run) | `src/app/stress.rs` |
+| Command line | headless PNG and GIF snapshots, demo vault generation, `--init-config`, bad settings stopping before the screen is touched, `--version`, error messages | the real binary as a subprocess (`tests/cli.rs`) |
+| End-to-end | the real `lethyn` process: startup and capability probing, shared-memory and inline image transport, pixel- and cell-coordinate mouse, typing and autocomplete, autosave, clicking nodes and files, both dividers, selection by click/drag/double-click, ctrl+click, wheel, bracketed paste, OSC 52 copy, window resize (SIGWINCH), external edits, saves that fail (the text is rescued on quit), F5/F6 export, focus modes, the hold-Esc cheatsheet (with and without key release events), F1, new folder, rename with link updates and trash from the file browser, vim mode, wide characters, clean exit and terminal restore, a transparent theme from the settings file | `tests/harness/`: a fake Kitty terminal on a pseudo-terminal (vt100 screen); no window, no focus stealing (`tests/e2e.rs`) |
 
-Coverage including the end-to-end runs is about 93%. Run it with:
+Coverage, including the end-to-end runs, with [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov):
 
 ```sh
-uv run --with coverage coverage run -m pytest && uv run --with coverage coverage report
+cargo llvm-cov --html
 ```
-
-(End-to-end lines only count with coverage's subprocess support enabled.)
 
 ### Manual checklist (before a release)
 
@@ -280,7 +280,7 @@ the fake terminal can't stand in for.
 
 - **Graph speed on big vaults:** the layout physics is O(N²). It is smooth to a few hundred notes and
   manages about 20 fps at ~950.
-- **Source-mode editing only:** Markdown shows with highlighting, not rendered as in Obsidian's live preview.
+- **Not rendered yet:** images, callouts, HTML and maths show as typed, and headings keep the text size (`F3` switches back to raw).
 - **No rename, move or delete of notes yet.** Use the file manager; changes are picked up within 2 s.
 - **Some shortcuts depend on the terminal and OS:** macOS may claim `ctrl+←/→`
   (Mission Control); use `alt+←/→` for words. Some keys (`ctrl+enter`, `ctrl+-`) need the kitty

@@ -2,19 +2,15 @@ class Lethyn < Formula
   desc "Markdown vault editor for the terminal with a live, animated link graph"
   homepage "https://github.com/st1vc3/lethyn"
   url "https://github.com/st1vc3/lethyn/releases/download/v0.2.0/lethyn-0.2.0.tar.gz"
-  sha256 "a623bb5a3fa79a5333a855eaf6272f1914e3f13cf981f58e5655043901d814b3"
+  # Filled in when the release is cut: `shasum -a 256 dist/lethyn-0.2.0.tar.gz` (see README.md).
+  sha256 "0000000000000000000000000000000000000000000000000000000000000000"
 
-  depends_on "python@3.13"
+  depends_on "rust" => :build
+
+  conflicts_with "lethyn-python", because: "both install a `lethyn` binary (lethyn-python is the Python version)"
 
   def install
-    # skia-python (the graph renderer) is only published as prebuilt wheels, so dependencies are
-    # installed as wheels, pinned to exact versions and hashes by requirements.lock.
-    python = Formula["python@3.13"].opt_bin/"python3.13"
-    system python, "-m", "venv", libexec
-    pip = libexec/"bin/pip"
-    system pip, "install", "--no-cache-dir", "--only-binary=:all:", "--require-hashes", "-r", "requirements.lock"
-    system pip, "install", "--no-cache-dir", "--no-deps", buildpath
-    bin.install_symlink libexec/"bin/lethyn"
+    system "cargo", "install", "--locked", *std_cargo_args
   end
 
   def caveats

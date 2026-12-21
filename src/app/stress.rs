@@ -1,0 +1,269 @@
+//! Random input against the whole app: whatever happens, it must not panic, and the editor's
+//! cursor must stay inside its text.
+//! Also: how the work scales with a large vault (an ignored test, run on demand).
+
+use super::*;
+use crate::kitty::{Event, Mouse};
+use crate::pyrandom::PyRandom;
+
+const KEYS: &[&str] = &[
+    "a",
+    "b",
+    "é",
+    "日",
+    "🙂",
+    " ",
+    "[",
+    "]",
+    "#",
+    "-",
+    "*",
+    "`",
+    "|",
+    ">",
+    "=",
+    "_",
+    "(",
+    ")",
+    "enter",
+    "backspace",
+    "delete",
+    "tab",
+    "shift+tab",
+    "left",
+    "right",
+    "up",
+    "down",
+    "home",
+    "end",
+    "pageup",
+    "pagedown",
+    "ctrl+home",
+    "ctrl+end",
+    "shift+left",
+    "shift+right",
+    "shift+up",
+    "shift+down",
+    "ctrl+left",
+    "ctrl+right",
+    "alt+backspace",
+    "ctrl+z",
+    "ctrl+shift+z",
+    "ctrl+a",
+    "ctrl+c",
+    "ctrl+x",
+    "ctrl+v",
+    "ctrl+p",
+    "ctrl+n",
+    "esc",
+    "f1",
+    "f2",
+    "f3",
+    "ctrl+g",
+    "ctrl+e",
+    "ctrl+s",
+    "ctrl+enter",
+    "ctrl+alt+left",
+    "ctrl+alt+right",
+    "f5",
+    "y",
+    "n",
+    "A",
+    "r",
+    "d",
+    "c",
+    "p",
+    "u",
+    "v",
+    "V",
+    ":",
+    "/",
+    "?",
+    "g",
+    "G",
+    "x",
+    "J",
+    "~",
+    "w",
+    "e",
+    "o",
+    "O",
+    "i",
+    "I",
+    "$",
+    "0",
+    "1",
+    "2",
+    "3",
+    "f",
+    "t",
+    "%",
+    "ctrl+w",
+    "ctrl+o",
+    "ctrl+i",
+    "ctrl+r",
+    "ctrl+d",
+    "ctrl+u",
+    "ctrl+e",
+    "ctrl+y",
+    "super+g",
+    "super+e",
+    "super+p",
+    "super+s",
+    "super+[",
+    "super+]",
+    "shift+super+n",
+    "z",
+    "h",
+    "j",
+    "k",
+    "l",
+];
+
+fn run(seed: u32, vim: bool, events: usize) {
+    let d = tempfile::tempdir().unwrap();
+    let files = [
+        (
+            "Home",
+            "# Home\n\nSee [[Other]] and [[Notes/Idea|an idea]].\n- item\n  - [ ] task **b** `c`\n> quote\n---\n```\ncode\n```\n",
+        ),
+        ("Other", "back to [[Home]]\n日本語 [[ghost]]"),
+        ("Notes/Idea", "# Idea\n\n1. one\n2. two"),
+    ];
+    for (name, text) in files {
+        let p = d.path().join(format!("{name}.md"));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    let out = d.path().join("out");
+    // each seed starts in another view; F3 switches between them along the way
+    let view = crate::config::ViewMode::ALL[seed as usize % 3];
+    let cfg = Config { vim, view, ..Config::default() };
+    let mut app = App::new(Vault::new(d.path()), Some("Home"), Some(&out), cfg);
+    app.layout(120, 40);
+    app.graph.resize(300, 200, 1.0);
+    let mut rng = PyRandom::new(seed);
+    for step in 0..events {
+        match rng.randbelow(100) {
+            0..70 => {
+                let k = KEYS[rng.randbelow(KEYS.len())];
+                if !app.on_event(&Event::Key(k.into())) {
+                    // quit asked for: carry on as a fresh app on the same vault
+                    app = App::new(Vault::new(d.path()), None, Some(&out), Config { vim, view, ..Config::default() });
+                    app.layout(120, 40);
+                }
+                if k == "esc" && rng.random() < 0.5 {
+                    app.on_event(&Event::Release("esc".into()));
+                }
+            }
+            70..80 => {
+                let (col, row) = (rng.randbelow(130) as i32 - 5, rng.randbelow(45) as i32 - 2);
+                let m = Mouse {
+                    x: col,
+                    y: row,
+                    button: [0, 0, 0, 2, 3, 8, 9][rng.randbelow(7)],
+                    press: rng.random() < 0.6,
+                    motion: rng.random() < 0.4,
+                    wheel: [0, 0, 0, 1, -1][rng.randbelow(5)],
+                    ctrl: rng.random() < 0.1,
+                    shift: rng.random() < 0.1,
+                    leave: rng.random() < 0.03,
+                    ..Mouse::default()
+                };
+                app.on_mouse(m, col, row, col * 3, row * 5);
+            }
+            80..85 => {
+                let text = ["x\ny", "[[Pasted]]", "", "日本\n\n", "  - [ ] task\n"][rng.randbelow(5)];
+                app.on_event(&Event::Paste(text.into()));
+            }
+            85..88 => app.layout(rng.randint(1, 200) as i32, rng.randint(1, 60) as i32),
+            88..91 => {
+                // Someone else edits, creates or deletes notes on disk.
+                let name = ["Home", "Other", "Notes/Idea", "Fresh"][rng.randbelow(4)];
+                let path = d.path().join(format!("{name}.md"));
+                if rng.random() < 0.3 {
+                    let _ = std::fs::remove_file(&path);
+                } else {
+                    let _ = std::fs::write(&path, ["", "short", "[[Home]]\n\n\nend", "日本\n[["][rng.randbelow(4)]);
+                }
+                let _ = path.parent().map(std::fs::create_dir_all);
+                app.rescan();
+            }
+            _ => {
+                app.tick();
+                (app.sync_due, app.save_due) = (Some(0.0), Some(0.0));
+                app.tick();
+                app.graph.update(1.0 / 60.0);
+            }
+        }
+        app.draw_text();
+        if step % 50 == 0 {
+            app.graph.render();
+            app.sheet_image(200, 120, 1.0);
+        }
+        let doc = &app.pane.doc;
+        let (r, c) = doc.cur;
+        assert!(
+            r < doc.lines.len() && doc.lines[r].is_char_boundary(c),
+            "seed {seed} step {step}: cursor {:?}",
+            doc.cur
+        );
+    }
+}
+
+/// How many seeds to try: 3 by default, more with LETHYN_STRESS_SEEDS for a deep run.
+fn seeds() -> u32 {
+    std::env::var("LETHYN_STRESS_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(3)
+}
+
+#[test]
+fn random_input_never_breaks_the_app() {
+    for seed in 1..=seeds() {
+        run(seed, false, 4000);
+    }
+}
+
+#[test]
+fn random_input_never_breaks_the_app_in_vim_mode() {
+    for seed in 1..=seeds() {
+        run(seed + 1000, true, 4000);
+    }
+}
+
+/// How the non-drawing work scales with a large vault (10k notes). Run on demand:
+/// `cargo test --release print_scale_costs -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn print_scale_costs() {
+    let d = tempfile::tempdir().unwrap();
+    crate::vault::write_demo_vault(d.path(), 7, 10_000).unwrap();
+    let t = std::time::Instant::now();
+    let mut v = crate::vault::Vault::new(d.path());
+    eprintln!("first scan {:?} ({} notes)", t.elapsed(), v.notes.len());
+    let t = std::time::Instant::now();
+    v.scan();
+    eprintln!("rescan (nothing changed) {:?}", t.elapsed());
+    let t = std::time::Instant::now();
+    let (n, e) = v.graph();
+    eprintln!("vault.graph {:?} ({} nodes, {} edges)", t.elapsed(), n.len(), e.len());
+    let t = std::time::Instant::now();
+    let mut tree = crate::files::FileTree::default();
+    tree.refresh(&v);
+    eprintln!("file tree refresh {:?}", t.elapsed());
+    let t = std::time::Instant::now();
+    let mut app = crate::app::App::new(v, None, None, crate::config::Config::default());
+    eprintln!("App::new {:?}", t.elapsed());
+    app.layout(200, 60);
+    let t = std::time::Instant::now();
+    for _ in 0..10 {
+        app.draw_text();
+    }
+    eprintln!("draw_text {:?} per frame", t.elapsed() / 10);
+    let t = std::time::Instant::now();
+    app.pane.doc.insert("[[New link]] ");
+    app.sync_links();
+    eprintln!("typing a new link: sync {:?}", t.elapsed());
+    let t = std::time::Instant::now();
+    app.tick();
+    eprintln!("tick {:?}", t.elapsed());
+}

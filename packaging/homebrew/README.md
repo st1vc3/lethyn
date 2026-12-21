@@ -1,29 +1,37 @@
 # Homebrew packaging
 
-`lethyn.rb` is the formula for a personal tap (`st1vc3/homebrew-tap`). It can't go to homebrew-core:
-`skia-python`, the graph renderer, is only published as prebuilt wheels, and core requires
-building from source. The formula makes a venv on Homebrew's `python@3.13` and installs the
-dependencies from `requirements.lock` as wheels, pinned by version and sha256. The app itself goes
-in from the release tarball.
+`lethyn.rb` is the formula for a personal tap (`st1vc3/homebrew-tap`). It builds the Rust binary
+from the source tarball with `cargo install --locked`, so the dependency versions are exactly the
+ones in `Cargo.lock`. Nothing is needed at runtime.
 
 ## Cutting a release
 
+Set the version in `Cargo.toml`, then push a tag for it:
+
 ```sh
-uv export --no-dev --no-emit-project --format requirements-txt -o requirements.lock
-uv build                                   # dist/lethyn-X.Y.Z.tar.gz
-shasum -a 256 dist/lethyn-X.Y.Z.tar.gz     # -> sha256 in lethyn.rb
+git tag v0.2.0 && git push origin v0.2.0
 ```
 
-Then attach the tarball to the GitHub release `vX.Y.Z` of `st1vc3/lethyn`, update `url`/`sha256`
-in `lethyn.rb`, and copy it to `Formula/lethyn.rb` in `st1vc3/homebrew-tap`.
+`.github/workflows/release.yml` checks that the tag matches `Cargo.toml`, tests, and publishes
+the GitHub release with `lethyn-0.2.0.tar.gz` (made by `git archive`), prebuilt binaries, and a
+`.sha256` file for each. Put the tarball's sum into `sha256` in `lethyn.rb` and copy the formula
+to `Formula/lethyn.rb` in `st1vc3/homebrew-tap`. The tarball is attached rather than taken from
+GitHub's automatic source archives so its checksum never changes.
+
+Homebrew downloads the tarball without credentials, so the repository (or at least its
+releases) must be public for `brew install` to work.
 
 ## Testing locally (no GitHub needed)
 
 ```sh
+mkdir -p dist
+git archive --format=tar.gz --prefix=lethyn-0.2.0/ -o dist/lethyn-0.2.0.tar.gz HEAD
 brew tap-new st1vc3/local --no-git
 T=/opt/homebrew/Library/Taps/st1vc3/homebrew-local     # not `brew --repository` on nix-homebrew
 mkdir -p $T/Formula
-sed "s|url \".*\"|url \"file://$PWD/dist/lethyn-0.2.0.tar.gz\"|" packaging/homebrew/lethyn.rb > $T/Formula/lethyn.rb
+sed -e "s|url \".*\"|url \"file://$PWD/dist/lethyn-0.2.0.tar.gz\"|" \
+    -e "s|sha256 \".*\"|sha256 \"$(shasum -a 256 dist/lethyn-0.2.0.tar.gz | cut -d' ' -f1)\"|" \
+    packaging/homebrew/lethyn.rb > $T/Formula/lethyn.rb
 brew trust st1vc3/local
 brew install st1vc3/local/lethyn
 ```

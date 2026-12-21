@@ -1,0 +1,920 @@
+//! Markdown syntax highlighting for the editor: one line at a time, into styled spans.
+//!
+//! Block state that spans lines (fenced code, front matter) comes from `line_states`, so a
+//! visible line can be highlighted without looking at the rest of the document.
+
+use std::rc::Rc;
+use std::sync::LazyLock;
+
+use fancy_regex::Regex as FancyRegex;
+use regex::Regex;
+
+use crate::editor::text_width;
+use crate::vault::{link_name, unquote};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BlockState {
+    Plain,
+    Code,
+    FrontMatter,
+    /// a row of a table: a header, its `|---|` line, and the rows under them
+    Table,
+}
+
+/// What a span of a line is, for styling.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Kind {
+    Text,
+    H1,
+    H2,
+    H3,
+    H4,
+    H5,
+    H6,
+    HeadingMark,
+    Bullet,
+    Task,
+    TaskDone,
+    Done,
+    Quote,
+    QuoteMark,
+    Link,
+    Unresolved,
+    LinkMark,
+    /// the `#` of a link to a heading: `[[Note#Heading]]`, `[[#Heading]]`
+    LinkHash,
+    Url,
+    Bare,
+    Bold,
+    BoldItalic,
+    Italic,
+    MdMark,
+    Strike,
+    Mark,
+    Tag,
+    Code,
+    CodeBlock,
+    Fence,
+    FrontMatter,
+    Hr,
+    /// a footnote reference, `[^1]`
+    Footnote,
+    /// the label that starts a footnote, `[^1]: `
+    FootnoteDef,
+    /// a table's pipes, the space around its cells, and its `|---|` line
+    TableMark,
+    TableHead,
+}
+
+/// start, end (byte offsets), kind
+pub type Span = (usize, usize, Kind);
+
+static FENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(```|~~~)").unwrap());
+static HEADING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(#{1,6})(\s+)").unwrap());
+static QUOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\s*>+\s?)").unwrap());
+static LIST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\s*)([-*+]|\d+[.)])(\s+)(\[([ xX])\](\s|$))?").unwrap());
+
+/// The label that starts a footnote: `[^1]: `.
+static FOOTNOTE_DEF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\[\^([^\]\s]+)\]:[ \t]?").unwrap());
+
+/// How a footnote's label shows: a number as superscript (¹²), anything else in brackets.
+fn footnote_label(id: &str) -> String {
+    const SUP: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
+    if id.bytes().all(|b| b.is_ascii_digit()) {
+        id.bytes().map(|b| SUP[(b - b'0') as usize]).collect()
+    } else {
+        format!("[{id}]")
+    }
+}
+
+/// The footnote under byte column `col`: its id, and whether this is where it is written out
+/// (`[^1]: ...`) rather than a reference to it.
+pub fn footnote_at(line: &str, col: usize) -> Option<(String, bool)> {
+    if let Some(c) = FOOTNOTE_DEF.captures(line)
+        && col <= c.get(0).unwrap().end()
+    {
+        return Some((c[1].to_string(), true));
+    }
+    let mut search = 0;
+    while search <= line.len() {
+        let Ok(Some(m)) = INLINE.captures_from_pos(line, search) else { break };
+        let whole = m.get(0).unwrap();
+        if whole.start() > col {
+            break;
+        }
+        if col <= whole.end()
+            && let Some(id) = m.name("fnid")
+        {
+            return Some((id.as_str().to_string(), false));
+        }
+        search = whole.end().max(whole.start() + 1);
+    }
+    None
+}
+
+/// Where footnote `id` is written out (`def`: its `[^id]: ` line), or first referred to.
+pub fn find_footnote(lines: &[String], id: &str, def: bool) -> Option<(usize, usize)> {
+    let reference = format!("[^{id}]");
+    lines.iter().enumerate().find_map(|(i, line)| {
+        let is_def = FOOTNOTE_DEF.captures(line).is_some_and(|c| &c[1] == id);
+        match (def, is_def) {
+            (true, true) => Some((i, FOOTNOTE_DEF.find(line).unwrap().end())),
+            (false, false) => line.find(&reference).map(|c| (i, c)),
+            _ => None,
+        }
+    })
+}
+
+static DELIMITER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$").unwrap());
+
+/// A table's `|---|:--:|` line.
+fn is_delimiter(line: &str) -> bool {
+    line.contains('|') && DELIMITER.is_match(line)
+}
+
+/// The cells of a table row: each one's content, without the space around it. A pipe that is
+/// escaped or in a code span is text; the pipes at the start and end are optional.
+pub fn row_cells(line: &str) -> Vec<(usize, usize)> {
+    let pipes = |code: bool| {
+        let (b, mut out, mut i, mut open) = (line.as_bytes(), vec![], 0, 0);
+        while i < b.len() {
+            match b[i] {
+                b'\\' => i += 1,
+                b'`' if code => {
+                    let run = b[i..].iter().take_while(|&&c| c == b'`').count();
+                    open = if open == 0 {
+                        run
+                    } else if open == run {
+                        0
+                    } else {
+                        open
+                    };
+                    i += run - 1;
+                }
+                b'|' if open == 0 => out.push(i),
+                _ => {}
+            }
+            i += 1;
+        }
+        (out, open == 0)
+    };
+    // an unclosed backtick is text, as in CommonMark
+    let pipes = match pipes(true) {
+        (p, true) => p,
+        _ => pipes(false).0,
+    };
+    let (lead, trail) = (line.trim_start().starts_with('|'), line.trim_end().ends_with('|'));
+    let mut bounds = vec![];
+    let mut prev = if lead { pipes[0] + 1 } else { 0 };
+    for &p in &pipes[lead as usize..] {
+        bounds.push((prev, p));
+        prev = p + 1;
+    }
+    if !trail || pipes.len() <= lead as usize {
+        bounds.push((prev, line.len()));
+    }
+    bounds
+        .into_iter()
+        .map(|(a, b)| {
+            let cell = &line[a..b];
+            let start = a + (cell.len() - cell.trim_start().len());
+            (start, (a + cell.trim_end().len()).max(start))
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// A table's columns: their widths as rendered (in cells) and alignments.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Table {
+    pub widths: Vec<usize>,
+    pub aligns: Vec<Align>,
+}
+
+/// A line of a table: the table, and which row it is (0: the header, 1: the `|---|` line).
+#[derive(Clone, Debug)]
+pub struct TableRow {
+    pub table: Rc<Table>,
+    pub row: usize,
+}
+
+/// The table each line belongs to, if any (from `line_states`).
+pub fn tables(lines: &[String], states: &[BlockState]) -> Vec<Option<TableRow>> {
+    let mut out = vec![None; lines.len()];
+    let mut i = 0;
+    while i < lines.len() {
+        if states[i] != BlockState::Table {
+            i += 1;
+            continue;
+        }
+        let end = (i..lines.len()).find(|&j| states[j] != BlockState::Table).unwrap_or(lines.len());
+        let delim = &lines[i + 1];
+        let aligns: Vec<Align> = row_cells(delim)
+            .into_iter()
+            .map(|(a, b)| match (delim[a..b].starts_with(':'), delim[a..b].ends_with(':')) {
+                (true, true) => Align::Center,
+                (false, true) => Align::Right,
+                _ => Align::Left,
+            })
+            .collect();
+        let mut widths = vec![1; aligns.len()];
+        for line in lines[i..end].iter().enumerate().filter(|&(r, _)| r != 1).map(|(_, l)| l) {
+            for (k, cell) in row_cells(line).into_iter().enumerate() {
+                let w = text_width(
+                    &View::cell(line, cell, &inline(&line[..cell.1], cell.0, Kind::Text, &mut |_| true), false).text,
+                );
+                match widths.get_mut(k) {
+                    Some(have) => *have = (*have).max(w),
+                    None => widths.push(w.max(1)),
+                }
+            }
+        }
+        let table = Rc::new(Table { widths, aligns });
+        for (r, slot) in out[i..end].iter_mut().enumerate() {
+            *slot = Some(TableRow { table: table.clone(), row: r });
+        }
+        i = end;
+    }
+    out
+}
+
+/// A horizontal rule: three or more of the same `-`, `*` or `_`, maybe spaced out.
+fn is_rule(line: &str) -> bool {
+    let t = line.trim();
+    let Some(c) = t.chars().next().filter(|c| matches!(c, '-' | '*' | '_')) else { return false };
+    t.chars().all(|ch| ch == c || ch.is_whitespace()) && t.chars().filter(|&ch| ch == c).count() >= 3
+}
+static INLINE: LazyLock<FancyRegex> = LazyLock::new(|| {
+    FancyRegex::new(concat!(
+        r"(?P<esc>\\[!-/:-@\[-`{-~])",
+        r"|(?P<code>(?<!`)(?P<tick>`+)(?!`).+?(?<!`)(?P=tick)(?!`))",
+        r"|(?P<wiki>!?\[\[(?P<target>[^\[\]|#^]*)(?P<rest>[^\[\]]*)\]\])",
+        r"|(?P<footnote>\[\^(?P<fnid>[^\]\s]+)\])",
+        r"|(?P<mdlink>!?\[(?P<mdtext>[^\]]*)\]\((?P<url>[^)\s]*)\))",
+        r"|(?P<bare>https?://[^\s<>()\[\]]+)",
+        r"|(?P<bolditalic>(?P<bim>\*\*\*|___)(?=\S).+?(?<=\S)(?P=bim))",
+        r"|(?P<bold>(?P<bm>\*\*|__)(?=\S).+?(?<=\S)(?P=bm))",
+        r"|(?P<italic>(?<![\w*])(?P<im>[*_])(?=[^\s*_]).+?(?<=[^\s*_])(?P=im)(?![\w*]))",
+        r"|(?P<strike>~~(?=\S).+?(?<=\S)~~)",
+        r"|(?P<mark>==(?=\S).+?(?<=\S)==)",
+        r#"|(?P<tag>(?<![\w&#/])#[^\s#.,;:!?"'()\[\]{}]*[A-Za-z_\-/][^\s#.,;:!?"'()\[\]{}]*)"#,
+    ))
+    .unwrap()
+});
+
+/// The block state each line is in (and starts in, for fences).
+pub fn line_states(lines: &[String]) -> Vec<BlockState> {
+    let mut out = Vec::with_capacity(lines.len());
+    let (mut state, mut fence) = (BlockState::Plain, "");
+    for (i, line) in lines.iter().enumerate() {
+        if i == 0 && line.trim() == "---" && lines.len() > 1 {
+            out.push(BlockState::FrontMatter);
+            state = BlockState::FrontMatter;
+            continue;
+        }
+        if state == BlockState::FrontMatter {
+            out.push(BlockState::FrontMatter);
+            if matches!(line.trim(), "---" | "...") {
+                state = BlockState::Plain;
+            }
+            continue;
+        }
+        let m = FENCE.captures(line).map(|c| c.get(1).unwrap().as_str());
+        if state == BlockState::Code {
+            out.push(BlockState::Code);
+            if m == Some(fence) {
+                state = BlockState::Plain;
+            }
+        } else if let Some(f) = m {
+            out.push(BlockState::Code);
+            (state, fence) = (BlockState::Code, f);
+        } else {
+            out.push(BlockState::Plain);
+        }
+    }
+    // A table: a row, a `|---|` line with as many cells, and the rows under them.
+    let mut i = 0;
+    while i + 1 < lines.len() {
+        if out[i] == BlockState::Plain
+            && out[i + 1] == BlockState::Plain
+            && lines[i].contains('|')
+            && is_delimiter(&lines[i + 1])
+            && row_cells(&lines[i]).len() == row_cells(&lines[i + 1]).len()
+        {
+            let mut j = i;
+            while j < lines.len()
+                && out[j] == BlockState::Plain
+                && (j < i + 2 || (lines[j].contains('|') && !lines[j].trim().is_empty()))
+            {
+                out[j] = BlockState::Table;
+                j += 1;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Styled spans covering `line`. `resolved(target)` says whether a wikilink target exists.
+pub fn highlight(line: &str, state: BlockState, resolved: &mut dyn FnMut(&str) -> bool) -> Vec<Span> {
+    match state {
+        BlockState::FrontMatter => return vec![(0, line.len(), Kind::FrontMatter)],
+        BlockState::Code => {
+            let kind = if FENCE.is_match(line) { Kind::Fence } else { Kind::CodeBlock };
+            return vec![(0, line.len(), kind)];
+        }
+        BlockState::Table if is_delimiter(line) => return vec![(0, line.len(), Kind::TableMark)],
+        BlockState::Table => {
+            let mut spans = vec![];
+            let mut pos = 0;
+            for (a, b) in row_cells(line) {
+                if a > pos {
+                    spans.push((pos, a, Kind::TableMark));
+                }
+                spans.extend(inline(&line[..b], a, Kind::Text, resolved));
+                pos = b.max(pos);
+            }
+            if pos < line.len() {
+                spans.push((pos, line.len(), Kind::TableMark));
+            }
+            return spans;
+        }
+        BlockState::Plain => {}
+    }
+    if is_rule(line) {
+        return vec![(0, line.len(), Kind::Hr)];
+    }
+
+    let mut spans = Vec::new();
+    let (mut base, mut pos) = (Kind::Text, 0);
+    if let Some(m) = FOOTNOTE_DEF.find(line) {
+        spans.push((0, m.end(), Kind::FootnoteDef));
+        pos = m.end();
+    } else if let Some(m) = HEADING.captures(line) {
+        base = [Kind::H1, Kind::H2, Kind::H3, Kind::H4, Kind::H5, Kind::H6][m[1].len() - 1];
+        let end = m.get(0).unwrap().end();
+        spans.push((0, end, Kind::HeadingMark));
+        pos = end;
+    } else if let Some(m) = QUOTE.captures(line) {
+        let end = m.get(0).unwrap().end();
+        spans.push((0, end, Kind::QuoteMark));
+        (base, pos) = (Kind::Quote, end);
+    }
+    if base == Kind::Text
+        && let Some(m) = LIST.captures(line)
+    {
+        let (marker, gap) = (m.get(2).unwrap(), m.get(3).unwrap());
+        spans.extend([(0, marker.start(), Kind::Text), (marker.start(), gap.end(), Kind::Bullet)]);
+        pos = gap.end();
+        if let Some(task) = m.get(4) {
+            let done = matches!(&m[5], "x" | "X");
+            spans.push((task.start(), task.start() + 3, if done { Kind::TaskDone } else { Kind::Task }));
+            spans.push((task.start() + 3, task.end(), Kind::Text));
+            pos = task.end();
+            if done {
+                base = Kind::Done;
+            }
+        }
+    }
+    spans.extend(inline(line, pos, base, resolved));
+    spans
+}
+
+fn inline(line: &str, mut pos: usize, base: Kind, resolved: &mut dyn FnMut(&str) -> bool) -> Vec<Span> {
+    let mut spans = Vec::new();
+    let mut search = pos;
+    while search <= line.len() {
+        let Ok(Some(m)) = INLINE.captures_from_pos(line, search) else { break };
+        let whole = m.get(0).unwrap();
+        let (s, e) = (whole.start(), whole.end());
+        if s > pos {
+            spans.push((pos, s, base));
+        }
+        if let Some(target) = m.name("target") {
+            let opener = if line[s..].starts_with('!') { 3 } else { 2 };
+            let t = link_name(target.as_str());
+            let style = if t.is_empty() || resolved(t) { Kind::Link } else { Kind::Unresolved };
+            spans.push((s, s + opener, Kind::LinkMark));
+            let rest = m.name("rest").unwrap().as_str();
+            let hash = s + opener + target.as_str().len();
+            if let Some(bar) = rest.find('|') {
+                let bar = hash + bar;
+                spans.extend([(s + opener, bar + 1, Kind::LinkMark), (bar + 1, e - 2, style)]);
+            } else if rest.starts_with('#') {
+                spans.extend([(s + opener, hash, style), (hash, hash + 1, Kind::LinkHash), (hash + 1, e - 2, style)]);
+            } else {
+                spans.push((s + opener, e - 2, style));
+            }
+            spans.push((e - 2, e, Kind::LinkMark));
+        } else if let Some(text) = m.name("mdtext") {
+            let url = m.name("url").unwrap();
+            spans.extend([
+                (s, text.start(), Kind::LinkMark),
+                (text.start(), text.end(), Kind::Link),
+                (text.end(), url.start(), Kind::LinkMark),
+                (url.start(), url.end(), Kind::Url),
+                (url.end(), e, Kind::LinkMark),
+            ]);
+        } else if m.name("footnote").is_some() {
+            spans.push((s, e, Kind::Footnote));
+        } else if m.name("esc").is_some() {
+            spans.extend([(s, s + 1, Kind::MdMark), (s + 1, e, base)]); // the character as itself
+        } else if m.name("bolditalic").is_some() {
+            spans.extend([(s, s + 3, Kind::MdMark), (s + 3, e - 3, Kind::BoldItalic), (e - 3, e, Kind::MdMark)]);
+        } else if m.name("bold").is_some() || m.name("italic").is_some() {
+            let (style, n) = if m.name("bold").is_some() { (Kind::Bold, 2) } else { (Kind::Italic, 1) };
+            spans.extend([(s, s + n, Kind::MdMark), (s + n, e - n, style), (e - n, e, Kind::MdMark)]);
+        } else {
+            let kind = [("code", Kind::Code), ("bare", Kind::Bare), ("strike", Kind::Strike), ("mark", Kind::Mark)]
+                .into_iter()
+                .find(|(name, _)| m.name(name).is_some())
+                .map_or(Kind::Tag, |(_, k)| k);
+            spans.push((s, e, kind));
+        }
+        pos = e;
+        search = if e > s { e } else { e + line[e..].chars().next().map_or(1, char::len_utf8) };
+    }
+    if pos < line.len() {
+        spans.push((pos, line.len(), base));
+    }
+    spans
+}
+
+/// The link target under byte column `col` (inclusive of the brackets), if any.
+pub fn link_at(line: &str, col: usize) -> Option<String> {
+    let mut search = 0;
+    while search <= line.len() {
+        let Ok(Some(m)) = INLINE.captures_from_pos(line, search) else { break };
+        let whole = m.get(0).unwrap();
+        if whole.start() > col {
+            break;
+        }
+        if whole.start() <= col && col <= whole.end() {
+            if let Some(t) = m.name("target")
+                && !link_name(t.as_str()).is_empty()
+            {
+                return Some(link_name(t.as_str()).to_string());
+            }
+            if let Some(url) = m.name("url")
+                && url.as_str().ends_with(".md")
+                && !url.as_str().contains("://")
+            {
+                let path = unquote(url.as_str());
+                return Some(path[..path.len() - 3].to_string());
+            }
+        }
+        search = whole.end().max(whole.start() + 1);
+    }
+    None
+}
+
+/// The note (empty: this one) and heading of a `[[Note#Heading]]` or `[[#Heading]]` link under
+/// byte column `col`.
+pub fn heading_link_at(line: &str, col: usize) -> Option<(String, String)> {
+    let mut search = 0;
+    while search <= line.len() {
+        let Ok(Some(m)) = INLINE.captures_from_pos(line, search) else { break };
+        let whole = m.get(0).unwrap();
+        if whole.start() > col {
+            break;
+        }
+        if col <= whole.end()
+            && let (Some(target), Some(rest)) = (m.name("target"), m.name("rest"))
+        {
+            let rest = rest.as_str().split('|').next().unwrap_or("");
+            let heading = rest.strip_prefix('#').map(str::trim).filter(|h| !h.is_empty())?;
+            return Some((link_name(target.as_str()).to_string(), heading.to_string()));
+        }
+        search = whole.end().max(whole.start() + 1);
+    }
+    None
+}
+
+/// The text of a heading line (`## Text` -> `Text`), if it is one.
+pub fn heading_text(line: &str) -> Option<&str> {
+    HEADING.find(line).map(|m| line[m.end()..].trim())
+}
+
+/// A run of a line as it is shown: the source range `src` stands for `View::text[at..]` up to
+/// the next piece. A verbatim piece shows its source as it is; others replace or hide it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Piece {
+    pub at: usize,
+    pub src: (usize, usize),
+    pub kind: Kind,
+    pub verbatim: bool,
+}
+
+/// A line as the editor shows it: its source, or with live preview its Markdown rendered, like
+/// Obsidian: markers hidden (`**`, `[[ ]]`, `# `, a link's url) and some drawn as what they mean
+/// (bullets, task boxes, quote bars). Offsets map both ways, so the cursor, selection and mouse
+/// still work in the source.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct View {
+    pub text: String,
+    pub pieces: Vec<Piece>,
+}
+
+impl View {
+    /// The source as it is, styled by `spans`.
+    pub fn source(line: &str, spans: &[Span]) -> View {
+        let mut v = View::default();
+        for &(s, e, kind) in spans.iter().filter(|(s, e, _)| s < e) {
+            v.show(line, (s, e), kind);
+        }
+        v
+    }
+
+    /// Live preview of a line that the cursor is not on. A table's line needs its `table`.
+    pub fn rendered(line: &str, state: BlockState, spans: &[Span], table: Option<&TableRow>) -> View {
+        if let (BlockState::Table, Some(t)) = (state, table) {
+            return View::table_row(line, spans, t);
+        }
+        let mut v = View::default();
+        v.render(line, state, spans);
+        v
+    }
+
+    /// A table row drawn in its columns: cells padded to their width and alignment, split by
+    /// `│`; the `|---|` line as a rule.
+    fn table_row(line: &str, spans: &[Span], t: &TableRow) -> View {
+        let mut v = View::default();
+        let (widths, aligns) = (&t.table.widths, &t.table.aligns);
+        if t.row == 1 {
+            let rule: Vec<String> = widths.iter().map(|&w| "─".repeat(w)).collect();
+            v.replace((0, line.len()), Kind::TableMark, &rule.join("─┼─"));
+            return v;
+        }
+        let cells = row_cells(line);
+        let (mut pos, mut gap) = (0, String::new());
+        for (k, &(a, b)) in cells.iter().enumerate() {
+            let cell = View::cell(line, (a, b), spans, t.row == 0);
+            let w = widths.get(k).copied().unwrap_or(0);
+            let pad = w.saturating_sub(text_width(&cell.text));
+            let (left, right) = match aligns.get(k).copied().unwrap_or(Align::Left) {
+                Align::Left => (0, pad),
+                Align::Right => (pad, 0),
+                Align::Center => (pad / 2, pad - pad / 2),
+            };
+            let sep = if k == 0 { "" } else { " │ " };
+            v.replace((pos, a), Kind::TableMark, &format!("{gap}{sep}{}", " ".repeat(left)));
+            v.append(cell);
+            (pos, gap) = (b.max(pos), " ".repeat(right));
+        }
+        // the cells a short row leaves out, empty
+        for &w in widths.iter().skip(cells.len()) {
+            gap = format!("{gap} │ {}", " ".repeat(w));
+        }
+        v.replace((pos, line.len()), Kind::TableMark, &gap);
+        v
+    }
+
+    /// One table cell, rendered (in bold for the header).
+    fn cell(line: &str, (a, b): (usize, usize), spans: &[Span], header: bool) -> View {
+        let inside: Vec<Span> = spans
+            .iter()
+            .filter(|&&(s, e, _)| s < b && e > a)
+            .map(|&(s, e, k)| (s.max(a), e.min(b), if header && k == Kind::Text { Kind::TableHead } else { k }))
+            .collect();
+        let mut v = View::default();
+        v.render(line, BlockState::Plain, &inside);
+        v
+    }
+
+    /// `other` (pieces of the same line) after these.
+    fn append(&mut self, other: View) {
+        let at = self.text.len();
+        self.pieces.extend(other.pieces.into_iter().map(|p| Piece { at: p.at + at, ..p }));
+        self.text.push_str(&other.text);
+    }
+
+    /// Markdown rendered: markers hidden, some drawn as what they mean.
+    fn render(&mut self, line: &str, state: BlockState, spans: &[Span]) {
+        let task = spans.iter().any(|&(_, _, k)| matches!(k, Kind::Task | Kind::TaskDone));
+        let v = self;
+        for &(s, e, kind) in spans.iter().filter(|(s, e, _)| s < e) {
+            let text = &line[s..e];
+            match kind {
+                Kind::HeadingMark | Kind::MdMark | Kind::LinkMark | Kind::Url => v.replace((s, e), kind, ""),
+                Kind::Bullet if task => v.replace((s, e), kind, ""),
+                Kind::Bullet if matches!(text.as_bytes()[0], b'-' | b'*' | b'+') => {
+                    v.replace((s, s + 1), kind, "•");
+                    v.show(line, (s + 1, e), kind);
+                }
+                Kind::Task => v.replace((s, e), kind, "☐"),
+                Kind::TaskDone => v.replace((s, e), kind, "☑"),
+                Kind::QuoteMark => v.replace((s, e), kind, &text.replace('>', "│")),
+                Kind::Strike | Kind::Mark => v.inner(line, (s, e), 2, kind),
+                Kind::Code => v.inner(line, (s, e), text.bytes().take_while(|&b| b == b'`').count(), kind),
+                // [[#Heading]] shows the heading, [[Note#Heading]] as "Note > Heading", like Obsidian
+                Kind::LinkHash => v.replace((s, e), kind, if line[..s].ends_with("[[") { "" } else { " > " }),
+                Kind::Fence if state == BlockState::Code => {
+                    let fence = FENCE.find(text).map_or(0, |m| m.end());
+                    v.replace((s, s + fence), kind, "");
+                    v.show(line, (s + fence, e), kind);
+                }
+                Kind::Hr => v.replace((s, e), kind, "─"),
+                Kind::Footnote => v.replace((s, e), kind, &footnote_label(&text[2..text.len() - 1])),
+                Kind::FootnoteDef => {
+                    let id = &text[2..text.find(']').unwrap()];
+                    v.replace((s, e), kind, &format!("{} ", footnote_label(id)));
+                }
+                _ => v.show(line, (s, e), kind),
+            }
+        }
+    }
+
+    fn show(&mut self, line: &str, src: (usize, usize), kind: Kind) {
+        if src.0 < src.1 {
+            self.pieces.push(Piece { at: self.text.len(), src, kind, verbatim: true });
+            self.text.push_str(&line[src.0..src.1]);
+        }
+    }
+
+    fn replace(&mut self, src: (usize, usize), kind: Kind, text: &str) {
+        self.pieces.push(Piece { at: self.text.len(), src, kind, verbatim: false });
+        self.text.push_str(text);
+    }
+
+    /// `src` without its `n`-byte markers on both sides.
+    fn inner(&mut self, line: &str, (s, e): (usize, usize), n: usize, kind: Kind) {
+        self.replace((s, s + n), Kind::MdMark, "");
+        self.show(line, (s + n, e - n), kind);
+        self.replace((e - n, e), Kind::MdMark, "");
+    }
+
+    /// The end of piece `i` in the text.
+    fn end(&self, i: usize) -> usize {
+        self.pieces.get(i + 1).map_or(self.text.len(), |p| p.at)
+    }
+
+    /// The source offset shown at text offset `at`: inside a replaced piece, its start.
+    pub fn to_source(&self, at: usize, line_len: usize) -> usize {
+        for (i, p) in self.pieces.iter().enumerate() {
+            if at < self.end(i) {
+                return if p.verbatim { p.src.0 + (at - p.at) } else { p.src.0 };
+            }
+        }
+        line_len
+    }
+
+    /// Where source offset `src` shows in the text: inside a hidden or replaced piece, at its start.
+    pub fn to_text(&self, src: usize) -> usize {
+        for p in &self.pieces {
+            if src < p.src.1 {
+                return if p.verbatim && src >= p.src.0 { p.at + (src - p.src.0) } else { p.at };
+            }
+        }
+        self.text.len()
+    }
+
+    /// The piece shown at text offset `at`, if any.
+    pub fn piece_at(&self, at: usize) -> Option<&Piece> {
+        self.pieces.iter().enumerate().find(|&(i, p)| p.at <= at && at < self.end(i)).map(|(_, p)| p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn styles(line: &str, resolved: bool) -> Vec<(&str, Kind)> {
+        highlight(line, BlockState::Plain, &mut |_| resolved)
+            .into_iter()
+            .filter(|(a, b, _)| a < b)
+            .map(|(a, b, k)| (&line[a..b], k))
+            .collect()
+    }
+
+    #[test]
+    fn spans_cover_the_whole_line_in_order() {
+        let line = "## Title with [[Link]] and **bold** `code` #tag";
+        let spans = highlight(line, BlockState::Plain, &mut |_| true);
+        assert_eq!(spans.iter().map(|&(a, b, _)| &line[a..b]).collect::<String>(), line);
+    }
+
+    #[test]
+    fn spans_cover_every_kind_of_line() {
+        for line in ["  - nested", "- [ ] task", "\t- [x] done", "1. one", "> quote", "# h", "---", "plain"] {
+            let spans = highlight(line, BlockState::Plain, &mut |_| true);
+            let mut at = 0;
+            for &(a, b, _) in &spans {
+                assert_eq!(a, at, "{line:?}: {spans:?}");
+                at = b;
+            }
+            assert_eq!(at, line.len(), "{line:?}: {spans:?}");
+        }
+    }
+
+    #[test]
+    fn link_styles_follow_resolution() {
+        assert!(styles("[[Gone]]", false).contains(&("Gone", Kind::Unresolved)));
+        assert!(styles("[[Here]]", true).contains(&("Here", Kind::Link)));
+        assert!(styles("[[target|shown]]", true).contains(&("shown", Kind::Link)));
+    }
+
+    #[test]
+    fn inline_styles() {
+        let s = styles("**b** _i_ ~~s~~ ==m== #tag https://x.y [t](u.md) `c`", true);
+        for expected in [
+            ("b", Kind::Bold),
+            ("i", Kind::Italic),
+            ("~~s~~", Kind::Strike),
+            ("==m==", Kind::Mark),
+            ("#tag", Kind::Tag),
+            ("https://x.y", Kind::Bare),
+            ("t", Kind::Link),
+            ("u.md", Kind::Url),
+            ("`c`", Kind::Code),
+        ] {
+            assert!(s.contains(&expected), "{expected:?} not in {s:?}");
+        }
+        assert!(!styles("a#b snake_case_name", true).iter().any(|(_, k)| matches!(k, Kind::Tag | Kind::Italic)));
+    }
+
+    #[test]
+    fn block_states() {
+        let lines: Vec<String> =
+            ["---", "a: 1", "---", "text", "```py", "x = 1", "```", "after"].map(String::from).into();
+        use BlockState::*;
+        assert_eq!(line_states(&lines), [FrontMatter, FrontMatter, FrontMatter, Plain, Code, Code, Code, Plain]);
+        assert_eq!(styles("- - -", true), [("- - -", Kind::Hr)]);
+    }
+
+    #[test]
+    fn horizontal_rules() {
+        for line in ["---", "***", "___", " - - - ", "*  *  *  *", "-\t-\t-"] {
+            assert!(is_rule(line), "{line:?}");
+        }
+        for line in ["", "--", "-*-", "--- x", "- - a", "==="] {
+            assert!(!is_rule(line), "{line:?}");
+        }
+        assert!(is_rule(&"- ".repeat(500_000))); // no backtracking blow-up on a huge line
+    }
+
+    #[test]
+    fn task_and_list_markers() {
+        assert_eq!(
+            styles("- [x] done", true)[..4],
+            [("- ", Kind::Bullet), ("[x]", Kind::TaskDone), (" ", Kind::Text), ("done", Kind::Done)]
+        );
+    }
+
+    fn rendered(line: &str, state: BlockState) -> View {
+        View::rendered(line, state, &highlight(line, state, &mut |_| true), None)
+    }
+
+    #[test]
+    fn live_preview_hides_markers_and_draws_blocks() {
+        for (line, shown) in [
+            ("## Title **b**", "Title b"),
+            ("  * item", "  • item"),
+            ("- [ ] open", "☐ open"),
+            ("1. one", "1. one"),
+            ("> q", "│ q"),
+            (">> q", "││ q"),
+            ("[[T|alias]] [[x]] ![[pic.png]]", "alias x pic.png"),
+            ("[text](https://x.y) `c` ~~s~~ ==m== _i_", "text c s m i"),
+            ("***", "─"),
+            ("#tag and https://x.y stay", "#tag and https://x.y stay"),
+            ("***both*** and ___both___", "both and both"),
+            ("``a ` b`` and ```c```", "a ` b and c"),
+            ("\\*not italic\\* \\[\\[not a link\\]\\] a\\\\b", "*not italic* [[not a link]] a\\b"),
+            ("[[#Text]] and [[Notes#Links]] and [[Notes#Links|there]]", "Text and Notes > Links and there"),
+        ] {
+            assert_eq!(rendered(line, BlockState::Plain).text, shown, "{line:?}");
+        }
+        assert_eq!(rendered("```py", BlockState::Code).text, "py");
+        assert_eq!(rendered("```", BlockState::Code).text, "");
+        assert_eq!(rendered("a: **1**", BlockState::FrontMatter).text, "a: **1**");
+    }
+
+    #[test]
+    fn live_preview_offsets_map_both_ways() {
+        let line = "- [x] **Bold** [[T|alias]]";
+        let v = rendered(line, BlockState::Plain);
+        assert_eq!(v.text, "☑ Bold alias");
+        let (bold, shown) = (line.find("Bold").unwrap(), v.text.find("Bold").unwrap());
+        assert_eq!((v.to_text(bold), v.to_source(shown, line.len())), (shown, bold));
+        assert_eq!(v.to_text(bold - 1), shown); // inside a hidden marker: where it would be
+        assert_eq!(v.to_source(0, line.len()), 2); // the box stands for `[x]`
+        assert_eq!(v.to_source(v.text.find("alias").unwrap(), line.len()), line.find("alias").unwrap());
+        assert_eq!((v.to_text(line.len()), v.to_source(v.text.len(), line.len())), (v.text.len(), line.len()));
+        let task = v.piece_at(0).unwrap();
+        assert_eq!((task.kind, task.src), (Kind::TaskDone, (2, 5)));
+
+        let src = View::source(line, &highlight(line, BlockState::Plain, &mut |_| true));
+        assert_eq!(src.text, line);
+        assert!((0..=line.len()).all(|i| src.to_text(i) == i && src.to_source(i, line.len()) == i));
+    }
+
+    #[test]
+    fn escapes_bold_italic_and_long_code_spans() {
+        assert_eq!(styles("***b***", true), [("***", Kind::MdMark), ("b", Kind::BoldItalic), ("***", Kind::MdMark)]);
+        let escaped =
+            [("\\", Kind::MdMark), ("*", Kind::Text), ("x", Kind::Text), ("\\", Kind::MdMark), ("*", Kind::Text)];
+        assert_eq!(styles("\\*x\\*", true), escaped);
+        assert_eq!(styles("``a`b``", true), [("``a`b``", Kind::Code)]);
+        assert!(!styles("`` `", true).iter().any(|(_, k)| *k == Kind::Code));
+        assert!(styles("[[Note#Head]]", true).contains(&("#", Kind::LinkHash)));
+    }
+
+    /// The lines of a note as rendered, tables laid out.
+    fn rendered_note(text: &str) -> Vec<String> {
+        let lines: Vec<String> = text.lines().map(String::from).collect();
+        let states = line_states(&lines);
+        let tables = tables(&lines, &states);
+        (0..lines.len())
+            .map(|i| {
+                let spans = highlight(&lines[i], states[i], &mut |_| true);
+                View::rendered(&lines[i], states[i], &spans, tables[i].as_ref()).text
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tables_line_up_their_columns() {
+        let text = "| Left | Centre | Right |\n|:-----|:------:|------:|\n| a | **b** | 1 |\n| [[Movies]] | `code` | 22 |\n| ☐ | 日本 |\nafter";
+        assert_eq!(
+            rendered_note(text),
+            [
+                "Left   │ Centre │ Right",
+                "───────┼────────┼──────",
+                "a      │   b    │     1",
+                "Movies │  code  │    22",
+                "☐      │  日本  │      ",
+                "after",
+            ]
+        );
+        // without the outer pipes, and with an escaped pipe and one in code
+        let text = "a | b\n--|--\n\\| | `x|y`";
+        assert_eq!(rendered_note(text), ["a │ b  ", "──┼────", "| │ x|y"]);
+        // a link's alias in a table escapes its pipe
+        assert_eq!(rendered_note("a | b\n--|--\n[[Movies\\|films]] | 1")[2], "films │ 1");
+        assert_eq!(link_at("[[Movies\\|films]]", 3).as_deref(), Some("Movies"));
+        let lines: Vec<String> = ["a | b", "--|--", "1 | 2", "", "no | table"].map(String::from).into();
+        use BlockState::*;
+        assert_eq!(line_states(&lines), [Table, Table, Table, Plain, Plain]);
+        // a | in prose, or a delimiter with another number of cells, is no table
+        let lines: Vec<String> = ["a | b", "---", "x | y", "--|--|--"].map(String::from).into();
+        assert_eq!(line_states(&lines), [Plain, Plain, Plain, Plain]);
+    }
+
+    #[test]
+    fn table_cells_map_to_the_source() {
+        let text = "| Left | Right |\n|---|---:|\n| **bold** | 12 |";
+        let lines: Vec<String> = text.lines().map(String::from).collect();
+        let states = line_states(&lines);
+        let tables = tables(&lines, &states);
+        let line = &lines[2];
+        let v = View::rendered(line, states[2], &highlight(line, states[2], &mut |_| true), tables[2].as_ref());
+        assert_eq!(v.text, "bold │    12");
+        assert_eq!(v.to_source(v.text.find("old").unwrap(), line.len()), line.find("old").unwrap());
+        assert_eq!(v.to_source(v.text.find("12").unwrap(), line.len()), line.find("12").unwrap());
+        assert_eq!(highlight(line, states[2], &mut |_| true)[..2], [(0, 2, Kind::TableMark), (2, 4, Kind::MdMark)]);
+    }
+
+    #[test]
+    fn footnotes() {
+        assert_eq!(styles("text[^1] more", true)[1], ("[^1]", Kind::Footnote));
+        assert_eq!(styles("[^note]: what", true), [("[^note]: ", Kind::FootnoteDef), ("what", Kind::Text)]);
+        assert_eq!(rendered("Text[^12] and[^n] [link](x)", BlockState::Plain).text, "Text¹² and[n] link");
+        assert_eq!(rendered("[^1]: A footnote with **bold**.", BlockState::Plain).text, "¹ A footnote with bold.");
+        assert_eq!(footnote_at("see[^1] and", 4), Some(("1".into(), false)));
+        assert_eq!(footnote_at("[^1]: there", 2), Some(("1".into(), true)));
+        assert_eq!(footnote_at("see[^1] and", 9), None);
+        let lines: Vec<String> = ["a[^1]", "b", "[^1]: one", "[^2]: two"].map(String::from).into();
+        assert_eq!(find_footnote(&lines, "1", true), Some((2, 6)));
+        assert_eq!(find_footnote(&lines, "1", false), Some((0, 1)));
+        assert_eq!((find_footnote(&lines, "2", false), find_footnote(&lines, "3", true)), (None, None));
+    }
+
+    #[test]
+    fn heading_links() {
+        let line = "see [[#Intro]], [[Notes#Links|there]] and [[Plain]]";
+        assert_eq!(heading_link_at(line, 6), Some((String::new(), "Intro".into())));
+        assert_eq!(heading_link_at(line, 20), Some(("Notes".into(), "Links".into())));
+        assert_eq!(heading_link_at(line, 46), None);
+        assert_eq!(heading_link_at("[[#]]", 2), None);
+        assert_eq!((heading_text("## Two words "), heading_text("#tag")), (Some("Two words"), None));
+    }
+
+    #[test]
+    fn link_at_finds_targets() {
+        let line = "see [[Alpha#h|a]] and [[Beta]]";
+        assert_eq!(link_at(line, 6).as_deref(), Some("Alpha"));
+        assert_eq!(link_at(line, 4).as_deref(), Some("Alpha"));
+        assert_eq!(link_at(line, 19), None);
+        assert_eq!(link_at(line, 25).as_deref(), Some("Beta"));
+        assert_eq!(link_at("[x](Sub/E%20F.md)", 1).as_deref(), Some("Sub/E F"));
+    }
+}
