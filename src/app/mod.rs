@@ -331,7 +331,7 @@ impl App {
     pub fn sync_links(&mut self) {
         self.sync_due = None;
         let Some(note) = self.pane.note.clone() else { return };
-        if self.vault.set_text(&note, &self.pane.text_for_links()) {
+        if self.vault.set_links(&note, &self.pane.text_for_links()) {
             self.resync(Some(&note));
             self.refresh_meta();
         }
@@ -352,7 +352,7 @@ impl App {
                 self.seen_version = Some(self.pane.doc.version);
                 self.pane.flash("Reloaded: changed on disk");
             } else if self.pane.dirty() {
-                self.vault.set_text(note, &self.pane.text_for_links());
+                self.vault.set_links(note, &self.pane.text_for_links());
                 self.pane.flash("Changed on disk; keeping your edits");
             }
         }

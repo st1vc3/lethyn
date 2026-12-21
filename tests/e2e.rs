@@ -158,6 +158,27 @@ fn new_note_follow_link_creates_file_and_history() {
     k.wait_for("going forward", 3.0, |k| header(k).contains("Ghosty"));
 }
 
+#[test]
+fn a_followed_link_is_still_there_after_going_back() {
+    let c = ctx();
+    let mut k = c.run();
+    k.key(&["ctrl+end"]);
+    k.type_text("Also [[Ghosty");
+    k.key(&["enter"]);
+    k.wait_text("Also [[Ghosty]]", 5.0);
+    let home = c.vault.join("Home.md");
+    k.wait_for("autosave", 4.0, |_| read(&home).contains("[[Ghosty]]"));
+    k.key(&["left", "left", "left", "ctrl+enter"]); // the cursor is inside the link
+    k.wait_for("following the link", 3.0, |k| header(k).contains("Ghosty"));
+    k.key(&["ctrl+alt+left"]);
+    k.wait_for("going back", 3.0, |k| header(k).contains("Home"));
+    assert!(k.text().contains("Also [[Ghosty]]"), "{}", k.text());
+    k.key(&["ctrl+end"]);
+    k.type_text(" more");
+    k.wait_for("autosave", 4.0, |_| read(&home).contains("more"));
+    assert!(read(&home).contains("Also [[Ghosty]] more"), "{}", read(&home));
+}
+
 fn idea_in_tree(k: &FakeKitty) -> bool {
     k.lines()[23..].iter().any(|l| l.chars().take(60).collect::<String>().contains("Idea"))
 }

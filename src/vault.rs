@@ -338,15 +338,22 @@ impl Vault {
     }
 
     // --- in-memory -----------------------------------------------------------------------
-    /// Update a note's text (e.g. from the editor). Returns true if its links changed.
+    /// Update a note's text as it is on disk. Returns true if its links changed.
     pub fn set_text(&mut self, note_id: &str, text: &str) -> bool {
+        let changed = self.set_links(note_id, text);
+        self.notes.get_mut(note_id).unwrap().text = text.into();
+        changed
+    }
+
+    /// Update a note's links from text being edited, leaving its text what is on disk (notes are
+    /// reopened and renames rewrite links from that). Returns true if its links changed.
+    pub fn set_links(&mut self, note_id: &str, text: &str) -> bool {
         if !self.notes.contains_key(note_id) {
             let note = Note { id: note_id.into(), text: String::new(), stamp: Stamp::default(), links: vec![] };
             self.notes.insert(note_id.into(), note);
             self.index();
         }
         let note = self.notes.get_mut(note_id).unwrap();
-        note.text = text.into();
         let links = link_targets(text);
         if links == note.links {
             return false;
