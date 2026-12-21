@@ -50,6 +50,7 @@ impl Ctx {
         ]
         .map(String::from)
         .into();
+        let args = [args, std::mem::take(&mut o.args)].concat();
         let mut k = FakeKitty::start(Path::new(env!("CARGO_BIN_EXE_lethyn")), &args, o);
         k.wait_for("the editor", 10.0, |k| k.line(0).contains("Home"));
         k
@@ -546,11 +547,12 @@ fn external_edit_reloads_the_open_note() {
 #[test]
 fn export_picture_and_gif() {
     let c = ctx();
-    // small GIFs: encoding a full-size one takes a debug build long on a busy CI machine
+    // Small frames and GIFs: the layout settles after a number of frames, and a debug build on a
+    // busy CI machine draws full-size ones (and encodes them) slowly.
     let settings = c.config.join("lethyn/lethyn.yml");
     std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
     std::fs::write(&settings, "export: {gif_fps: 10, gif_max_width: 200}\n").unwrap();
-    let mut k = c.run();
+    let mut k = c.run_with(Options { args: vec!["--scale".into(), "0.25".into()], ..Options::default() });
     k.key(&["f5"]);
     k.wait_for("the PNG", 3.0, |_| !c.files_in_out("png").is_empty());
     k.key(&["f6"]); // reheats the layout, and stops by itself once it settles

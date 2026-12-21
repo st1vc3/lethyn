@@ -164,11 +164,22 @@ pub struct Options {
     /// report key repeat and release (kitty keyboard protocol flag 2), as kitty does
     pub key_events: bool,
     pub env: Vec<(String, String)>,
+    /// more command line arguments for the app
+    pub args: Vec<String>,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { cols: 120, rows: 40, cell: (10, 20), shm: true, pixel_mouse: true, key_events: true, env: vec![] }
+        Options {
+            cols: 120,
+            rows: 40,
+            cell: (10, 20),
+            shm: true,
+            pixel_mouse: true,
+            key_events: true,
+            env: vec![],
+            args: vec![],
+        }
     }
 }
 
