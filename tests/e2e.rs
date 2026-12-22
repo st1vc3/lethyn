@@ -746,3 +746,118 @@ fn vim_mode_edits_saves_and_switches_panes() {
     k.type_text("l");
     k.wait_for("back in the editor", 3.0, |k| k.status().contains("NORMAL"));
 }
+
+fn with_home(c: &Ctx, text: &str) -> PathBuf {
+    let home = c.vault.join("Home.md");
+    std::fs::write(&home, text).unwrap();
+    home
+}
+
+fn with_settings(c: &Ctx, yaml: &str) {
+    let settings = c.config.join("lethyn/lethyn.yml");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(&settings, yaml).unwrap();
+}
+
+#[test]
+fn undo_memory_grows_with_the_edits_not_the_note() {
+    let c = ctx();
+    let big: String = (0..30_000).map(|i| format!("line {i} some words here [[Other]] **bold** `code`\n")).collect();
+    with_home(&c, &big);
+    let mut k = c.run();
+    k.settle(0.3);
+    let before = k.rss_mb();
+    for i in 0..60 {
+        k.type_text(&format!("w{i} ")); // two undo steps a word
+    }
+    k.wait_text("w59", 30.0);
+    let grown = k.rss_mb() - before;
+    assert!(grown < 100.0, "120 undo steps took {grown:.0} MB");
+    k.key(&["ctrl+z", "ctrl+z"]);
+    k.wait_for("the undo", 5.0, |k| !k.text().contains("w59") && k.text().contains("w58"));
+}
+
+#[test]
+fn the_cursor_steps_over_whole_emoji_flags_and_accented_letters() {
+    let c = ctx();
+    let home = with_home(&c, "a👩\u{200d}💻b🇯🇵c\ne\u{301}x\n");
+    let mut k = c.run();
+    k.key(&["ctrl+home", "right", "right"]);
+    k.type_text("X");
+    k.wait_for("autosave", 4.0, |_| read(&home) == "a👩\u{200d}💻Xb🇯🇵c\ne\u{301}x\n");
+    k.key(&["end", "left", "backspace"]); // the whole flag
+    k.wait_for("autosave", 4.0, |_| read(&home) == "a👩\u{200d}💻Xbc\ne\u{301}x\n");
+    k.key(&["down", "home", "right"]);
+    k.type_text("Z");
+    k.wait_for("autosave", 4.0, |_| read(&home) == "a👩\u{200d}💻Xbc\ne\u{301}Zx\n");
+    // End on a row that wraps in the middle of a line of flags stops before a whole flag
+    std::fs::write(&home, "🇯🇵".repeat(80)).unwrap();
+    k.wait_text("Reloaded", 5.0);
+    k.key(&["ctrl+home", "end"]);
+    k.type_text("Y");
+    k.wait_for("autosave", 4.0, |_| read(&home).contains("🇵Y🇯"));
+}
+
+#[test]
+fn bidi_and_other_format_characters_show_as_a_replacement_glyph() {
+    let c = ctx();
+    with_home(&c, "# Home\n\nabc\u{202e}def\u{2066}g\u{200f}h\n");
+    let mut k = c.run();
+    // (the emulated screen drops U+FFFD, so look at what the app sent)
+    let shown = |k: &FakeKitty| String::from_utf8_lossy(&k.raw()).contains("abc\u{fffd}def\u{fffd}g\u{fffd}h");
+    k.wait_for("the replacement glyphs", 5.0, shown);
+    let raw = String::from_utf8_lossy(&k.raw()).into_owned();
+    for ch in ['\u{202e}', '\u{2066}', '\u{200f}'] {
+        assert!(!raw.contains(ch), "{ch:?} sent to the terminal");
+    }
+}
+
+#[test]
+fn a_byte_order_mark_is_invisible_and_kept_on_save() {
+    let c = ctx();
+    let home = with_home(&c, "\u{feff}# Home\n\nbody [[Other]]\n");
+    with_settings(&c, "editor: {view: live}\n");
+    let mut k = c.run();
+    k.wait_text("body [[Other]]", 5.0); // the cursor starts below the title, so its line is raw
+    let (x, y) = find_right(&k, "Home");
+    assert_eq!(k.line(y as usize).chars().nth(x as usize - 1), Some(' '), "the title is a heading");
+    assert!(!k.text().contains('\u{fffd}') && !k.text().contains("# Home"), "{}", k.text());
+    k.type_text("!");
+    k.wait_for("autosave", 4.0, |_| read(&home) == "\u{feff}# Home\n\nbody [[Other]]!\n");
+}
+
+#[test]
+fn tab_indents_the_selected_lines_and_a_no_op_is_no_undo_step() {
+    let c = ctx();
+    let home = with_home(&c, "- a\n- b\n\nplain");
+    let mut k = c.run();
+    k.key(&["ctrl+end"]);
+    k.type_text("Z");
+    k.wait_for("autosave", 4.0, |_| read(&home) == "- a\n- b\n\nplainZ");
+    k.key(&["shift+tab", "ctrl+z"]); // nothing to outdent: ctrl+z takes back the Z
+    k.wait_for("autosave", 4.0, |_| read(&home) == "- a\n- b\n\nplain");
+    k.key(&["ctrl+home", "shift+down", "tab"]); // the selection ends at the start of "- b"
+    k.wait_for("autosave", 4.0, |_| read(&home) == "\t- a\n- b\n\nplain");
+    k.key(&["ctrl+a", "tab"]);
+    k.wait_for("autosave", 4.0, |_| read(&home) == "\t\t- a\n\t- b\n\n\tplain");
+}
+
+#[test]
+fn vim_undo_takes_back_a_whole_insert_and_the_change_that_began_it() {
+    let c = ctx();
+    with_settings(&c, "editor:\n  vim: true\n");
+    let mut k = c.run();
+    k.wait_text("NORMAL", 5.0); // on "See [[Other]]."
+    k.type_text("0iXY Z");
+    k.wait_text("XY ZSee", 3.0);
+    k.key(&["esc"]);
+    k.wait_text("NORMAL", 3.0);
+    k.type_text("u");
+    k.wait_for("the undo", 3.0, |k| k.text().contains("See [[Other]].") && !k.text().contains("XY"));
+    k.type_text("0cwQ");
+    k.wait_text("Q [[Other]].", 3.0);
+    k.key(&["esc"]);
+    k.wait_text("NORMAL", 3.0);
+    k.type_text("u");
+    k.wait_for("the undo", 3.0, |k| k.text().contains("See [[Other]]."));
+}

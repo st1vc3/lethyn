@@ -1,12 +1,15 @@
 //! Text editing core: a line buffer with cursor, selection, undo/redo and soft-wrap layout.
 //!
 //! Positions are (line, column) with the column a byte offset into the line, always on a
-//! character boundary. Layout helpers measure terminal cells (wide CJK/emoji take two, tabs
-//! take TAB). Nothing here touches the terminal.
+//! character boundary. Cursor motions and deletions step over whole character clusters (an
+//! emoji sequence, a flag, a letter with its accents), as `Widths` defines them. Layout helpers
+//! measure terminal cells (wide CJK/emoji take two, tabs take TAB). Nothing here touches the
+//! terminal.
 
 use std::sync::LazyLock;
 
 use regex::Regex;
+use unicode_general_category::{GeneralCategory, get_general_category};
 use unicode_width::UnicodeWidthChar;
 
 use crate::clock;
@@ -27,7 +30,22 @@ pub fn char_width(ch: char) -> usize {
     if matches!(o, 0x200B | 0x200C | 0x200D | 0xFE0F) {
         return 0;
     }
-    ch.width().unwrap_or(1)
+    match get_general_category(ch) {
+        // other invisible format characters (bidi controls, U+FEFF, soft hyphen) are drawn as
+        // a replacement glyph: sent raw, a bidi control reorders what the terminal shows
+        GeneralCategory::Format => 1,
+        GeneralCategory::NonspacingMark | GeneralCategory::EnclosingMark => 0,
+        // Hangul vowels and finals join the syllable before
+        _ if (0x1160..=0x11FF).contains(&o) || (0xD7B0..=0xD7FF).contains(&o) => 0,
+        // wide (East Asian Wide or Fullwidth) or one cell, like the Python version
+        _ => {
+            if ch.width().unwrap_or(1) >= 2 {
+                2
+            } else {
+                1
+            }
+        }
+    }
 }
 
 /// Cell widths as the terminal lays text out. kitty, Ghostty and WezTerm size a whole character
@@ -85,6 +103,54 @@ pub fn next_boundary(s: &str, i: usize) -> usize {
     s[i..].chars().next().map_or(i, |c| i + c.len_utf8())
 }
 
+/// Whether `ch` starts a character cluster whatever comes before it (unless that is U+200D).
+fn starts_cluster(ch: char) -> bool {
+    let o = ch as u32;
+    !matches!(o, 0x200D | 0xFE0F | 0x20E3 | 0x1F3FB..=0x1F3FF | 0xE0020..=0xE007F | 0x1F1E6..=0x1F1FF)
+        && (ch == '\t' || char_width(ch) > 0)
+}
+
+/// Byte offset of the character cluster before `i` (the start of the one holding s[i - 1]).
+pub fn prev_cluster(s: &str, i: usize) -> usize {
+    // back to a character that starts a cluster for sure, then forward like `Widths`
+    let mut from = 0;
+    let mut chars = s[..i].char_indices().rev().peekable();
+    while let Some((j, ch)) = chars.next() {
+        if starts_cluster(ch) && chars.peek().is_none_or(|&(_, before)| before != '\u{200D}') {
+            from = j;
+            break;
+        }
+    }
+    let mut widths = Widths::default();
+    let mut start = from;
+    for (j, ch) in s[from..i].char_indices() {
+        if !widths.next(ch).1 {
+            start = from + j;
+        }
+    }
+    start
+}
+
+/// Byte offset of the character cluster after the one at `i`.
+pub fn next_cluster(s: &str, i: usize) -> usize {
+    if i >= s.len() {
+        return s.len();
+    }
+    let from = prev_cluster(s, next_boundary(s, i));
+    let mut widths = Widths::default();
+    for (j, ch) in s[from..].char_indices() {
+        if !widths.next(ch).1 && j > 0 {
+            return from + j;
+        }
+    }
+    s.len()
+}
+
+/// The start of the character cluster holding `i` (`i` itself at a cluster boundary).
+pub fn cluster_start(s: &str, i: usize) -> usize {
+    if i >= s.len() { s.len() } else { prev_cluster(s, next_boundary(s, i)) }
+}
+
 /// Start offsets of the visual rows of `line` soft-wrapped at `width` cells.
 /// Breaks after spaces when possible; spaces that overflow hang off the row's end.
 pub fn wrap(line: &str, width: usize) -> Vec<usize> {
@@ -96,10 +162,15 @@ pub fn wrap(line: &str, width: usize) -> Vec<usize> {
     let (mut row_start, mut col, mut brk) = (0usize, 0usize, None::<usize>);
     let mut widths = Widths::default();
     let mut cluster = 0; // where the character cluster being read starts
+    let mut after_space = false;
     for (i, ch) in line.char_indices() {
         let (w, joins) = widths.next(ch);
         if !joins {
+            if after_space {
+                brk = Some(i); // a row may start at the cluster after a space
+            }
             cluster = i;
+            after_space = ch == ' ';
         }
         // a cluster that widens (❤ then U+FE0F) at the row's end moves to the next row whole
         if col + w > width && cluster > row_start && ch != ' ' {
@@ -113,9 +184,6 @@ pub fn wrap(line: &str, width: usize) -> Vec<usize> {
             col = text_width(&line[cut..i]);
         }
         col += w;
-        if ch == ' ' {
-            brk = Some(i + 1);
-        }
     }
     starts
 }
@@ -125,7 +193,8 @@ pub fn row_of(starts: &[usize], c: usize) -> usize {
     starts.partition_point(|&s| s <= c) - 1
 }
 
-/// The column within line[start..end] closest to visual offset x.
+/// The column within line[start..end] closest to visual offset x: always the start of a
+/// character cluster (`end` only when it is one).
 pub fn col_at_x(line: &str, start: usize, end: usize, x: i64) -> usize {
     let mut acc = 0.0;
     let mut widths = Widths::default();
@@ -141,7 +210,12 @@ pub fn col_at_x(line: &str, start: usize, end: usize, x: i64) -> usize {
         }
         acc += w;
     }
-    end
+    cluster_start(line, end).max(start)
+}
+
+/// How many lines at the end of `a` and `b` are equal.
+fn same_rev(a: &[String], b: &[String]) -> usize {
+    a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count()
 }
 
 pub fn is_word(ch: char) -> bool {
@@ -157,12 +231,20 @@ pub enum EditKind {
     Other,
 }
 
-#[derive(Clone)]
-struct Snapshot {
+/// One undo (or redo) step: what lines `at..at + len` of the text were before it, and where the
+/// cursor was. Keeping only the lines a step changed makes undo cost what the edit costs, not the
+/// size of the note.
+struct Step {
+    at: usize,
     lines: Vec<String>,
+    /// how many lines the step's lines are in the text now (None: the step changed nothing yet)
+    len: Option<usize>,
     cur: Pos,
     anchor: Option<Pos>,
 }
+
+/// The most undo steps kept.
+const UNDO_STEPS: usize = 500;
 
 pub struct Document {
     pub lines: Vec<String>,
@@ -172,10 +254,12 @@ pub struct Document {
     /// visual column kept across vertical moves
     pub goal_x: Option<usize>,
     pub version: u64,
-    undo: Vec<Snapshot>,
-    redo: Vec<Snapshot>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
     /// (kind, time, cursor) of the open undo group
     group: Option<(EditKind, f64, Pos)>,
+    /// an explicit group (`begin_group`) is open; true once its undo step exists
+    session: Option<bool>,
 }
 
 impl Default for Document {
@@ -195,6 +279,7 @@ impl Document {
             undo: vec![],
             redo: vec![],
             group: None,
+            session: None,
         }
     }
 
@@ -204,8 +289,18 @@ impl Document {
 
     /// Replace everything (e.g. reloaded from disk) as one undoable step.
     pub fn set_text(&mut self, text: &str) {
+        if self.session.is_some() {
+            self.session = Some(false); // the reload is a step of its own
+        }
         self.checkpoint(EditKind::Other);
-        self.lines = text.split('\n').map(String::from).collect();
+        let mut new: Vec<String> = text.split('\n').map(String::from).collect();
+        // only the lines that differ go into the undo step
+        let same = |a: &[String], b: &[String]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
+        let head = same(&self.lines, &new);
+        let room = self.lines.len().min(new.len()) - head;
+        let tail = same_rev(&self.lines[head..], &new[head..]).min(room);
+        let middle: Vec<String> = new.drain(head..new.len() - tail).collect();
+        self.splice(head, self.lines.len() - tail, middle);
         self.cur = self.clamp(self.cur);
         self.anchor = None;
         self.changed();
@@ -269,23 +364,60 @@ impl Document {
         self.goal_x = None;
     }
 
-    /// Start a new undo step unless this edit continues the current one (typing a word).
+    /// Start a new undo step unless this edit continues the current one (typing a word, or
+    /// anything inside `begin_group`).
     fn checkpoint(&mut self, kind: EditKind) {
         let now = clock::now();
-        let continues = matches!(self.group, Some((k, t, cur))
-            if k == kind && kind != EditKind::Other && now - t <= 1.0 && cur == self.cur);
+        let continues = self.session == Some(true)
+            || matches!(self.group, Some((k, t, cur))
+                if k == kind && kind != EditKind::Other && now - t <= 1.0 && cur == self.cur);
         if !continues {
-            self.undo.push(Snapshot { lines: self.lines.clone(), cur: self.cur, anchor: self.anchor });
-            if self.undo.len() > 500 {
+            self.undo.push(Step { at: 0, lines: vec![], len: None, cur: self.cur, anchor: self.anchor });
+            if self.undo.len() > UNDO_STEPS {
                 self.undo.remove(0);
             }
+        }
+        if self.session.is_some() {
+            self.session = Some(true);
         }
         self.redo.clear();
         self.group = None;
     }
 
-    fn end_group(&mut self, kind: EditKind) {
+    /// Replace lines `a..b` with `new`, remembering the old ones in the open undo step.
+    fn splice(&mut self, a: usize, b: usize, new: Vec<String>) {
+        let step = self.undo.last_mut().expect("an edit opens an undo step first");
+        match step.len {
+            None => {
+                (step.at, step.len) = (a, Some(b - a));
+                step.lines = self.lines[a..b].to_vec();
+            }
+            Some(len) => {
+                // grow the step's range to cover a..b: lines outside it are as they were before
+                let (lo, hi) = (a.min(step.at), b.max(step.at + len));
+                let after = self.lines[step.at + len..hi].iter().cloned();
+                step.lines.splice(0..0, self.lines[lo..step.at].iter().cloned());
+                step.lines.extend(after);
+                (step.at, step.len) = (lo, Some(hi - lo));
+            }
+        }
+        step.len = step.len.map(|len| len - (b - a) + new.len());
+        self.lines.splice(a..b, new);
+    }
+
+    fn extend_group(&mut self, kind: EditKind) {
         self.group = if kind != EditKind::Other { Some((kind, clock::now(), self.cur)) } else { None };
+    }
+
+    /// Edits from now until `end_group` undo as one step (vim's insert session, with the change
+    /// that started it).
+    pub fn begin_group(&mut self) {
+        self.session.get_or_insert(false);
+    }
+
+    pub fn end_group(&mut self) {
+        self.session = None;
+        self.group = None;
     }
 
     /// Replace the range [a, b) with `text` and put the cursor after it.
@@ -299,11 +431,11 @@ impl Document {
         let end = (a.0 + last, if last == 0 { head.len() } else { 0 } + new[last].len());
         new[0].insert_str(0, &head);
         new[last].push_str(&tail);
-        self.lines.splice(a.0..=b.0, new);
+        self.splice(a.0, b.0 + 1, new);
         self.cur = end;
         self.anchor = None;
         self.changed();
-        self.end_group(kind);
+        self.extend_group(kind);
     }
 
     pub fn insert(&mut self, text: &str) {
@@ -396,64 +528,86 @@ impl Document {
         }
     }
 
+    /// Tab / shift+tab on the cursor's line or the selected lines (not one the selection only
+    /// touches at its start). Indenting leaves empty lines alone; when nothing changes, there is
+    /// no undo step.
     pub fn indent(&mut self, outdent: bool) {
         let (a, b) = self.selection().unwrap_or((self.cur, self.cur));
-        self.checkpoint(EditKind::Other);
-        for r in a.0..=b.0 {
-            let line = &self.lines[r];
-            let shift = if outdent {
-                let n =
-                    if line.starts_with('\t') { 1 } else { TAB.min(line.len() - line.trim_start_matches(' ').len()) };
-                self.lines[r] = line[n..].to_string();
-                -(n as isize)
-            } else {
-                self.lines[r] = format!("\t{line}");
-                1
-            };
-            let moved = |p: Pos| (r, (p.1 as isize + shift).max(0) as usize);
-            if self.cur.0 == r {
-                self.cur = moved(self.cur);
-            }
-            if let Some(anchor) = self.anchor
-                && anchor.0 == r
-            {
-                self.anchor = Some(moved(anchor));
-            }
+        let last = if b.0 > a.0 && b.1 == 0 { b.0 - 1 } else { b.0 };
+        let shifts: Vec<isize> = self.lines[a.0..=last]
+            .iter()
+            .map(|line| {
+                if outdent {
+                    let n = if line.starts_with('\t') {
+                        1
+                    } else {
+                        TAB.min(line.len() - line.trim_start_matches(' ').len())
+                    };
+                    -(n as isize)
+                } else {
+                    isize::from(!line.is_empty())
+                }
+            })
+            .collect();
+        if shifts.iter().all(|&n| n == 0) {
+            return;
         }
+        self.checkpoint(EditKind::Other);
+        let new = (a.0..=last)
+            .zip(&shifts)
+            .map(|(r, &n)| {
+                let line = &self.lines[r];
+                if n < 0 { line[n.unsigned_abs()..].to_string() } else { "\t".repeat(n as usize) + line }
+            })
+            .collect();
+        self.splice(a.0, last + 1, new);
+        let moved = |p: Pos| match p.0.checked_sub(a.0).and_then(|i| shifts.get(i)) {
+            Some(&n) => (p.0, (p.1 as isize + n).max(0) as usize),
+            None => p,
+        };
+        (self.cur, self.anchor) = (moved(self.cur), self.anchor.map(moved));
         self.changed();
     }
 
     pub fn undo(&mut self) -> bool {
         let Some(s) = self.undo.pop() else { return false };
-        self.redo.push(Snapshot { lines: self.lines.clone(), cur: self.cur, anchor: self.anchor });
-        self.restore(s);
+        let back = self.restore(s);
+        self.redo.push(back);
         true
     }
 
     pub fn redo(&mut self) -> bool {
         let Some(s) = self.redo.pop() else { return false };
-        self.undo.push(Snapshot { lines: self.lines.clone(), cur: self.cur, anchor: self.anchor });
-        self.restore(s);
+        let back = self.restore(s);
+        self.undo.push(back);
         true
     }
 
-    fn restore(&mut self, s: Snapshot) {
-        (self.lines, self.cur, self.anchor) = (s.lines, s.cur, s.anchor);
+    /// Put back what a step remembers; returns the step that goes the other way.
+    fn restore(&mut self, s: Step) -> Step {
+        let (at, len) = (s.at, s.len.map(|_| s.lines.len()));
+        let lines = self.lines.splice(at..at + s.len.unwrap_or(0), s.lines).collect();
+        let back = Step { at, len, lines, cur: self.cur, anchor: self.anchor };
+        (self.cur, self.anchor) = (s.cur, s.anchor);
         self.group = None;
+        if self.session.is_some() {
+            self.session = Some(false); // typing on starts a new step
+        }
         self.changed();
+        back
     }
 
     // --- motions ---------------------------------------------------------------------------
     fn prev(&self, (r, c): Pos) -> Pos {
         if c > 0 {
-            return (r, prev_boundary(&self.lines[r], c));
+            return (r, prev_cluster(&self.lines[r], c));
         }
         if r > 0 { (r - 1, self.lines[r - 1].len()) } else { (r, c) }
     }
 
     fn next(&self, (r, c): Pos) -> Pos {
         if c < self.lines[r].len() {
-            return (r, next_boundary(&self.lines[r], c));
+            return (r, next_cluster(&self.lines[r], c));
         }
         if r + 1 < self.lines.len() { (r + 1, 0) } else { (r, c) }
     }
@@ -463,12 +617,12 @@ impl Document {
             return if r > 0 { (r - 1, self.lines[r - 1].len()) } else { (r, c) };
         }
         let line = &self.lines[r];
-        let before = |c: usize| line[..c].chars().next_back().unwrap();
-        while c > 0 && !is_word(before(c)) {
-            c = prev_boundary(line, c);
+        let before = |c: usize| is_word(line[prev_cluster(line, c)..].chars().next().unwrap());
+        while c > 0 && !before(c) {
+            c = prev_cluster(line, c);
         }
-        while c > 0 && is_word(before(c)) {
-            c = prev_boundary(line, c);
+        while c > 0 && before(c) {
+            c = prev_cluster(line, c);
         }
         (r, c)
     }
@@ -478,12 +632,12 @@ impl Document {
         if c == line.len() {
             return if r + 1 < self.lines.len() { (r + 1, 0) } else { (r, c) };
         }
-        let at = |c: usize| line[c..].chars().next().unwrap();
-        while c < line.len() && !is_word(at(c)) {
-            c = next_boundary(line, c);
+        let at = |c: usize| is_word(line[c..].chars().next().unwrap());
+        while c < line.len() && !at(c) {
+            c = next_cluster(line, c);
         }
-        while c < line.len() && is_word(at(c)) {
-            c = next_boundary(line, c);
+        while c < line.len() && at(c) {
+            c = next_cluster(line, c);
         }
         (r, c)
     }
@@ -531,7 +685,7 @@ impl Document {
             }
         }
         let line = &self.lines[r];
-        let end = if k + 1 < starts.len() { prev_boundary(line, starts[k + 1]) } else { line.len() };
+        let end = if k + 1 < starts.len() { prev_cluster(line, starts[k + 1]) } else { line.len() };
         let col = col_at_x(line, starts[k], end.max(starts[k]), goal as i64);
         self.move_to_keep((r, col), select, true);
     }
@@ -552,7 +706,7 @@ impl Document {
         let line = &self.lines[r];
         let starts = wrap(line, width);
         let k = row_of(&starts, c);
-        let mut target = if k + 1 < starts.len() { prev_boundary(line, starts[k + 1]) } else { line.len() };
+        let mut target = if k + 1 < starts.len() { prev_cluster(line, starts[k + 1]) } else { line.len() };
         if target == c && k + 1 < starts.len() {
             target = line.len();
         }
@@ -577,15 +731,15 @@ impl Document {
     pub fn select_word(&mut self, p: Pos) {
         let (r, c) = self.clamp(p);
         let line = &self.lines[r];
-        let (mut a, mut b) = (c, c);
-        while a > 0 && is_word(line[..a].chars().next_back().unwrap()) {
-            a = prev_boundary(line, a);
+        let (mut a, mut b) = (cluster_start(line, c), cluster_start(line, c));
+        while a > 0 && is_word(line[prev_cluster(line, a)..].chars().next().unwrap()) {
+            a = prev_cluster(line, a);
         }
         while b < line.len() && is_word(line[b..].chars().next().unwrap()) {
-            b = next_boundary(line, b);
+            b = next_cluster(line, b);
         }
         if a == b && b < line.len() {
-            b = next_boundary(line, b);
+            b = next_cluster(line, b);
         }
         self.anchor = Some((r, a));
         self.cur = (r, b);
@@ -742,5 +896,212 @@ mod tests {
         assert_eq!(d.text(), "éx");
         d.select_word((0, 0));
         assert_eq!(d.selected_text(), "éx");
+    }
+
+    /// The lines all undo steps hold.
+    fn undo_lines(d: &Document) -> usize {
+        d.undo.iter().map(|s| s.lines.len()).sum()
+    }
+
+    #[test]
+    fn undo_keeps_only_the_lines_an_edit_changed() {
+        let big: String = (0..20_000).map(|i| format!("line {i}\n")).collect();
+        let mut d = doc(&big, (10_000, 0));
+        for w in 0..150 {
+            d.insert(&format!("w{w} "));
+        }
+        d.newline();
+        d.indent(false);
+        assert!(undo_lines(&d) <= 160, "{} lines kept", undo_lines(&d));
+        let edited = d.text();
+        let changed = format!("{edited}one more line");
+        d.set_text(&changed); // a reload: only what differs
+        assert!(d.undo.last().unwrap().lines.len() <= 2);
+        while d.undo() {}
+        assert_eq!(d.text(), big);
+        while d.redo() {}
+        assert_eq!(d.text(), changed);
+        d.undo();
+        assert_eq!(d.text(), edited);
+    }
+
+    #[test]
+    fn undo_and_redo_restore_every_state_of_random_edits() {
+        let mut seed = 7u64;
+        let mut rand = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n.max(1)
+        };
+        let words = ["a", " ", "\n", "xy\nz", "", "\t- b", "é👩\u{200d}💻"];
+        let mut d = doc("one\ntwo\nthree", (0, 0));
+        let mut states = vec![(d.text(), d.cur)];
+        for _ in 0..400 {
+            let r = rand(d.lines.len());
+            let c = rand(d.lines[r].len() + 1);
+            d.move_to((r, c), false);
+            let r2 = rand(d.lines.len());
+            d.move_to((r2, rand(d.lines[r2].len() + 1)), rand(3) == 0);
+            let before = (d.text(), d.undo.len());
+            match rand(6) {
+                0 | 1 => d.insert(words[rand(words.len())]),
+                2 => d.backspace(rand(2) == 0),
+                3 => d.delete(rand(2) == 0),
+                4 => d.indent(rand(2) == 0),
+                _ => d.set_text(&format!("{}\nend", d.lines[..rand(d.lines.len()) + 1].join("\n"))),
+            }
+            if d.undo.len() > before.1 {
+                states.push((d.text(), d.cur));
+            } else {
+                assert_eq!(d.text(), before.0, "an edit without an undo step changed nothing");
+            }
+        }
+        let fin = d.text();
+        for (text, _) in states.iter().rev().skip(1) {
+            assert!(d.undo());
+            assert_eq!(&d.text(), text);
+        }
+        assert!(!d.undo());
+        while d.redo() {}
+        assert_eq!(d.text(), fin);
+    }
+
+    #[test]
+    fn begin_group_makes_one_undo_step_until_end_group() {
+        let mut d = doc("one two", (0, 4));
+        d.begin_group();
+        d.replace((0, 4), (0, 7), "", EditKind::Other); // vim's cw
+        "XY Z".chars().for_each(|c| d.type_char(c));
+        d.newline();
+        d.type_char('W');
+        d.end_group();
+        assert_eq!(d.text(), "one XY Z\nW");
+        d.type_char('!');
+        d.undo();
+        assert_eq!(d.text(), "one XY Z\nW");
+        d.undo();
+        assert_eq!(d.text(), "one two");
+        d.redo();
+        assert_eq!(d.text(), "one XY Z\nW");
+        // an undo inside a group: what is typed after it is a new step
+        d.begin_group();
+        d.type_char('a');
+        d.undo();
+        d.type_char('b');
+        d.type_char('c');
+        d.end_group();
+        d.undo();
+        assert_eq!(d.text(), "one XY Z\nW");
+    }
+
+    #[test]
+    fn indent_takes_the_lines_a_selection_covers_and_skips_empty_ones() {
+        // a selection ending at the start of a line leaves that line alone
+        let mut d = doc("- a\n- b\n- c", (0, 0));
+        d.move_to((1, 0), true);
+        d.indent(false);
+        assert_eq!(d.text(), "\t- a\n- b\n- c");
+        assert_eq!((d.anchor, d.cur), (Some((0, 1)), (1, 0)));
+        let mut d = doc("- a\n\n  \nb", (0, 0));
+        d.select_all();
+        d.indent(false);
+        assert_eq!(d.text(), "\t- a\n\n\t  \n\tb");
+        // nothing to outdent: no undo step, so ctrl+z undoes the edit before
+        let mut d = doc("x\nplain", (0, 0));
+        d.type_char('Z');
+        d.move_to((1, 2), false);
+        d.indent(true);
+        assert_eq!(d.text(), "Zx\nplain");
+        d.undo();
+        assert_eq!(d.text(), "x\nplain");
+    }
+
+    #[test]
+    fn character_clusters_move_and_delete_as_one() {
+        let zwj = "👩\u{200d}💻";
+        let mut d = doc(&format!("a{zwj}b🇯🇵c"), (0, 0));
+        d.right(false, false);
+        d.right(false, false);
+        d.type_char('X');
+        assert_eq!(d.text(), format!("a{zwj}Xb🇯🇵c"));
+        d.doc_end(false);
+        d.left(false, false);
+        d.backspace(false);
+        assert_eq!(d.text(), format!("a{zwj}Xbc"));
+        d.left(false, false);
+        d.delete(false);
+        assert_eq!(d.text(), format!("a{zwj}Xc"));
+        let mut d = doc("e\u{301}x", (0, 0));
+        d.right(false, false);
+        d.type_char('Z');
+        assert_eq!(d.text(), "e\u{301}Zx");
+        // word moves and double-click take a letter with its accent
+        let mut d = doc("caf\u{65}\u{301} au", (0, 0));
+        d.right(false, true);
+        assert_eq!(d.cur, (0, 6));
+        d.left(false, true);
+        assert_eq!(d.cur, (0, 0));
+        d.select_word((0, 3));
+        assert_eq!(d.selected_text(), "cafe\u{301}");
+        // keycaps, skin tones, tag flags
+        for cluster in
+            ["1\u{fe0f}\u{20e3}", "👍🏽", "🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}", "❤\u{fe0f}"]
+        {
+            let text = format!("<{cluster}>");
+            assert_eq!(next_cluster(&text, 1), 1 + cluster.len(), "{cluster:?}");
+            assert_eq!(prev_cluster(&text, 1 + cluster.len()), 1, "{cluster:?}");
+        }
+        // a run of flag letters pairs up from its start
+        let flags = "🇯🇵🇫🇷🇩";
+        assert_eq!(prev_cluster(flags, flags.len()), 16);
+        assert_eq!(prev_cluster(flags, 16), 8);
+        assert_eq!(cluster_start(flags, 12), 8);
+    }
+
+    #[test]
+    fn end_and_vertical_moves_land_on_whole_clusters_of_wrapped_rows() {
+        for unit in ["🇯🇵", "e\u{301}", "👩\u{200d}💻"] {
+            let line = unit.repeat(60);
+            let mut d = doc(&format!("{}\n{line}", "x".repeat(60)), (1, 0));
+            d.end(false, 20);
+            assert_eq!(cluster_start(&line, d.cur.1), d.cur.1, "End on {unit:?}");
+            assert!(d.cur.1 < line.len());
+            d.move_to((0, 59), false);
+            d.vertical(1, 20, false); // from the end of "x" * 60's last row onto the first wrapped row
+            assert_eq!(d.cur.0, 1);
+            assert_eq!(cluster_start(&line, d.cur.1), d.cur.1, "down onto {unit:?}");
+            let mid = prev_boundary(&line, line.len()); // inside the last cluster
+            assert_eq!(col_at_x(&line, 0, mid, 1000), line.len() - unit.len());
+        }
+    }
+
+    #[test]
+    fn format_characters_take_a_cell_and_stand_alone() {
+        for ch in [
+            '\u{202e}',
+            '\u{202c}',
+            '\u{200e}',
+            '\u{200f}',
+            '\u{2060}',
+            '\u{feff}',
+            '\u{ad}',
+            '\u{61c}',
+            '\u{180e}',
+            '\u{2066}',
+            '\u{e0001}',
+        ] {
+            assert_eq!(char_width(ch), 1, "{ch:?}");
+            assert_eq!(text_width(&format!("a{ch}b")), 3, "{ch:?}");
+            assert_eq!(next_cluster(&format!("a{ch}b"), 0), 1, "{ch:?}");
+        }
+        for ch in ['\u{fe0e}', '\u{301}', '\u{1160}', '\u{d7b0}', '\u{20e3}', '\u{200d}'] {
+            assert_eq!(char_width(ch), 0, "{ch:?}");
+        }
+    }
+
+    #[test]
+    fn wrap_never_breaks_between_a_space_and_its_combining_mark() {
+        let line = "aaaa \u{301}bbbb";
+        let starts = wrap(line, 5);
+        assert!(starts.iter().all(|&s| cluster_start(line, s) == s), "{starts:?}");
     }
 }
