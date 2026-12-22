@@ -3,7 +3,7 @@ class Lethyn < Formula
   homepage "https://github.com/st1vc3/lethyn"
   url "https://github.com/st1vc3/lethyn/releases/download/v0.2.0/lethyn-0.2.0.tar.gz"
   # Filled in when the release is cut: `shasum -a 256 dist/lethyn-0.2.0.tar.gz` (see README.md).
-  sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+  sha256 "5c09b1f90cdd7536b42038ab292700b382441792139fd1e5b05198962ef0e50f"
   license "MIT"
 
   depends_on "rust" => :build
