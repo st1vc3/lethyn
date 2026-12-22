@@ -43,6 +43,8 @@ pub enum Action {
     Rename(String),
     /// `:view [name]`: show Markdown another way (the next view, or the one named)
     View(String),
+    /// `:set fileencoding=utf-8`: write the note in this encoding
+    Encoding(String),
     /// `gf`: follow the link under the cursor
     Follow,
     /// `ctrl+o` / `ctrl+i`
@@ -1888,6 +1890,9 @@ fn command(doc: &mut Document, cmd: &str) -> Vec<Action> {
         "e" | "edit" | "o" | "open" if !arg.is_empty() => vec![Action::Open(arg.into())],
         "rename" | "ren" | "mv" if !arg.is_empty() => vec![Action::Rename(arg.into())],
         "view" => vec![Action::View(arg.into())],
+        "set" | "se" if arg.starts_with("fileencoding=") || arg.starts_with("fenc=") => {
+            vec![Action::Encoding(arg.split_once('=').map_or("", |(_, e)| e).into())]
+        }
         "noh" | "nohlsearch" => vec![],
         n if n.chars().all(|c| c.is_ascii_digit()) => {
             doc.marks.insert('\'', doc.cur);

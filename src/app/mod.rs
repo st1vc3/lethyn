@@ -25,7 +25,7 @@ use crate::markdown::{find_footnote, footnote_at, heading_link_at};
 use crate::pane::{EditorPane, PromptKind};
 use crate::screen::{Style, Surface};
 use crate::theme::Theme;
-use crate::vault::{Edges, Encoding, UNRESOLVED, Vault, note_name};
+use crate::vault::{Edges, Encoding, UNRESOLVED, Vault, note_name, unencodable};
 
 mod input;
 mod notes_ops;
@@ -301,10 +301,11 @@ impl App {
         }
     }
 
-    /// "Opened as ..." when the open note's file is not UTF-8 (it is saved back the same way).
+    /// "Opened as ..." when the open note's file is not UTF-8 (it is saved back the same way),
+    /// and how to make it UTF-8.
     fn opened_as(&self) -> Option<String> {
         let encoding = self.vault.notes.get(self.pane.note.as_deref()?)?.format.encoding;
-        (encoding != Encoding::Utf8).then(|| format!("Opened as {}", encoding.name()))
+        (encoding != Encoding::Utf8).then(|| format!("Opened as {} · F4 saves it as UTF-8", encoding.name()))
     }
 
     pub fn go(&mut self, step: isize) {
@@ -381,22 +382,95 @@ impl App {
         }
     }
 
+    /// Save the open note if it has edits (autosave, and before anything that works on the files).
+    /// When it can't be, the edits stay in the editor, the status bar says why, and it is tried
+    /// again a little later.
     pub fn save(&mut self) {
-        let Some(note) = self.pane.note.clone() else { return };
+        if let Err(e) = self.try_save() {
+            self.save_failed(&e);
+        }
+    }
+
+    /// Say why the note could not be saved: first what matters, and what to do about it.
+    fn save_failed(&mut self, e: &std::io::Error) {
+        let msg = match unencodable(e) {
+            // the way out before the line it is on: what comes last goes first in a narrow window
+            Some(why) => format!(
+                "{} has no {} · F4 saves it as UTF-8 · line {} · your edits are kept",
+                why.encoding.name(),
+                why.shown,
+                why.line
+            ),
+            None => format!("Could not save: {} · your edits are kept, retrying", strerror(e)),
+        };
+        self.pane.flash(&msg);
+    }
+
+    /// Save because the user asked to (ctrl+s, :w). A note its encoding can't hold any more asks
+    /// to be saved as UTF-8 instead.
+    pub fn save_now(&mut self) {
+        match self.try_save() {
+            Ok(()) => self.pane.flash("Saved"),
+            Err(e) => match unencodable(&e) {
+                Some(why) => {
+                    let why = why.to_string();
+                    self.ask_utf8(&why);
+                }
+                None => self.save_failed(&e),
+            },
+        }
+    }
+
+    fn try_save(&mut self) -> std::io::Result<()> {
+        let Some(note) = self.pane.note.clone() else { return Ok(()) };
         if !self.pane.dirty() {
-            return;
+            return Ok(());
         }
         let text = self.pane.doc.text();
         let saved = self.vault.save(&note, &text);
         self.report_conflicts();
         if let Err(e) = saved {
-            self.pane.flash(&format!("Could not save: {} · your edits are kept, retrying", strerror(&e)));
             self.save_due = Some(self.now + SAVE_RETRY);
-            return;
+            return Err(e);
         }
         self.pane.saved_text = text;
         self.save_due = None;
         self.sync_links();
+        Ok(())
+    }
+
+    /// Ask whether to save the open note as UTF-8 (F4, or a save its encoding refused: `why`),
+    /// saying what its encoding lacks, if anything.
+    pub fn ask_utf8(&mut self, why: &str) {
+        let Some(note) = self.pane.note.clone() else { return };
+        let encoding = self.vault.notes.get(&note).map_or(Encoding::Utf8, |n| n.format.encoding);
+        if encoding == Encoding::Utf8 {
+            return self.pane.flash(&format!("“{}” is UTF-8 already", note_name(&note)));
+        }
+        let title = format!("Save “{}” as UTF-8?", note_name(&note));
+        let why = if !why.is_empty() {
+            why.to_string()
+        } else {
+            match self.vault.notes[&note].format.encode(&self.pane.doc.text()) {
+                Err(e) if unencodable(&e).is_some() => strerror(&e),
+                _ => format!("It is {} now", encoding.name()),
+            }
+        };
+        let kind = PromptKind::Utf8 { key: note, why };
+        self.pane.open_prompt(kind, &title, "");
+    }
+
+    /// Save the open note as UTF-8 (with its edits), whatever encoding its file was in.
+    pub fn save_as_utf8(&mut self) -> std::io::Result<String> {
+        let note = self.pane.note.clone().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+        let text = self.pane.doc.text();
+        let saved = self.vault.save_as_utf8(&note, &text);
+        self.report_conflicts();
+        saved?;
+        self.pane.saved_text = text;
+        self.save_due = None;
+        self.sync_links();
+        Ok(format!("Saved “{}” as UTF-8", note_name(&note)))
     }
 
     /// Tell the user about copies kept of notes that changed on disk under their edits.
@@ -1174,6 +1248,8 @@ mod tests {
         app.save();
         assert!(app.pane.message.contains("Could not save") && app.pane.dirty());
         assert!(app.save_due.is_some_and(|t| t >= app.now + 1.0));
+        key(&mut app, "ctrl+s"); // says why, not "Saved"
+        assert!(app.pane.message.starts_with("Could not save"), "{}", app.pane.message);
         mode(0o755);
         assert_eq!(app.save_or_rescue(), None); // writable again: saved, nothing to rescue
         assert!(!app.pane.dirty());
@@ -1454,11 +1530,65 @@ mod tests {
         let mut app = make_app(d.path(), &[("Home", "x")]);
         assert!(app.pane.message.starts_with("hold Esc"));
         app.open("Old", true);
-        assert_eq!(app.pane.message, "Opened as Windows-1252");
+        assert_eq!(app.pane.message, "Opened as Windows-1252 · F4 saves it as UTF-8");
         app.pane.message.clear();
         app.open("Home", true);
         assert_eq!(app.pane.message, "");
         let app = App::new(Vault::new(d.path()), Some("Old"), None, Config::default());
-        assert_eq!(app.pane.message, "Opened as Windows-1252"); // in place of the startup hint
+        assert_eq!(app.pane.message, "Opened as Windows-1252 · F4 saves it as UTF-8"); // in place of the startup hint
+    }
+
+    #[test]
+    fn a_note_its_encoding_cannot_hold_is_saved_as_utf8_only_when_the_user_says_so() {
+        let d = tempfile::tempdir().unwrap();
+        let old = d.path().join("Old.md");
+        std::fs::write(&old, b"caf\xe9\r\nmac\r").unwrap();
+        let mut app = make_app(d.path(), &[("Home", "x")]);
+        app.open("Old", true);
+        typed(&mut app, "😀");
+        app.save();
+        let msg = "Windows-1252 has no “😀” · F4 saves it as UTF-8 · line 1 · your edits are kept";
+        assert_eq!(app.pane.message, msg);
+        // a save asked for asks; n leaves everything as it was
+        key(&mut app, "ctrl+s");
+        let prompt = app.pane.prompt.as_ref().expect("the question");
+        assert_eq!(prompt.title, "Save “Old” as UTF-8?");
+        assert_eq!(
+            prompt.kind,
+            PromptKind::Utf8 { key: "Old".into(), why: "Windows-1252 has no “😀” (line 1)".into() }
+        );
+        key(&mut app, "n");
+        assert!(app.pane.prompt.is_none() && app.pane.dirty());
+        assert_eq!(std::fs::read(&old).unwrap(), b"caf\xe9\r\nmac\r");
+        // F4 asks the same; y writes UTF-8, keeping the line endings
+        key(&mut app, "f4");
+        key(&mut app, "y");
+        assert!(app.pane.prompt.is_none() && !app.pane.dirty());
+        assert_eq!(app.pane.message, "Saved “Old” as UTF-8");
+        assert_eq!(std::fs::read(&old).unwrap(), "😀café\r\nmac\r".as_bytes());
+        assert_eq!(app.vault.notes["Old"].format.encoding, Encoding::Utf8);
+        key(&mut app, "f4");
+        assert_eq!(app.pane.message, "“Old” is UTF-8 already");
+        assert!(app.pane.prompt.is_none());
+    }
+
+    #[test]
+    fn vim_set_fileencoding_converts_to_utf8_and_nothing_else() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("Home.md"), b"caf\xe9\n").unwrap();
+        let cfg = Config { vim: true, ..Config::default() };
+        let mut app = App::new(Vault::new(d.path()), Some("Home"), None, cfg);
+        app.layout(140, 40);
+        let command = |app: &mut App, text: &str| {
+            for k in [":"].into_iter().chain(text.split("").filter(|c| !c.is_empty())).chain(["enter"]) {
+                ev(app, if k == " " { "space" } else { k });
+            }
+        };
+        command(&mut app, "set fenc=latin1");
+        assert!(app.pane.message.starts_with("Can't save as latin1"), "{}", app.pane.message);
+        assert_eq!(std::fs::read(d.path().join("Home.md")).unwrap(), b"caf\xe9\n");
+        command(&mut app, "set fileencoding=utf-8");
+        assert_eq!(app.pane.message, "Saved “Home” as UTF-8");
+        assert_eq!(std::fs::read(d.path().join("Home.md")).unwrap(), "café\n".as_bytes());
     }
 }

@@ -1005,7 +1005,7 @@ fn a_windows_1252_note_is_edited_and_saved_in_windows_1252() {
     k.wait_for("autosave", 4.0, |_| bytes(&home) == after);
     // A character Windows-1252 has no byte for is never dropped or replaced: the save waits.
     k.type_text(" 😀");
-    k.wait_for("the save error", 5.0, |k| k.status().contains("Windows-1252 has no “😀” (line 4)"));
+    k.wait_for("the save error", 5.0, |k| k.status().contains("Windows-1252 has no “😀” · F4 saves it as UTF-8"));
     assert_eq!(bytes(&home), after);
     k.key(&["backspace", "backspace"]);
     k.wait_for("nothing left to save", 3.0, |k| !header(k).contains('●')); // (the text on disk again)
@@ -1107,4 +1107,82 @@ fn vim_replace_mode_types_over_the_text_and_backspace_puts_it_back() {
     vim_save(&mut k, &home, "# Home\n\nXZcdef\n");
     k.type_text("u"); // the whole session undoes as one step
     vim_save(&mut k, &home, "# Home\n\nabcdef\n");
+}
+
+#[test]
+fn an_edit_keeps_every_line_s_own_ending() {
+    let c = ctx();
+    let home = c.vault.join("Home.md");
+    // Windows, Unix and classic Mac line ends in one file, and a last line with none
+    std::fs::write(&home, b"# Home\r\n\r\nSee [[Other]].\nunix\rmac\r\n\rwin\r\nlast").unwrap();
+    let mut k = c.run();
+    k.wait_text("See [[Other]].", 5.0);
+    k.key(&["end"]);
+    k.type_text("!");
+    k.wait_for("autosave", 4.0, |_| bytes(&home) == b"# Home\r\n\r\nSee [[Other]].!\nunix\rmac\r\n\rwin\r\nlast");
+    // a new line ends the way most lines in the file do (\r\n here); the last line still has none
+    k.key(&["enter"]);
+    k.type_text("new");
+    k.key(&["ctrl+end"]);
+    k.type_text(" line");
+    let want = b"# Home\r\n\r\nSee [[Other]].!\nnew\r\nunix\rmac\r\n\rwin\r\nlast line";
+    k.wait_for("autosave", 4.0, |_| bytes(&home) == want);
+}
+
+#[test]
+fn a_note_its_encoding_cannot_hold_is_saved_as_utf8_when_the_user_says_so() {
+    let c = ctx();
+    let home = c.vault.join("Home.md");
+    std::fs::write(&home, b"# Home\r\n\r\ncaf\xe9 See [[Other]].\nmac\rlast\r\n").unwrap();
+    let mut k = c.run();
+    k.wait_for("the notice", 5.0, |k| k.status().contains("Opened as Windows-1252 · F4 saves it as UTF-8"));
+    k.key(&["down"]);
+    k.key(&["end"]);
+    k.type_text(" 😀");
+    // the autosave can't: why, what to do and where fit the status bar of a 60-column pane
+    k.wait_for("the save error", 5.0, |k| {
+        k.status().contains("Windows-1252 has no “😀” · F4 saves it as UTF-8 · line 4")
+    });
+    let before = b"# Home\r\n\r\ncaf\xe9 See [[Other]].\nmac\rlast\r\n";
+    assert_eq!(bytes(&home), before);
+    // saving on purpose asks; no keeps the file as it was
+    k.key(&["ctrl+s"]);
+    k.wait_text("Save “Home” as UTF-8?", 3.0);
+    assert!(k.text().contains("y save it as UTF-8 · n keep it"), "{}", k.text());
+    assert!(k.text().contains("Windows-1252 has no “😀” (line 4)"), "{}", k.text());
+    k.key(&["n"]);
+    k.wait_for("the box to close", 3.0, |k| !k.text().contains("Save “Home” as UTF-8?"));
+    assert_eq!(bytes(&home), before);
+    // F4 asks too; yes writes UTF-8, every line keeping its own ending
+    k.key(&["f4"]);
+    k.wait_text("Save “Home” as UTF-8?", 3.0);
+    assert!(k.text().contains("Windows-1252 has no “😀” (line 4)"), "{}", k.text());
+    k.key(&["y"]);
+    k.wait_for("the UTF-8 file", 3.0, |_| {
+        bytes(&home) == "# Home\r\n\r\ncafé See [[Other]].\nmac 😀\rlast\r\n".as_bytes()
+    });
+    k.wait_for("the message", 3.0, |k| k.status().contains("Saved “Home” as UTF-8"));
+    k.type_text("!");
+    k.wait_for("autosave", 4.0, |_| bytes(&home) == "# Home\r\n\r\ncafé See [[Other]].\nmac 😀!\rlast\r\n".as_bytes());
+    k.key(&["f4"]);
+    k.wait_for("the message", 3.0, |k| k.status().contains("“Home” is UTF-8 already"));
+}
+
+#[test]
+fn vim_set_fileencoding_saves_the_note_as_utf8() {
+    let c = ctx();
+    with_settings(&c, "editor:\n  vim: true\n");
+    let home = c.vault.join("Home.md");
+    std::fs::write(&home, b"# Home\r\n\r\ncaf\xe9\r\n").unwrap();
+    let mut k = c.run();
+    k.wait_text("NORMAL", 5.0);
+    k.type_text("A ✓");
+    k.key(&["esc"]);
+    k.type_text(":w");
+    k.key(&["enter"]);
+    k.wait_text("Save “Home” as UTF-8?", 3.0);
+    k.key(&["esc"]);
+    k.type_text(":set fenc=utf-8");
+    k.key(&["enter"]);
+    k.wait_for("the UTF-8 file", 3.0, |_| bytes(&home) == "# Home\r\n\r\ncafé ✓\r\n".as_bytes());
 }

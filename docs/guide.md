@@ -18,6 +18,7 @@ How to use lethyn. The [README](../README.md) has the pictures.
 | `ctrl+n` | new note |
 | `F2` | rename the open note (links to it are updated) |
 | `F3`, `ctrl+r` | pick the view: raw · live preview · side by side (see Views) |
+| `F4` | save the open note as UTF-8, when its file is in another encoding (it asks first) |
 | `ctrl+s` | save now (notes also autosave 1.5 s after you stop typing; see Settings below) |
 | `ctrl+z` / `ctrl+shift+z` | undo / redo |
 | `ctrl+x/c/v`, `ctrl+a` | cut / copy (to the system clipboard via OSC 52) / paste, select all |
@@ -31,12 +32,22 @@ The editor soft-wraps lines, continues lists when you press enter, and closes `[
 itself, git) are picked up every 2 s. A clean buffer reloads; a buffer with unsaved edits keeps them.
 
 Notes are saved the way their files were written: line endings, a byte order mark, and the
-encoding. Most notes are UTF-8. A UTF-16 file (with a byte order mark) is read as UTF-16, and any
-other file that isn't UTF-8 as Windows-1252, one character per byte; such a note opens with a
-short message ("Opened as Windows-1252") and is saved back the same way, so the bytes you didn't
-edit stay exactly as they were. Type a character the encoding has no room for (an emoji in a
-Windows-1252 note, say) and the note is not saved until you remove it: the message names the
-character and its line. Nothing is lost meanwhile; quitting keeps the text aside and says where.
+encoding. Each line keeps its own ending, `\n` (Unix), `\r\n` (Windows) or `\r` (classic Mac), even
+in a file that mixes them, and a last line without one stays without one: a line you edit keeps
+the ending it had, a new line gets the one most of the file's lines have, and the bytes of the
+lines you didn't touch stay exactly as they were. (Every `\r` ends a line, as it does when you
+paste text.)
+
+Most notes are UTF-8. A UTF-16 file (with a byte order mark) is read as UTF-16, and any other file
+that isn't UTF-8 as Windows-1252, one character per byte; such a note opens with a short message
+("Opened as Windows-1252 · F4 saves it as UTF-8") and is saved back the same way, so the bytes you
+didn't edit stay exactly as they were. Type a character the encoding has no room for (an emoji in
+a Windows-1252 note, say) and the note is not saved: the message names the character, its line,
+and the way out. Remove the character, or save the note as UTF-8: `F4` asks whether to (so does
+`ctrl+s`, which can't save it as it is), and `y` rewrites the file in UTF-8 with your edits, its
+line endings as they were (and without UTF-16's byte order mark, which UTF-8 doesn't need). Any
+time, `F4` makes a note in another encoding UTF-8. Nothing is lost meanwhile; quitting keeps the
+text aside and says where.
 
 ## Views
 
@@ -99,7 +110,7 @@ visual-line modes, counts, operators with motions and text objects (`dw`, `ciw`,
 bracket, registers (`"ayy` `"ap`, `"Ayy` appends, `"0` the last yank, `"_` discards), `/` `?` `n`
 `N` search, `*` `#` for the word under the cursor, `gf` to follow a link, `ctrl+o` `ctrl+i` back
 and forward, `ctrl+w h j k l` between panes, and `:w` `:q` `ZZ` `:e name` `:rename name`
-`:view [raw|live|split]`. In visual mode `p` replaces the selection, `r` every selected character,
+`:view [raw|live|split]` `:set fenc=utf-8` (saves the note as UTF-8, like `F4`). In visual mode `p` replaces the selection, `r` every selected character,
 and `u` `U` `~` change case. Yanks go to the system clipboard too. Searches ignore case unless what
 you type has a capital; `*` and `#` always ignore it.
 
