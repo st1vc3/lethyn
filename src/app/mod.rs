@@ -229,9 +229,9 @@ impl App {
         }
         if app.opened_as().is_none() {
             app.pane.flash(if app.pane.vim.is_some() {
-                "hold Esc for all keys · cmd+p opens notes · i to type"
+                "hold Esc for all keys · cmd+p opens notes · ctrl+t searches them · i to type"
             } else {
-                "hold Esc for all keys · ctrl+p opens notes · [[ links them"
+                "hold Esc for all keys · ctrl+p opens notes · ctrl+t searches them · [[ links them"
             });
         } // else that notice says more
         app

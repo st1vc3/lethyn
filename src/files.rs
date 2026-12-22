@@ -3,6 +3,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::clock;
+use crate::editor::text_width;
 use crate::kitty::Mouse;
 use crate::plural;
 use crate::screen::{Style, Surface};
@@ -227,8 +228,13 @@ impl FileTree {
         let rule = Style::new(if dragging { t.accent } else { t.divider }, base);
         s.fill(0, 0, s.w, rule, '─');
         let title = Style::new(if self.focused { t.accent } else { t.files_muted }, base).bold(self.focused);
-        let x = s.put(2, 0, " Files ", title, None);
-        s.put(x, 0, &format!("{} ", plural(vault.notes.len(), "note")), Style::new(t.files_faint, base), None);
+        // " Files 34 notes ", or shorter in a narrow pane: never a word cut, a space before the rule
+        let n = vault.notes.len();
+        let count = [format!("{} ", plural(n, "note")), format!("{n} "), String::new()];
+        if let Some(count) = count.iter().find(|c| 2 + 7 + text_width(c) as i32 <= s.w) {
+            let x = s.put(2, 0, " Files ", title, None);
+            s.put(x, 0, count, Style::new(t.files_faint, base), None);
+        }
         let now = clock::now();
         for y in 1..s.h {
             let i = self.top + y as usize - 1;

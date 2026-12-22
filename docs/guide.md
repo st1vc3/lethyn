@@ -156,6 +156,8 @@ Each line with a match is a row: the note (its folder dimmed), the line number a
 the matches highlighted and `…` where the line goes on. The open note comes first, as it is in
 the editor, then the others in the order of the file browser. The text is plain, not a pattern,
 and case doesn't matter unless the query has a capital letter (as in vim with `smartcase`).
+In a narrow window, where the lines would be left too little room beside the notes, each note
+gets a row of its own above its lines instead.
 
 `↑ ↓` (or `ctrl+n` `ctrl+p`, `tab` `shift+tab`), `pgup` `pgdn` and the mouse wheel move through
 the rows; `enter` or a click opens the note with the cursor on the match, and `esc` or a click

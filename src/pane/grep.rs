@@ -15,6 +15,50 @@ use super::popups::LAST_WORD;
 
 /// Rows of hits shown at most.
 const ROWS: i32 = 16;
+/// Cells of a hit's text at least: beside its note and line number, else the notes go on rows of
+/// their own above their hits (narrow) ...
+const MIN_TEXT: usize = 20;
+/// ... and there, the line numbers go too when the text would get fewer cells than this.
+const MIN_NARROW_TEXT: usize = 12;
+
+/// A row of the list: a hit, or (in a narrow popup) the note of the hit below it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Row {
+    Note(usize),
+    Hit(usize),
+}
+
+/// How the list is laid out in `inner` cells, for notes up to `widest` cells and line numbers
+/// up to `digits`: (narrow, the note column's width, the line numbers' width (0: none)).
+pub fn columns(inner: usize, widest: usize, digits: usize) -> (bool, usize, usize) {
+    let label = widest.min(inner / 3);
+    if inner >= label + 2 + digits + 2 + MIN_TEXT {
+        (false, label, digits)
+    } else if inner >= digits + 2 + MIN_NARROW_TEXT {
+        (true, 0, digits)
+    } else {
+        (true, 0, 0)
+    }
+}
+
+/// The rows from hit `top` on, `n` at most. Narrow, each note's hits come under a row with its
+/// name, and the first row is always one (the note of the hits shown first); a note's row never
+/// comes last, with none of its hits under it.
+pub fn rows_from(hits: &[crate::grep::Hit], top: usize, n: usize, narrow: bool) -> Vec<Row> {
+    let mut rows = vec![];
+    let mut i = top;
+    while rows.len() < n && i < hits.len() {
+        if narrow && n > 1 && (rows.is_empty() || hits[i].note != hits[i - 1].note) {
+            if rows.len() + 1 == n {
+                break;
+            }
+            rows.push(Row::Note(i));
+        }
+        rows.push(Row::Hit(i));
+        i += 1;
+    }
+    rows
+}
 
 pub struct Grep {
     notes: Notes,
@@ -26,6 +70,8 @@ pub struct Grep {
     pub replace: bool,
     /// x, y, w, first hit row
     pub rect: (i32, i32, i32, i32),
+    /// the rows as they were drawn, top to bottom
+    shown: Vec<Row>,
 }
 
 /// A hit picked: open its note at the match, and search on there with `n`.
@@ -129,7 +175,7 @@ impl EditorPane {
         search.step(vault, STEP);
         let replace = !query.is_empty();
         (self.picker, self.switcher, self.completion) = (None, None, None);
-        self.grep = Some(Grep { notes, search, sel, top: 0, replace, rect: (0, 0, 0, 0) });
+        self.grep = Some(Grep { notes, search, sel, top: 0, replace, rect: (0, 0, 0, 0), shown: vec![] });
     }
 
     pub fn close_grep(&mut self) {
@@ -162,9 +208,20 @@ impl EditorPane {
         !g.search.done
     }
 
+    /// The popup's x and width, and its list's layout (see `columns`).
+    fn grep_geometry(&self) -> (i32, i32, (bool, usize, usize)) {
+        let w = (self.w - 4).min(100);
+        let sr = self.grep.as_ref().map(|g| &g.search);
+        let (widest, last) = sr.map_or((0, 0), |s| (s.widest, s.last_line));
+        (w, (self.w - w).div_euclid(2), columns((w - 6).max(0) as usize, widest, (last + 1).to_string().len()))
+    }
+
+    /// Rows in the list: as many as there are (with the notes' rows, narrow), up to a limit.
     fn grep_rows(&self) -> usize {
-        let hits = self.grep.as_ref().map_or(0, |g| g.search.hits.len());
-        hits.min(ROWS.min(self.h - 8).max(1) as usize)
+        let Some(g) = self.grep.as_ref() else { return 0 };
+        let (_, _, (narrow, _, _)) = self.grep_geometry();
+        let rows = g.search.hits.len() + if narrow { g.search.notes } else { 0 };
+        rows.min(ROWS.min(self.h - 8).max(1) as usize)
     }
 
     /// The hit on row `sel`, once the search has got that far.
@@ -237,8 +294,10 @@ impl EditorPane {
         let n = self.grep_rows() as i32;
         let g = self.grep.as_mut()?;
         let (x, y, w, first) = g.rect;
-        if (x..x + w).contains(&col) && (first..first + n).contains(&row) {
-            g.sel = g.top + (row - first) as usize;
+        if (x..x + w).contains(&col)
+            && let Some(&(Row::Note(i) | Row::Hit(i))) = usize::try_from(row - first).ok().and_then(|r| g.shown.get(r))
+        {
+            g.sel = i; // (a note's row opens its first hit)
             return self.grep_pick(vault);
         }
         let rows = if g.search.query.is_empty() { 0 } else { n.max(1) };
@@ -266,8 +325,7 @@ impl EditorPane {
 
     /// Returns the cursor cell, at the end of the query.
     pub(super) fn draw_grep(&mut self, s: &mut Surface) -> (i32, i32) {
-        let w = (self.w - 4).min(100);
-        let x = (self.w - w).div_euclid(2);
+        let (w, x, (narrow, label_w, digits)) = self.grep_geometry();
         let y = 2;
         let n = self.grep_rows() as i32;
         let t = self.theme.clone();
@@ -312,33 +370,48 @@ impl EditorPane {
         g.rect = (x, y, w, y + 2);
         let hits = &sr.hits;
         let n = n as usize;
+        // the first hit shown: the highlighted one in view, and the last one as low as it goes
         g.sel = g.sel.min(hits.len().saturating_sub(1));
-        if g.sel < g.top {
-            g.top = g.sel;
-        } else if g.sel >= g.top + n {
-            g.top = g.sel + 1 - n;
+        g.top = g.top.min(g.sel);
+        while !hits.is_empty() && !rows_from(hits, g.top, n, narrow).contains(&Row::Hit(g.sel)) {
+            g.top += 1;
         }
-        g.top = g.top.min(hits.len().saturating_sub(n));
-        // columns: note, line number, text
+        let last = Row::Hit(hits.len().saturating_sub(1));
+        while g.top > 0
+            && rows_from(hits, g.top, n, narrow).contains(&last)
+            && rows_from(hits, g.top - 1, n, narrow).contains(&last)
+        {
+            g.top -= 1;
+        }
+        g.shown = rows_from(hits, g.top, n, narrow);
+        // columns: note (wide), line number, text
         let inner = (w - 6).max(0) as usize;
-        let digits = (sr.last_line + 1).to_string().len();
-        let label_w = sr.widest.min(inner / 3);
-        let num_x = x + 3 + label_w as i32 + 2;
-        let text_x = num_x + digits as i32 + 2;
+        let num_x = x + 3 + if narrow { 0 } else { label_w as i32 + 2 };
+        let text_x = num_x + if digits > 0 { digits as i32 + 2 } else { 0 };
         let text_room = (x + w - 3 - text_x).max(0) as usize;
-        for (row, idx) in (g.top..(g.top + n).min(hits.len())).enumerate() {
+        let clip = Some(x + w - 3); // (a popup too narrow for all of it shows what fits)
+        for (row, &r) in g.shown.iter().enumerate() {
             let yy = y + 2 + row as i32;
+            let (Row::Note(idx) | Row::Hit(idx)) = r;
             let hit = &hits[idx];
-            let st = Style::new(t.foreground, if idx == g.sel { t.panel_highlight } else { t.panel });
+            let hi = r == Row::Hit(g.sel);
+            let st = Style::new(t.foreground, if hi { t.panel_highlight } else { t.panel });
             s.fill(x + 1, yy, w - 2, st, ' ');
-            let clip = Some(x + w - 3); // (a popup too narrow for all of it shows what fits)
-            if (row == 0 || hits[idx - 1].note != hit.note) && label_w > 0 {
+            if r == Row::Note(idx) {
+                let (folder, name) = fit_label(&hit.note, inner);
+                let nx = s.put(x + 3, yy, &folder, st.fg(t.muted), clip);
+                s.put(nx, yy, &name, st.fg(t.accent).bold(true), clip);
+                continue;
+            }
+            if !narrow && (row == 0 || hits[idx - 1].note != hit.note) && label_w > 0 {
                 let (folder, name) = fit_label(&hit.note, label_w);
                 let nx = s.put(x + 3, yy, &folder, st.fg(t.muted), clip);
                 s.put(nx, yy, &name, st, clip);
             }
-            let num = (hit.line + 1).to_string();
-            s.put(num_x + (digits - num.len()) as i32, yy, &num, st.fg(t.muted), clip);
+            if digits > 0 {
+                let num = (hit.line + 1).to_string();
+                s.put(num_x + (digits - num.len()) as i32, yy, &num, st.fg(t.muted), clip);
+            }
             if text_room == 0 {
                 continue;
             }
@@ -390,6 +463,33 @@ mod tests {
         let s = snip("日本語のテキスト apple", &[(25, 30)], false, false);
         assert_eq!(shown(&fit_snippet(&s, 14)), "…[apple]");
         assert_eq!(text_width(&shown(&fit_snippet(&s, 25)).replace(['[', ']'], "")), 22);
+    }
+
+    #[test]
+    fn a_narrow_list_puts_the_notes_on_rows_of_their_own() {
+        // wide: the note column, the line numbers and at least MIN_TEXT cells of text
+        assert_eq!(columns(94, 20, 2), (false, 20, 2));
+        assert_eq!(columns(9 + 2 + 2 + 2 + MIN_TEXT, 9, 2), (false, 9, 2));
+        // narrow: the notes go above their hits, then the line numbers go too
+        assert_eq!(columns(9 + 2 + 2 + 2 + MIN_TEXT - 1, 9, 2), (true, 0, 2));
+        assert_eq!(columns(2 + 2 + MIN_NARROW_TEXT, 30, 2), (true, 0, 2));
+        assert_eq!(columns(2 + 2 + MIN_NARROW_TEXT - 1, 30, 2), (true, 0, 0));
+        let hit = |note: &str| crate::grep::Hit {
+            note: note.into(),
+            line: 0,
+            col: 0,
+            snippet: Snippet { text: String::new(), marks: vec![], cut_left: false, cut_right: false },
+        };
+        let hits = [hit("a"), hit("a"), hit("b"), hit("c")];
+        use Row::{Hit as H, Note as N};
+        assert_eq!(rows_from(&hits, 0, 9, false), [H(0), H(1), H(2), H(3)]);
+        assert_eq!(rows_from(&hits, 0, 9, true), [N(0), H(0), H(1), N(2), H(2), N(3), H(3)]);
+        // the first row names the note of the hits under it, even in the middle of a note's hits
+        assert_eq!(rows_from(&hits, 1, 3, true), [N(1), H(1)]);
+        assert_eq!(rows_from(&hits, 1, 4, true), [N(1), H(1), N(2), H(2)]);
+        // and a note's row never comes last, alone
+        assert_eq!(rows_from(&hits, 0, 4, true), [N(0), H(0), H(1)]);
+        assert_eq!(rows_from(&hits, 0, 1, true), [H(0)]);
     }
 
     #[test]

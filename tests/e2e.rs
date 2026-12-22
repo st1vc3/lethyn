@@ -1359,7 +1359,7 @@ fn ctrl_t_in_vim_mode_and_n_goes_on() {
     std::fs::write(&settings, "editor:\n  vim: true\n").unwrap();
     std::fs::write(c.vault.join("Other.md"), "# Other\n\nan Apple\napple pie\nmore apples\n").unwrap();
     // wide: the status bar has room for the cursor's place beside the welcome message
-    let mut k = c.run_with(Options { cols: 200, ..Options::default() });
+    let mut k = c.run_with(Options { cols: 240, ..Options::default() });
     k.wait_text("NORMAL", 5.0);
     k.key(&["ctrl+t"]);
     k.type_text("apple");
@@ -1382,12 +1382,31 @@ fn the_text_search_fits_a_narrow_window() {
     k.type_text("needle");
     k.wait_text("1 line", 3.0);
     let (y, _) = row_with(&k, "…needle");
-    let row: String = k.lines()[y].chars().skip(divider_col(&k) + 1).collect();
-    // the note's name cut, the line cut on both sides, the box's edge clear
-    assert!(row.contains(" A no…ame  1  …needle wo… "), "{row}");
+    let row = |y: usize| k.lines()[y].chars().skip(divider_col(&k) + 1).collect::<String>();
+    // too narrow for a column of notes beside the text: the note on a row of its own above its
+    // hits, which keep the width for the line number and the text (cut on the right)
+    assert!(row(y - 1).starts_with("     A note with a long name  "), "{}", k.text());
+    assert!(row(y).starts_with("     1  …needle word word wo…  "), "{}", k.text());
     let (_, bx) = row_with(&k, "› needle");
     let panel = k.cell(bx as u16 - 2, y as u16).1;
     assert!(panel.is_some() && panel != Some(MARKED), "{panel:?} at {bx} {y}\n{}", k.text());
     k.key(&["esc"]);
     k.wait_for("closed", 3.0, |k| !k.text().contains("needle"));
+}
+
+#[test]
+fn pane_titles_and_hints_shorten_by_whole_words_in_a_narrow_window() {
+    let c = ctx();
+    let k = c.run_with(Options { cols: 40, rows: 14, ..Options::default() });
+    // "── Files 34 ──": the count alone, a space before the rule, no word cut
+    let line = k.lines().into_iter().find(|l| l.contains(" Files ")).expect("the files header");
+    let after = line.split(" Files ").nth(1).unwrap();
+    let count = after.split(' ').next().unwrap();
+    assert!(!count.is_empty() && count.chars().all(|ch| ch.is_ascii_digit()), "{line}");
+    assert!(after[count.len()..].starts_with(" ─"), "{line}");
+    // the welcome message by its whole first clause
+    assert!(k.status().trim_end().ends_with("hold Esc for all keys"), "{}", k.status());
+    drop(k);
+    let k = c.run_with(Options { cols: 200, ..Options::default() });
+    assert!(k.status().contains("ctrl+p opens notes · ctrl+t searches them ·"), "{}", k.status());
 }
