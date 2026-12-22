@@ -110,14 +110,22 @@ visual-line modes, counts, operators with motions and text objects (`dw`, `ciw`,
 bracket, registers (`"ayy` `"ap`, `"Ayy` appends, `"0` the last yank, `"_` discards), `/` `?` `n`
 `N` search, `*` `#` for the word under the cursor, `gf` to follow a link, `ctrl+o` `ctrl+i` back
 and forward, `ctrl+w h j k l` between panes, and `:w` `:q` `ZZ` `:e name` `:rename name`
-`:view [raw|live|split]` `:set fenc=utf-8` (saves the note as UTF-8, like `F4`). In visual mode `p` replaces the selection, `r` every selected character,
-and `u` `U` `~` change case. Yanks go to the system clipboard too. Searches ignore case unless what
-you type has a capital; `*` and `#` always ignore it.
+`:view [raw|live|split]` `:set fenc=utf-8` (saves the note as UTF-8, like `F4`). `@:` runs the
+last `:` command again, and `@@` after it too. In visual mode `p` replaces the selection, `r` every
+selected character, and `u` `U` `~` change case; `gv` selects the last selection again. Yanks go to
+the system clipboard too. Searches ignore case unless what you type has a capital; `*` and `#`
+always ignore it. After `u` or `ctrl+r` the cursor is where vim puts it: at the start of what
+changed.
 
 - **Marks**: `ma` (`a` to `z`) marks the cursor's place in the note, `'a` goes back to its line and
   `` `a `` to the very place; both work after an operator (`d'a`, `` y`a ``). A mark stays with its
   line as lines are added or deleted above it, and goes away with its line. Each note keeps its
   own marks. `''` goes back to where the last jump (`G`, a search, `%`, a mark...) came from.
+  `mA` (`A` to `Z`) marks a place in any note: `'A` or `` `A `` from another note opens it there
+  (`ctrl+o` goes back). Such a mark follows its note when it is renamed and is gone when it is
+  deleted; an operator can't reach into another note (`d'A` there says so). Vim's own marks work
+  too: `'.` the last change, `'[` `']` the start and end of the last change or yank, `'<` `'>` the
+  last visual selection, `'^` where insert mode was left. Marks last until lethyn quits.
 - **Macros**: `qa` records what you type, in every mode, until `q`; `@a` plays it (`3@a` three
   times) and `@@` the last one played again. `qA` adds to macro `a`. A macro stops at the first
   key that fails (a motion that can't move, a search that finds nothing), so a macro that ends
@@ -125,7 +133,9 @@ you type has a capital; `*` and `#` always ignore it.
   meanwhile. Macros are kept apart from the registers, and pasted text isn't recorded.
 - **Replace mode**: `R` types over the text, each character in the place of one, and adds past the
   end of the line. Backspace puts back what was there, `3R` types the text three times, and the
-  whole of it is one undo step that `.` repeats.
+  whole of it is one undo step that `.` repeats. The arrows, Home and End move the cursor as in
+  insert mode; as in vim, what is typed after a move is an undo step of its own, and backspace
+  only moves back over what was typed before it.
 
 Vim commands lethyn doesn't have (`K`, `H`, `Q`, `(`...) do nothing and say so in the status bar.
 The cursor is a block in normal mode, a bar in insert mode and an underline in replace mode, and

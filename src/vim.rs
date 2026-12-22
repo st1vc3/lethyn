@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use crate::editor::{Document, EditKind, Pos, cluster_start, col_at_x, next_cluster, prev_cluster, text_width};
+use crate::editor::{Document, EditKind, Pos, Undone, cluster_start, col_at_x, next_cluster, prev_cluster, text_width};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Mode {
@@ -47,6 +47,12 @@ pub enum Action {
     Encoding(String),
     /// `gf`: follow the link under the cursor
     Follow,
+    /// `'A` `` `A ``: open the note mark A is in and go to the mark (`line`: to its line)
+    GoMark {
+        note: String,
+        mark: char,
+        line: bool,
+    },
     /// `ctrl+o` / `ctrl+i`
     Back,
     Forward,
@@ -82,6 +88,11 @@ const UNSUPPORTED: [&str; 11] = ["&", "(", ")", "\\", "|", "K", "H", "L", "M", "
 const TAKES_ARG: [&str; 2] = ["[", "]"];
 /// Motions that jump: the cursor's place before one is the `''` mark.
 const JUMPS: [&str; 10] = ["G", "%", "{", "}", "n", "N", "*", "#", "'", "`"];
+/// Marks of places in the text that vim keeps itself: the last change, the start and end of the
+/// last change or yank, of the last visual selection, and where insert mode was left.
+const SPECIAL_MARKS: &str = ".[]<>^";
+/// A mark's column meaning the end of its line (vim's MAXCOL): whole lines yanked or shifted.
+const LINE_END: usize = usize::MAX;
 
 const SPACE: u32 = 0;
 const WORD: u32 = 1;
@@ -312,6 +323,8 @@ struct Replaced {
     old: Vec<Option<String>>,
     typed: String,
     count: usize,
+    /// the cursor moved (an arrow key, a click): what is typed next is a new change, as in vim
+    moved: bool,
 }
 
 #[derive(Default)]
@@ -352,7 +365,19 @@ pub struct Vim {
     change: Option<Change>,
     /// the text and cursor offset when that insert began
     insert_from: Option<(String, usize)>,
+    /// where typing began in insert or replace mode (`'[` when it ends)
+    insert_start: Option<Pos>,
     replaying: bool,
+    /// the open note (its name), for the marks A-Z
+    note: String,
+    /// A-Z: the note each of these marks is in (the place is in that note's marks, so it follows
+    /// the note's edits like the others)
+    file_marks: HashMap<char, String>,
+    /// per note: the mode of the last visual selection, and whether the cursor was at its start
+    /// (`gv` selects it again)
+    visuals: HashMap<String, (Mode, bool)>,
+    /// the last `:` command, for `@:`
+    last_cmd: Option<String>,
 }
 
 fn line_len(doc: &Document, r: usize) -> usize {
@@ -511,6 +536,43 @@ impl Vim {
         (self.op_search, self.change, self.insert_from, self.replaced) = (None, None, None, None);
     }
 
+    /// A note was opened, with the marks it had: the marks A-Z set in other notes since are not
+    /// its any more. Like a file vim reads, its text was all changed (`'[` `']`) unless it was
+    /// open before.
+    pub fn enter_note(&mut self, doc: &mut Document, note: &str) {
+        self.note = note.to_string();
+        let mine = |c: &char| self.file_marks.get(c).is_some_and(|n| n == note);
+        doc.marks.retain(|c, _| !c.is_ascii_uppercase() || mine(c));
+        if !doc.marks.contains_key(&'[') {
+            doc.marks.insert('[', (0, 0));
+            doc.marks.insert(']', (doc.lines.len() - 1, 0));
+        }
+    }
+
+    /// A note was renamed (or moved): its marks go with it.
+    pub fn renamed(&mut self, old: &str, new: &str) {
+        for note in self.file_marks.values_mut().filter(|n| *n == old) {
+            *note = new.to_string();
+        }
+        if let Some(v) = self.visuals.remove(old) {
+            self.visuals.insert(new.to_string(), v);
+        }
+        if self.note == old {
+            self.note = new.to_string();
+        }
+    }
+
+    /// Forget the marks in notes that are gone (deleted).
+    pub fn forget(&mut self, exists: impl Fn(&str) -> bool) {
+        self.file_marks.retain(|_, n| exists(n));
+        self.visuals.retain(|n, _| exists(n));
+    }
+
+    /// Mark `mark` (A-Z) is gone: its note is gone or no longer has it.
+    pub fn lost_mark(&mut self, mark: char) {
+        self.file_marks.remove(&mark);
+    }
+
     /// Text pasted in replace mode is typed over the line.
     pub fn paste(&mut self, doc: &mut Document, text: &str) {
         for ch in text.replace("\r\n", "\n").replace('\r', "\n").chars() {
@@ -539,6 +601,15 @@ impl Vim {
 
     fn replace_char(&mut self, doc: &mut Document, ch: char) {
         let Some(rep) = self.replaced.as_mut() else { return };
+        if std::mem::take(&mut rep.moved) {
+            // typing again after the cursor moved: a new change, which `.` repeats as an insert
+            // (vim's "pretend we start an insert again")
+            rep.typed.clear();
+            self.insert_start = Some(doc.cur);
+            if !self.replaying {
+                self.change = Some(Change { reg: None, count: 0, keys: vec!["i".into()], text: None });
+            }
+        }
         let (r, c) = doc.cur;
         let line = &doc.lines[r];
         let old = (ch != '\n' && c < line.len()).then(|| line[c..next_cluster(line, c)].to_string());
@@ -563,6 +634,24 @@ impl Vim {
         doc.move_to(start, false);
     }
 
+    /// The cursor moved in replace mode, from `from` (an arrow key, a click). As in vim, backspace
+    /// can't put back what was replaced before, a count is dropped, and what is typed next is a
+    /// change of its own: an undo step, and what `.` repeats.
+    pub fn replace_moved(&mut self, doc: &mut Document, from: Pos) {
+        let Some(rep) = self.replaced.as_mut() else { return };
+        rep.old.clear();
+        rep.count = 1;
+        if !rep.moved {
+            rep.moved = true;
+            if let Some(change) = self.change.as_ref() {
+                self.last_change = Some(Change { text: Some(rep.typed.clone()), ..change.clone() });
+            }
+            set_changed(doc, self.insert_start.unwrap_or(from), from);
+            doc.end_group();
+            doc.begin_group();
+        }
+    }
+
     /// Esc in replace mode: the text typed again for a count, then back to normal mode like
     /// leaving insert mode.
     fn leave_replace(&mut self, doc: &mut Document) -> Vec<Action> {
@@ -578,16 +667,28 @@ impl Vim {
         if let Some(change) = self.change.take() {
             self.last_change = Some(Change { text: Some(rep.typed), ..change });
         }
+        self.left_insert(doc, !rep.moved);
+        out
+    }
+
+    /// Insert or replace mode ends: `'^` is where, `'[` `']` what was typed (unless the cursor
+    /// moved since); the cursor goes back onto the last character typed.
+    fn left_insert(&mut self, doc: &mut Document, typed: bool) {
+        let (r, c) = doc.cur;
+        doc.marks.insert('^', (r, c));
+        if typed {
+            set_changed(doc, self.insert_start.unwrap_or((r, c)), (r, c));
+        }
+        (self.insert_start, self.insert_from) = (None, None);
         self.mode = Mode::Normal;
         doc.end_group();
-        let (r, c) = doc.cur;
-        doc.move_to((r, prev_cluster(&doc.lines[r], c)), false);
-        out
+        doc.move_to((r, if c > 0 { prev_cluster(&doc.lines[r], c) } else { 0 }), false);
     }
 
     /// Insert mode: what is typed until Esc (and the change that started it) undoes as one step.
     pub fn enter_insert(&mut self, doc: &mut Document) {
         self.mode = Mode::Insert;
+        self.insert_start = None; // (where the command that began it leaves the cursor)
         doc.anchor = None;
         doc.begin_group();
     }
@@ -608,11 +709,7 @@ impl Vim {
                 .flatten();
             self.last_change = typed.map(|t| Change { text: Some(t.to_string()), ..change });
         }
-        self.insert_from = None;
-        self.mode = Mode::Normal;
-        doc.end_group();
-        let (r, c) = doc.cur;
-        doc.move_to((r, if c > 0 { prev_cluster(&doc.lines[r], c) } else { 0 }), false);
+        self.left_insert(doc, true);
     }
 
     /// Keep the cursor on a character after a mouse click in normal mode.
@@ -628,10 +725,31 @@ impl Vim {
         if self.mode == Mode::Normal {
             doc.cur = clamp_normal(doc, doc.cur);
         }
-        if let Some(rep) = self.replaced.as_mut() {
-            // typing goes on somewhere else: backspace can't put back what was replaced before
-            (rep.old, rep.typed) = (vec![], String::new());
+        self.replace_moved(doc, doc.cur); // typing goes on somewhere else
+    }
+
+    /// Visual mode ends: its selection is what `'<` `'>` and `gv` remember.
+    fn end_visual(&mut self, doc: &mut Document) {
+        if let (Mode::Visual | Mode::VisualLine, Some(a)) = (self.mode, doc.anchor) {
+            let c = doc.cur;
+            doc.marks.insert('<', a.min(c));
+            doc.marks.insert('>', a.max(c));
+            self.visuals.insert(self.note.clone(), (self.mode, c < a));
         }
+        self.mode = Mode::Normal;
+        doc.anchor = None;
+    }
+
+    /// `gv`: select the last visual selection again (in visual mode, the two swap).
+    fn reselect(&mut self, doc: &mut Document) -> bool {
+        let (Some(&lo), Some(&hi)) = (doc.marks.get(&'<'), doc.marks.get(&'>')) else { return false };
+        let (mode, back) = self.visuals.get(&self.note).copied().unwrap_or((Mode::Visual, false));
+        self.end_visual(doc);
+        let (lo, hi) = (clamp_normal(doc, mark_pos(doc, lo)), clamp_normal(doc, mark_pos(doc, hi)));
+        (doc.anchor, doc.cur) = if back { (Some(hi), lo) } else { (Some(lo), hi) };
+        doc.goal_x = None;
+        self.mode = mode;
+        true
     }
 
     /// The selected range for drawing: visual mode includes the character under the cursor.
@@ -663,8 +781,7 @@ impl Vim {
         if key == "esc" {
             self.keys.clear();
             if self.mode != Mode::Normal {
-                self.mode = Mode::Normal;
-                doc.anchor = None;
+                self.end_visual(doc);
                 doc.cur = clamp_normal(doc, doc.cur);
             }
             return vec![];
@@ -680,6 +797,9 @@ impl Vim {
         self.parsed = None;
         let Some(actions) = self.run(doc, page) else { return vec![] }; // waiting for more keys
         self.keys.clear();
+        if matches!(self.mode, Mode::Insert | Mode::Replace) && self.insert_start.is_none() {
+            self.insert_start = Some(doc.cur); // typing begins here (`'[` when it ends)
+        }
         self.record(doc, mode, version, search, region);
         if self.mode == Mode::Normal {
             doc.cur = clamp_normal(doc, doc.cur);
@@ -758,7 +878,7 @@ impl Vim {
                 let (kind, text) = line.split_at(1);
                 let op = self.op_search.take();
                 if kind == ":" {
-                    return command(doc, text.trim());
+                    return self.command(doc, text.trim());
                 }
                 if !text.is_empty() {
                     self.search = Some(Search { pat: text.to_string(), back: kind == "?", whole: false, typed: true });
@@ -784,6 +904,14 @@ impl Vim {
             _ => {}
         }
         vec![]
+    }
+
+    /// A `:` command (remembered for `@:`).
+    fn command(&mut self, doc: &mut Document, cmd: &str) -> Vec<Action> {
+        if !cmd.is_empty() {
+            self.last_cmd = Some(cmd.to_string());
+        }
+        command(doc, cmd)
     }
 
     fn search_next(&mut self, doc: &mut Document, reverse: bool, count: usize) -> Vec<Action> {
@@ -859,8 +987,7 @@ impl Vim {
             let op = op.as_str();
             if visual {
                 if UNSUPPORTED_OPS.contains(&op) {
-                    self.mode = Mode::Normal;
-                    doc.anchor = None;
+                    self.end_visual(doc);
                     return Some(vec![unsupported(op)]);
                 }
                 return Some(self.operate_visual(doc, op, None));
@@ -882,7 +1009,7 @@ impl Vim {
                 }
                 let r = doc.cur.0;
                 let end = (r + total - 1).min(doc.lines.len() - 1);
-                return Some(self.operate(doc, op, (r, 0), (end, 0), Reach::Lines));
+                return Some(self.operate(doc, op, doc.cur, (end, LINE_END), Reach::Lines));
             }
             if m == "i" || m == "a" {
                 let obj = rest.get(j + 1)?;
@@ -914,7 +1041,7 @@ impl Vim {
             };
             return match got {
                 Motion::Pending => None,
-                Motion::Invalid => {
+                Motion::Invalid | Motion::Elsewhere(_) => {
                     self.failed = true;
                     Some(self.warning.take().map(Action::Message).into_iter().collect())
                 }
@@ -988,10 +1115,23 @@ impl Vim {
                 }
             }
             "@" => {
-                let name = if arg == "@" { self.last_macro } else { letter(arg).map(|c| c.to_ascii_lowercase()) };
+                let name = match arg {
+                    "@" => self.last_macro,
+                    ":" => Some(':'),
+                    _ => letter(arg).map(|c| c.to_ascii_lowercase()),
+                };
                 match name {
                     None if arg == "@" => out.push(Action::Message("No macro played yet".into())),
                     None => out.push(unsupported(&format!("@{arg}"))),
+                    Some(':') => {
+                        // the last command line again (lethyn's commands do the same however many
+                        // times they run, so a count runs it once)
+                        self.last_macro = Some(':');
+                        match self.last_cmd.clone() {
+                            Some(cmd) => out.extend(self.command(doc, &cmd)),
+                            None => out.push(Action::Message("No previous command line".into())),
+                        }
+                    }
                     Some(name) => {
                         self.last_macro = Some(name);
                         let keys = self.macros.get(&name).map_or(&[][..], Vec::as_slice);
@@ -1005,13 +1145,20 @@ impl Vim {
             }
             "m" => match arg {
                 "'" | "`" => _ = doc.marks.insert('\'', doc.cur),
-                _ => match letter(arg).filter(char::is_ascii_lowercase) {
-                    Some(name) => _ = doc.marks.insert(name, doc.cur),
+                "[" | "]" | "<" | ">" => _ = doc.marks.insert(arg.chars().next().unwrap(), doc.cur),
+                _ => match letter(arg) {
+                    Some(name) => {
+                        doc.marks.insert(name, doc.cur);
+                        if name.is_ascii_uppercase() {
+                            self.file_marks.insert(name, self.note.clone());
+                        }
+                    }
                     None => out.push(unsupported(&format!("m{arg}"))),
                 },
             },
             "R" if !visual => {
                 self.mode = Mode::Replace;
+                self.insert_start = None;
                 doc.anchor = None;
                 doc.begin_group();
                 self.replaced = Some(Replaced { count: n, ..Replaced::default() });
@@ -1026,8 +1173,7 @@ impl Vim {
                 let ch = rest.first()?;
                 let ch = if ch == "space" { " " } else { ch.as_str() };
                 let (lo, hi) = self.selection(doc).unwrap_or((doc.cur, doc.cur));
-                self.mode = Mode::Normal;
-                doc.anchor = None;
+                self.end_visual(doc);
                 if ch.chars().count() == 1 {
                     let old = doc.get_text(lo, hi);
                     let new: String = old.chars().map(|x| if x == '\n' { "\n" } else { ch }).collect();
@@ -1047,15 +1193,15 @@ impl Vim {
             }
             "J" | "~" | "u" | "U" if visual => {
                 let (a, b) = self.selection(doc).unwrap_or((doc.cur, doc.cur));
-                let start = doc.anchor.unwrap_or(doc.cur).min(doc.cur);
+                let start = self.visual_start(doc);
+                self.end_visual(doc);
+                doc.cur = start; // (where undo brings the cursor back)
                 if k == "J" {
                     join(doc, a.0, (b.0 - a.0).max(1));
                 } else {
                     change_case(doc, a, b, k);
                     doc.move_to(start, false);
                 }
-                self.mode = Mode::Normal;
-                doc.anchor = None;
             }
             "i" => self.enter_insert(doc),
             "a" => {
@@ -1080,12 +1226,12 @@ impl Vim {
                     doc.replace((r, 0), (r, 0), &format!("{indent}\n"), EditKind::Other);
                     doc.move_to((r, indent.len()), false);
                 }
+                self.insert_start = Some((doc.cur.0, 0)); // (the indent is part of what was typed)
             }
             "v" | "V" => {
                 let mode = if k == "v" { Mode::Visual } else { Mode::VisualLine };
                 if self.mode == mode {
-                    self.mode = Mode::Normal;
-                    doc.anchor = None;
+                    self.end_visual(doc);
                 } else {
                     if !visual {
                         doc.anchor = Some(doc.cur);
@@ -1098,13 +1244,16 @@ impl Vim {
                 if end > c {
                     self.store(doc.lines[r][c..end].to_string(), false, false); // (only yanks and d go to the clipboard)
                     doc.replace((r, c), (r, end), "", EditKind::Other);
+                    set_changed(doc, (r, c), (r, c));
                 }
             }
             "X" => {
                 let start = chars_back(&doc.lines[r], c, n);
                 if start < c {
                     self.store(doc.lines[r][start..c].to_string(), false, false);
+                    doc.cur = (r, start); // (as in vim, the change starts there: undo comes back there)
                     doc.replace((r, start), (r, c), "", EditKind::Other);
+                    set_changed(doc, (r, start), (r, start));
                 }
             }
             "D" => out = self.operate(doc, "d", doc.cur, (r, line_len(doc, r)), Reach::Exclusive),
@@ -1113,16 +1262,20 @@ impl Vim {
                 let end = chars_fwd(&doc.lines[r], c, n);
                 out = self.operate(doc, "c", doc.cur, (r, end), Reach::Exclusive);
             }
-            "S" => out = self.operate(doc, "c", (r, 0), ((r + n - 1).min(doc.lines.len() - 1), 0), Reach::Lines),
-            "Y" => out = self.operate(doc, "y", (r, 0), ((r + n - 1).min(doc.lines.len() - 1), 0), Reach::Lines),
+            "S" | "Y" => {
+                let end = ((r + n - 1).min(doc.lines.len() - 1), LINE_END);
+                out = self.operate(doc, if k == "S" { "c" } else { "y" }, doc.cur, end, Reach::Lines);
+            }
             "p" | "P" => out = self.put(doc, k == "p", n),
             "u" | "ctrl+r" => {
                 for _ in 0..n {
-                    if !(if k == "u" { doc.undo() } else { doc.redo() }) {
+                    let goal = doc.goal_x.unwrap_or_else(|| text_width(&doc.lines[doc.cur.0][..doc.cur.1]));
+                    let Some(undone) = doc.undo_step(k == "ctrl+r") else {
                         let which = if k == "u" { "oldest" } else { "newest" };
                         out.push(Action::Message(format!("Already at {which} change")));
                         break;
-                    }
+                    };
+                    after_undo(doc, undone, goal);
                 }
             }
             "r" => {
@@ -1134,13 +1287,18 @@ impl Vim {
                     if chars_fwd(&doc.lines[r], c, n - 1) < end {
                         doc.replace((r, c), (r, end), &ch.repeat(n), EditKind::Other);
                         doc.move_to((r, prev_cluster(&doc.lines[r], c + ch.len() * n)), false);
+                        set_changed(doc, (r, c), doc.cur);
+                        doc.marks.insert('.', doc.cur);
                     }
                 }
             }
             "J" => join(doc, r, n.max(2) - 1),
             "~" => {
                 let end = chars_fwd(&doc.lines[r], c, n);
-                change_case(doc, (r, c), (r, end), "~");
+                if end > c {
+                    change_case(doc, (r, c), (r, end), "~");
+                    set_changed(doc, (r, c), (r, prev_cluster(&doc.lines[r], end)));
+                }
                 doc.move_to((r, end), false);
             }
             ":" | "/" | "?" => self.cmdline = Some(k.to_string()),
@@ -1152,6 +1310,11 @@ impl Vim {
                 }
             }
             "g" if arg == "f" => out.push(Action::Follow),
+            "g" if arg == "v" => {
+                if !self.reselect(doc) {
+                    self.failed = true;
+                }
+            }
             "enter" if crate::markdown::link_at(&doc.lines[r], c).is_some() => out.push(Action::Follow),
             "ctrl+o" => out.push(Action::Back),
             "ctrl+i" => out.push(Action::Forward),
@@ -1177,6 +1340,7 @@ impl Vim {
                 motion_keys.extend(rest.iter().cloned());
                 match self.motion(doc, &motion_keys, n, page, false) {
                     Motion::Pending => return None,
+                    Motion::Elsewhere(action) => out.push(action),
                     Motion::Invalid => {
                         self.failed = true;
                         out.extend(self.warning.take().map(Action::Message));
@@ -1367,17 +1531,41 @@ impl Vim {
             "*" | "#" => self.star(doc, k == "#", true, n),
             "'" | "`" => {
                 let Some(name) = keys.get(1) else { return Motion::Pending };
-                let mark = if name == "'" || name == "`" { Some('\'') } else { letter(name) };
-                let Some(mark) = mark.filter(|&m| m == '\'' || m.is_ascii_lowercase()) else {
+                let mark = match name.as_str() {
+                    "'" | "`" => Some('\''),
+                    n => n
+                        .chars()
+                        .next()
+                        .filter(|c| n.len() == 1 && (c.is_ascii_alphabetic() || SPECIAL_MARKS.contains(*c))),
+                };
+                let Some(mark) = mark else {
                     self.warning = Some(format!("{k}{name} not supported"));
                     return Motion::Invalid;
                 };
+                if let Some(note) = self.file_marks.get(&mark).filter(|n| **n != self.note) {
+                    if operator {
+                        self.warning = Some(format!("Mark {mark} is in another note"));
+                        return Motion::Invalid;
+                    }
+                    return Motion::Elsewhere(Action::GoMark { note: note.clone(), mark, line: k == "'" });
+                }
                 // (before any jump, `''` goes to the top, as in vim)
-                let Some(&p) = doc.marks.get(&mark).or((mark == '\'').then_some(&(0, 0))) else {
+                let Some(&(r, c)) = doc.marks.get(&mark).or((mark == '\'').then_some(&(0, 0))) else {
                     self.warning = Some("Mark not set".into());
                     return Motion::Invalid;
                 };
-                let p = mark_pos(doc, p);
+                if r > last {
+                    self.warning = Some("Mark has invalid line number".into());
+                    return Motion::Invalid;
+                }
+                // a selection of whole lines: from the start of its first line to the end of its last
+                let lines = self.visuals.get(&self.note).is_some_and(|v| v.0 == Mode::VisualLine);
+                let c = match mark {
+                    '<' if lines => 0,
+                    '>' if lines => LINE_END,
+                    _ => c,
+                };
+                let p = mark_pos(doc, (r, c));
                 if k == "'" { to((p.0, first_non_blank(doc, p.0)), Reach::Lines) } else { to(p, Reach::Exclusive) }
             }
             _ => Motion::Invalid,
@@ -1465,31 +1653,37 @@ impl Vim {
     }
 
     /// Apply operator `op` from `a` to `b` (either order).
+    /// Apply operator `op` from `a` to `b` (either order; with `Reach::Lines`, on their whole lines,
+    /// the columns saying where the operator started, as in vim).
     fn operate(&mut self, doc: &mut Document, op: &str, a: Pos, b: Pos, reach: Reach) -> Vec<Action> {
         let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        // vim starts an operator at the start of its text: undo brings the cursor back there
+        doc.cur = lo;
         if reach == Reach::Lines {
             let (r0, r1) = (lo.0, hi.0);
             let text: String = doc.lines[r0..=r1].iter().map(|l| format!("{l}\n")).collect();
             match op {
                 _ if CASE_OPS.contains(&op) => {
+                    doc.cur = (r0, 0);
                     change_case(doc, (r0, 0), (r1, line_len(doc, r1)), op);
-                    doc.move_to(lo, false);
+                    set_changed(doc, (r0, 0), (r1, LINE_END));
                     return vec![];
                 }
                 "y" => {
-                    doc.move_to((r0, doc.cur.1.min(last_char(doc, r0))), false);
+                    set_changed(doc, (r0, 0), (r1, LINE_END));
+                    doc.move_to((r0, lo.1.min(last_char(doc, r0))), false);
                     return self.store(text, true, true);
                 }
                 ">" | "<" => {
-                    doc.anchor = Some((r0, 0));
-                    doc.cur = (r1, line_len(doc, r1));
+                    doc.anchor = Some((r1, line_len(doc, r1)));
                     doc.indent(op == "<");
-                    doc.anchor = None;
+                    set_changed(doc, lo, (r1, LINE_END));
                     doc.move_to((r0, first_non_blank(doc, r0)), false); // onto the first shifted line
                     return vec![];
                 }
                 "c" => {
                     let indent = doc.lines[r0][..first_non_blank(doc, r0)].to_string();
+                    doc.cur = (r0, 0);
                     doc.begin_group();
                     doc.replace((r0, 0), (r1, line_len(doc, r1)), &indent, EditKind::Other);
                     self.enter_insert(doc);
@@ -1504,6 +1698,9 @@ impl Vim {
                     } else {
                         doc.replace((r0, 0), (r1, line_len(doc, r1)), "", EditKind::Other);
                     }
+                    // (the marks name the place of the deleted lines, even past the end)
+                    set_changed(doc, lo, lo);
+                    doc.marks.insert('.', (r0, 0));
                     let r = r0.min(doc.lines.len() - 1);
                     doc.move_to((r, first_non_blank(doc, r)), false);
                     return self.store(text, true, false);
@@ -1520,11 +1717,13 @@ impl Vim {
         }
         if CASE_OPS.contains(&op) {
             change_case(doc, lo, hi, op);
+            set_changed(doc, lo, before(doc, hi));
             return vec![];
         }
         let text = doc.get_text(lo, hi);
         match op {
             "y" => {
+                set_changed(doc, lo, before(doc, hi));
                 doc.move_to(lo, false);
                 self.store(text, false, true)
             }
@@ -1536,6 +1735,8 @@ impl Vim {
                 doc.replace(lo, hi, "", EditKind::Other);
                 if op == "c" {
                     self.enter_insert(doc);
+                } else {
+                    set_changed(doc, lo, lo);
                 }
                 self.store(text, false, false)
             }
@@ -1545,11 +1746,17 @@ impl Vim {
     /// An operator on the visual selection (`lines`: on its whole lines, whatever the mode).
     fn operate_visual(&mut self, doc: &mut Document, op: &str, lines: Option<bool>) -> Vec<Action> {
         let lines = lines.unwrap_or(self.mode == Mode::VisualLine);
-        let anchor = doc.anchor.unwrap_or(doc.cur);
-        let cur = doc.cur;
-        self.mode = Mode::Normal;
-        doc.anchor = None;
-        self.operate(doc, op, anchor, cur, if lines { Reach::Lines } else { Reach::Inclusive })
+        let start = self.visual_start(doc);
+        let end = doc.anchor.unwrap_or(doc.cur).max(doc.cur);
+        self.end_visual(doc);
+        self.operate(doc, op, start, end, if lines { Reach::Lines } else { Reach::Inclusive })
+    }
+
+    /// Where an operator on the visual selection starts: its first character, or with whole
+    /// lines selected from below (`Vj`), the start of its first line (as vim does).
+    fn visual_start(&self, doc: &Document) -> Pos {
+        let a = doc.anchor.unwrap_or(doc.cur);
+        if self.mode == Mode::VisualLine && a < doc.cur { (a.0, 0) } else { a.min(doc.cur) }
     }
 
     fn put(&mut self, doc: &mut Document, after: bool, n: usize) -> Vec<Action> {
@@ -1563,18 +1770,21 @@ impl Vim {
         let (r, c) = doc.cur;
         if lines {
             let body = text.repeat(n);
+            let first = r + usize::from(after);
             if after {
                 let end = (r, line_len(doc, r));
                 doc.replace(end, end, &format!("\n{}", body.trim_end_matches('\n')), EditKind::Other);
-                doc.move_to((r + 1, first_non_blank(doc, r + 1)), false);
             } else {
                 doc.replace((r, 0), (r, 0), &body, EditKind::Other);
-                doc.move_to((r, first_non_blank(doc, r)), false);
             }
+            set_changed(doc, (first, 0), (first + body.matches('\n').count() - 1, LINE_END));
+            doc.marks.insert('.', (first, 0));
+            doc.move_to((first, first_non_blank(doc, first)), false);
         } else {
             let at = if after && !doc.lines[r].is_empty() { (r, next_cluster(&doc.lines[r], c)) } else { (r, c) };
             doc.replace(at, at, &text.repeat(n), EditKind::Other);
             let end = doc.cur;
+            set_changed(doc, at, before(doc, end));
             doc.move_to((end.0, prev_cluster(&doc.lines[end.0], end.1)), false);
         }
         vec![]
@@ -1589,8 +1799,7 @@ impl Vim {
             if after {
                 return self.operate_visual(doc, "d", None);
             }
-            self.mode = Mode::Normal;
-            doc.anchor = None;
+            self.end_visual(doc);
             return vec![];
         }
         if text.len().saturating_mul(n) > PUT_MAX {
@@ -1598,8 +1807,7 @@ impl Vim {
         }
         let line_mode = self.mode == Mode::VisualLine;
         let (lo, hi) = self.selection(doc).unwrap_or((doc.cur, doc.cur));
-        self.mode = Mode::Normal;
-        doc.anchor = None;
+        self.end_visual(doc);
         let mut old = doc.get_text(lo, hi);
         if line_mode {
             old.push('\n');
@@ -1611,6 +1819,8 @@ impl Vim {
             body.insert(0, '\n');
         }
         doc.replace(lo, hi, &body, EditKind::Other);
+        let end = before(doc, doc.cur);
+        set_changed(doc, lo, end);
         if lines || line_mode {
             let r = lo.0 + usize::from(lines && !line_mode);
             doc.move_to((r, first_non_blank(doc, r)), false);
@@ -1630,6 +1840,8 @@ enum Motion {
     Pending,
     Invalid,
     To(Pos, Reach),
+    /// a mark in another note: open it there
+    Elsewhere(Action),
 }
 
 /// `%`: from the first bracket at or after the cursor on its line to the one it pairs with.
@@ -1843,8 +2055,24 @@ fn quoted(line: &str, c: usize, q: u8, around: bool) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
+/// The character before `p` (the last one of a range that ends at `p`).
+fn before(doc: &Document, (r, c): Pos) -> Pos {
+    if c > 0 { (r, prev_cluster(&doc.lines[r], c)) } else { (r.saturating_sub(1), line_len(doc, r.saturating_sub(1))) }
+}
+
+/// `'[` and `']`: where the last change or yank began and ended.
+fn set_changed(doc: &mut Document, a: Pos, b: Pos) {
+    doc.marks.insert('[', a);
+    doc.marks.insert(']', b);
+}
+
 /// Join `n` lines below `r` onto it, with single spaces (vim's J).
 fn join(doc: &mut Document, r: usize, n: usize) {
+    let start = (r, line_len(doc, r));
+    if r + 1 < doc.lines.len() {
+        set_changed(doc, start, start);
+    }
+    doc.begin_group(); // one undo step
     for _ in 0..n {
         if r + 1 >= doc.lines.len() {
             break;
@@ -1855,7 +2083,25 @@ fn join(doc: &mut Document, r: usize, n: usize) {
         let sep = if doc.lines[r].ends_with(' ') || next.trim().is_empty() || end == 0 { "" } else { " " };
         doc.replace((r, end), (r + 1, skip), sep, EditKind::Other);
         doc.move_to((r, end), false);
+        doc.marks.insert(']', (r, line_len(doc, r)));
+        doc.marks.insert('.', (r + 1, 0)); // (vim's: where the lines joined were deleted)
     }
+    doc.end_group();
+}
+
+/// The cursor after an undo or redo, as vim puts it: where it was when the change was made, if
+/// that is on the lines that changed or next to them; else on the first of them, at the column it
+/// wants to be in (`goal`). `'[` `']` and `'.` go to the lines that changed.
+fn after_undo(doc: &mut Document, u: Undone, goal: usize) {
+    let last = doc.lines.len() - 1;
+    let p = if (u.at.saturating_sub(1)..=u.at + u.lines).contains(&u.before.0) {
+        mark_pos(doc, u.before)
+    } else {
+        let line = &doc.lines[u.at.min(last)];
+        (u.at.min(last), col_at_x(line, 0, line.len(), goal as i64))
+    };
+    doc.move_to(p, false);
+    set_changed(doc, (u.at, 0), (u.at + u.lines.max(1) - 1, 0));
 }
 
 /// Toggle (~ g~), lower (u gu) or upper (U gU) the case of [a, b); the cursor to `a`.
@@ -1879,7 +2125,7 @@ fn change_case(doc: &mut Document, a: Pos, b: Pos, how: &str) {
     doc.move_to(a, false);
 }
 
-/// A `:` command.
+/// A `:` command (the Vim method `command` remembers it for `@:`).
 fn command(doc: &mut Document, cmd: &str) -> Vec<Action> {
     let (name, arg) = cmd.split_once(' ').map_or((cmd, ""), |(n, a)| (n, a.trim()));
     match name {
@@ -1915,9 +2161,9 @@ mod tests {
     }
 
     fn keys(v: &mut Vim, d: &mut Document, ks: &str) -> Vec<Action> {
-        // space-separated tokens; a token like <ctrl+r> stands for a named key. As in the app, a
-        // key goes into the macro being recorded, and a macro plays its keys in its place, as one
-        // undo step.
+        // space-separated tokens (insert mode types them, enter, space and backspace too); a token
+        // like <ctrl+r> stands for a named key. As in the app, a key goes into the macro being
+        // recorded, and a macro plays its keys in its place, as one undo step.
         let mut out = vec![];
         for k in ks.split(' ').filter(|k| !k.is_empty()) {
             let k = if k.len() > 2 && k.starts_with('<') { &k[1..k.len() - 1] } else { k };
@@ -1934,7 +2180,12 @@ mod tests {
                     v.leave_insert(d);
                     vec![]
                 } else {
-                    d.insert(&k);
+                    match k.as_str() {
+                        "backspace" => d.backspace(false),
+                        "enter" => d.insert("\n"),
+                        "space" => d.insert(" "),
+                        k => d.insert(k),
+                    }
                     vec![]
                 };
                 for a in got {
@@ -2516,7 +2767,7 @@ mod tests {
         ]);
         let (mut v, mut d) = setup("a\nb\nc", (0, 0));
         assert_eq!(keys(&mut v, &mut d, "' a"), [Action::Message("Mark not set".into())]);
-        assert_eq!(keys(&mut v, &mut d, "m A"), [Action::Message("mA not supported".into())]);
+        assert_eq!(keys(&mut v, &mut d, "m ."), [Action::Message("m. not supported".into())]);
         // a mark on a line that is no longer there (the text reloaded) goes to the last line
         keys(&mut v, &mut d, "G m a");
         d.set_text("one");
@@ -2600,5 +2851,194 @@ mod tests {
         v.paste(&mut d, "XY\nZ");
         keys(&mut v, &mut d, "esc");
         assert_eq!((d.text().as_str(), d.cur), ("XY\nZdef", (1, 0)));
+    }
+
+    #[test]
+    fn undo_and_redo_put_the_cursor_where_nvim_does() {
+        // at the start of what changed, or where the cursor was when it changed if that is there;
+        // checked against nvim
+        check(&[
+            ("abc def\nxyz", "w i X Y esc u", "abc def\nxyz", (0, 4)),
+            ("abc def\nxyz", "w i X Y esc u ctrl+r", "abc XYdef\nxyz", (0, 4)),
+            ("abc def\nxyz", "w a X Y esc u ctrl+r", "abc dXYef\nxyz", (0, 5)),
+            ("abc def\nxyz", "w A X Y esc u ctrl+r", "abc defXY\nxyz", (0, 7)),
+            ("abc def\nxyz", "w A X Y esc u", "abc def\nxyz", (0, 6)),
+            ("abc def\nxyz", "w A X enter Y esc u ctrl+r", "abc defX\nY\nxyz", (0, 7)),
+            ("abc def\nxyz", "w A X enter Y esc u", "abc def\nxyz", (0, 6)),
+            ("abc def\nxyz", "w I X Y esc u ctrl+r", "XYabc def\nxyz", (0, 0)),
+            ("abc def\nxyz", "w o X Y esc u ctrl+r", "abc def\nXY\nxyz", (0, 4)),
+            ("abc def\nxyz", "w o X Y esc u", "abc def\nxyz", (0, 4)),
+            ("abc def\nxyz", "j l O X Y esc u ctrl+r", "abc def\nXY\nxyz", (1, 1)),
+            ("abc def\nxyz", "j l O X Y esc u", "abc def\nxyz", (1, 1)),
+            ("abc def\nxyz", "w d d u ctrl+r", "xyz", (0, 2)),
+            ("abc def\nxyz", "w d d u", "abc def\nxyz", (0, 4)),
+            ("abc def\nxyz", "j l d d u ctrl+r", "abc def", (0, 1)),
+            ("abc def\nxyz", "j l d d u", "abc def\nxyz", (1, 1)),
+            ("a\nbcd\nefgh\nij", "j l l d d u ctrl+r", "a\nefgh\nij", (1, 2)),
+            ("a\nbcd\nefgh\nij", "j l l 2 d d u ctrl+r", "a\nij", (1, 1)),
+            ("a\nbcd\nefgh\nij", "j l l 2 d d u", "a\nbcd\nefgh\nij", (1, 2)),
+            ("a\nbcd\nefgh\nij", "G l d d u ctrl+r", "a\nbcd\nefgh", (2, 1)),
+            ("a\nbcd\nefgh\nij", "G l d d u", "a\nbcd\nefgh\nij", (3, 1)),
+            ("abc def\nxyz", "w x u ctrl+r", "abc ef\nxyz", (0, 4)),
+            ("abc def\nxyz", "w x u", "abc def\nxyz", (0, 4)),
+            ("abc def\nxyz", "w 3 x u ctrl+r", "abc \nxyz", (0, 3)),
+            ("abc def\nxyz", "w X u ctrl+r", "abcdef\nxyz", (0, 3)),
+            ("abc def\nxyz", "w y w P u ctrl+r", "abc defdef\nxyz", (0, 4)),
+            ("abc def\nxyz", "w y w p u ctrl+r", "abc ddefef\nxyz", (0, 4)),
+            ("abc def\nxyz", "w y w p u", "abc def\nxyz", (0, 4)),
+            ("abc def\nxyz", "w y y p u ctrl+r", "abc def\nabc def\nxyz", (0, 4)),
+            ("abc def\nxyz", "w y y p u", "abc def\nxyz", (0, 4)),
+            ("abc def\nxyz", "w y y P u ctrl+r", "abc def\nabc def\nxyz", (0, 4)),
+            ("abc def\nxyz", "w y y P u", "abc def\nxyz", (0, 4)),
+            ("abc def\nxyz", "j y y k p u ctrl+r", "abc def\nxyz\nxyz", (0, 0)),
+            ("abc def\nxyz", "w J u ctrl+r", "abc def xyz", (0, 4)),
+            ("abc def\nxyz", "w J u", "abc def\nxyz", (0, 4)),
+            ("abc def\n  xyz\nlast", "w J u ctrl+r", "abc def xyz\nlast", (0, 4)),
+            ("abc def\nxyz", "w > > u ctrl+r", "\tabc def\nxyz", (0, 4)),
+            ("abc def\nxyz", "w > > u", "abc def\nxyz", (0, 4)),
+            ("abc def\nxyz", "w > j u ctrl+r", "\tabc def\n\txyz", (0, 4)),
+            ("abc def\nxyz", "j l > > u ctrl+r", "abc def\n\txyz", (1, 1)),
+            ("\tabc def\nxyz", "w < < u ctrl+r", "abc def\nxyz", (0, 1)),
+            ("\tabc def\nxyz", "w < < u", "\tabc def\nxyz", (0, 1)),
+            ("abcdef\nxyz", "l R X Y esc u ctrl+r", "aXYdef\nxyz", (0, 1)),
+            ("abcdef\nxyz", "l R X Y esc u", "abcdef\nxyz", (0, 1)),
+            ("abcdef\nxyz", "l R X enter Y esc u ctrl+r", "aX\nYdef\nxyz", (0, 1)),
+            ("abcdef\nxyz", "l R X enter Y esc u", "abcdef\nxyz", (0, 1)),
+            ("abc def ghi\nxyz\nlast", "w d j u ctrl+r", "last", (0, 3)),
+            ("abc def ghi\nxyz\nlast", "w d j u", "abc def ghi\nxyz\nlast", (0, 4)),
+            ("abc def ghi\nxyz\nlast", "w c w Q esc u ctrl+r", "abc Q ghi\nxyz\nlast", (0, 4)),
+            ("abc def ghi\nxyz\nlast", "w c w Q esc u", "abc def ghi\nxyz\nlast", (0, 4)),
+            ("abc def ghi\nxyz\nlast", "w c c Q esc u ctrl+r", "Q\nxyz\nlast", (0, 0)),
+            ("abc def ghi\nxyz\nlast", "w c c Q esc u", "abc def ghi\nxyz\nlast", (0, 0)),
+            ("abc def ghi\nxyz\nlast", "w D u ctrl+r", "abc \nxyz\nlast", (0, 3)),
+            ("abc def ghi\nxyz\nlast", "w C Q esc u ctrl+r", "abc Q\nxyz\nlast", (0, 4)),
+            ("abc def ghi\nxyz\nlast", "w r Q u ctrl+r", "abc Qef ghi\nxyz\nlast", (0, 4)),
+            ("abc def ghi\nxyz\nlast", "w ~ u ctrl+r", "abc Def ghi\nxyz\nlast", (0, 4)),
+            ("abc def ghi\nxyz\nlast", "w g U w u ctrl+r", "abc DEF ghi\nxyz\nlast", (0, 4)),
+            ("abc def ghi\nxyz\nlast", "w g U w u", "abc def ghi\nxyz\nlast", (0, 4)),
+            ("abc def ghi\nxyz\nlast", "w v j d u", "abc def ghi\nxyz\nlast", (0, 4)),
+            ("abc def ghi\nxyz\nlast", "j V j d u ctrl+r", "abc def ghi", (0, 0)),
+            ("abc def ghi\nxyz\nlast", "j V j d u", "abc def ghi\nxyz\nlast", (1, 0)),
+            ("abc def ghi\nxyz\nlast", "w d w u ctrl+r", "abc ghi\nxyz\nlast", (0, 4)),
+            ("abc def ghi\nxyz\nlast", "w d w j u", "abc def ghi\nxyz\nlast", (0, 4)),
+            ("abc def ghi\nxyz\nlast", "w d w j u ctrl+r", "abc ghi\nxyz\nlast", (0, 4)),
+            ("abc def ghi\nxyz\nlast", "w d w j l u k ctrl+r", "abc ghi\nxyz\nlast", (0, 4)),
+            ("abc def ghi\nxyz\nlast", "w x j x u u ctrl+r ctrl+r", "abc ef ghi\nxy\nlast", (1, 1)),
+            ("abc def ghi\nxyz\nlast", "w x j x u u ctrl+r", "abc ef ghi\nxyz\nlast", (0, 4)),
+            ("abc def ghi\nxyz\nlast", "G d d u ctrl+r", "abc def ghi\nxyz", (1, 0)),
+            ("abc def ghi\nxyz\nlast", "G o n e w esc u ctrl+r", "abc def ghi\nxyz\nlast\nnew", (2, 0)),
+            ("abc def ghi\nxyz\nlast", "G o n e w esc u", "abc def ghi\nxyz\nlast", (2, 0)),
+            ("abc def ghi\n\txyz\nlast", "j d d k $ u", "abc def ghi\n\txyz\nlast", (1, 0)),
+            ("abc def ghi\n\txyz\nlast", "j d d k $ u ctrl+r", "abc def ghi\nlast", (1, 0)),
+            ("abc def ghi\nxyz\nlast", "w i a b esc j i c d esc u ctrl+r", "abc abdef ghi\nxycdz\nlast", (1, 2)),
+            ("abc def ghi\nxyz\nlast", "w q a x j q @ a u ctrl+r", "abc ef ghi\nxy\nlast", (1, 1)),
+            ("abc def ghi\nxyz uvw", "ctrl+r", "abc def ghi\nxyz uvw", (0, 0)),
+            ("abc def ghi\nxyz uvw", "w x 3 u", "abc def ghi\nxyz uvw", (0, 4)),
+            ("abc def ghi\nxyz uvw", "w x l x l x 2 u ctrl+r", "abc e ghi\nxyz uvw", (0, 5)),
+            ("abc def ghi\nxyz uvw", "w d e u 2 ctrl+r", "abc  ghi\nxyz uvw", (0, 4)),
+            ("abc def ghi\nxyz uvw\nlast", "j d d . u u ctrl+r", "abc def ghi\nlast", (1, 0)),
+            ("abc def ghi\nxyz uvw\nlast", "j d d . u u ctrl+r ctrl+r", "abc def ghi", (0, 0)),
+            ("abc def ghi\nxyz uvw\nlast", "w c i w N E W esc j . u ctrl+r", "abc NEW ghi\nxyz NEW\nlast", (1, 4)),
+            ("abc def ghi\nxyz uvw\nlast", "w y y j p u", "abc def ghi\nxyz uvw\nlast", (1, 4)),
+            ("abc def ghi\nxyz uvw\nlast", "j $ x k u", "abc def ghi\nxyz uvw\nlast", (1, 6)),
+            ("abc def ghi\nxyz uvw\nlast", "j $ x k 0 u ctrl+r", "abc def ghi\nxyz uv\nlast", (1, 5)),
+            ("abc def ghi\nxyz uvw\nlast", "j $ x k 0 u j j ctrl+r", "abc def ghi\nxyz uv\nlast", (1, 5)),
+            ("abc def ghi\n  xyz uvw\nlast", "j c c Q esc u", "abc def ghi\n  xyz uvw\nlast", (1, 0)),
+            ("abc def ghi\n  xyz uvw\nlast", "j c c Q esc u ctrl+r", "abc def ghi\n  Q\nlast", (1, 0)),
+            ("abc def ghi\n  xyz uvw\nlast", "j l V j d u", "abc def ghi\n  xyz uvw\nlast", (1, 0)),
+            ("abc def ghi\n  xyz uvw\nlast", "w d b u", "abc def ghi\n  xyz uvw\nlast", (0, 0)),
+            ("abc def ghi\n  xyz uvw\nlast", "G d k u", "abc def ghi\n  xyz uvw\nlast", (1, 0)),
+            ("abc def ghi\n  xyz uvw\nlast", "G l d k u ctrl+r", "abc def ghi", (0, 1)),
+            ("abc def ghi\n  xyz uvw\nlast", "w g U U u", "abc def ghi\n  xyz uvw\nlast", (0, 0)),
+            ("abc def ghi\n  xyz uvw\nlast", "w g U U u ctrl+r", "ABC DEF GHI\n  xyz uvw\nlast", (0, 0)),
+            ("abc def ghi\n  xyz uvw\nlast", "w 3 J u ctrl+r", "abc def ghi xyz uvw last", (0, 4)),
+            ("abc def ghi\n  xyz uvw\nlast", "w ~ ~ ~ u", "abc DEf ghi\n  xyz uvw\nlast", (0, 6)),
+            ("abc def ghi\n  xyz uvw\nlast", "w 3 ~ u ctrl+r", "abc DEF ghi\n  xyz uvw\nlast", (0, 4)),
+            ("abc def ghi\n  xyz uvw\nlast", "w v e ~ u ctrl+r", "abc DEF ghi\n  xyz uvw\nlast", (0, 4)),
+            ("abc def ghi\n  xyz uvw\nlast", "$ v j U u", "abc def ghi\n  xyz uvw\nlast", (0, 10)),
+            ("abc def ghi\n  xyz uvw\nlast", "w d $ u ctrl+r", "abc \n  xyz uvw\nlast", (0, 3)),
+            ("abc def ghi\n  xyz uvw\nlast", "w X u", "abc def ghi\n  xyz uvw\nlast", (0, 3)),
+            ("abc def ghi\n  xyz uvw\nlast", "w 2 X u ctrl+r", "abdef ghi\n  xyz uvw\nlast", (0, 2)),
+            ("abc def ghi\n  xyz uvw\nlast", "w s Q esc u ctrl+r", "abc Qef ghi\n  xyz uvw\nlast", (0, 4)),
+            ("abc def ghi\n  xyz uvw\nlast", "j S Q esc u", "abc def ghi\n  xyz uvw\nlast", (1, 0)),
+            ("abc def ghi\n  xyz uvw\nlast", "j O Q esc u", "abc def ghi\n  xyz uvw\nlast", (1, 0)),
+            ("abc def ghi\n  xyz uvw\nlast", "j l O Q esc u ctrl+r", "abc def ghi\n  Q\n  xyz uvw\nlast", (1, 1)),
+            ("abc def ghi\n  xyz uvw\nlast", "w y w P u", "abc def ghi\n  xyz uvw\nlast", (0, 4)),
+            ("abc def ghi\n  xyz uvw\nlast", "w y w j p u", "abc def ghi\n  xyz uvw\nlast", (1, 4)),
+            ("abc def ghi\n  xyz uvw\nlast", "w y w j p u ctrl+r", "abc def ghi\n  xyzdef  uvw\nlast", (1, 4)),
+        ]);
+    }
+
+    #[test]
+    fn special_marks_gv_and_at_colon_match_nvim() {
+        // `. `[ `] `< `> `^, gv, @: and @@ after it; checked against nvim
+        check(&[
+            ("a\nb\nc\nd\ne", ": 3 enter g g @ : x", "a\nb\n\nd\ne", (2, 0)),
+            ("a\nb\nc\nd\ne", ": 3 enter g g @ : G @ @ x", "a\nb\n\nd\ne", (2, 0)),
+            ("a\nb\nc\nd\ne", ": 3 enter g g 2 @ : x", "a\nb\n\nd\ne", (2, 0)),
+            ("a\nb\nc\nd\ne", "@ : x", "\nb\nc\nd\ne", (0, 0)),
+            ("a\nb\nc\nd\ne", "q a x q : 4 enter g g @ a @ : @ @ x", "\nb\nc\n\ne", (3, 0)),
+            ("abc def ghi\nxyz uvw", "w v e esc 0 g v d", "abc  ghi\nxyz uvw", (0, 4)),
+            ("abc def ghi\nxyz uvw", "w v e o esc 0 g v d", "abc  ghi\nxyz uvw", (0, 4)),
+            ("abc def ghi\nxyz uvw", "w v e o esc 0 g v o d", "abc  ghi\nxyz uvw", (0, 4)),
+            ("abc def ghi\nxyz uvw", "j V esc g g g v d", "abc def ghi", (0, 0)),
+            ("abc def ghi\nxyz uvw", "w v l esc j b v g v d", "abc f ghi\nxyz uvw", (0, 4)),
+            ("abc def ghi\nxyz uvw", "w v l esc j b v g v g v d", "abc def ghi\nxyz vw", (1, 4)),
+            ("abc def ghi\nxyz uvw", "g v x", "bc def ghi\nxyz uvw", (0, 0)),
+            ("abc def ghi\nxyz uvw", "w v e y $ g v d", "abc  ghi\nxyz uvw", (0, 4)),
+            ("abc def ghi\nxyz uvw", "w v e y ` < x", "abc ef ghi\nxyz uvw", (0, 4)),
+            ("abc def ghi\nxyz uvw", "w v e y ` > x", "abc de ghi\nxyz uvw", (0, 6)),
+            ("abc def ghi\nxyz uvw", "j l V y g g ` < x", "abc def ghi\nyz uvw", (1, 0)),
+            ("abc def ghi\nxyz uvw", "j l V y g g ` > x", "abc def ghi\nxyz uv", (1, 5)),
+            ("abc def ghi\nxyz uvw", "j l V y g g ' > x", "abc def ghi\nyz uvw", (1, 0)),
+            ("abc def ghi\nxyz uvw", "w v e y ' > x", "bc def ghi\nxyz uvw", (0, 0)),
+            ("abc def ghi\nxyz uvw", "w i X esc $ ` ^ x", "abc Xef ghi\nxyz uvw", (0, 5)),
+            ("abc def ghi\nxyz uvw", "w i X esc $ ' ^ x", "bc Xdef ghi\nxyz uvw", (0, 0)),
+            ("abc def ghi\nxyz uvw", "w y e $ ` [ x", "abc ef ghi\nxyz uvw", (0, 4)),
+            ("abc def ghi\nxyz uvw", "w y e 0 ` ] x", "abc de ghi\nxyz uvw", (0, 6)),
+            ("abc def ghi\nxyz uvw", "w y y $ ` ] x", "abc def gh\nxyz uvw", (0, 9)),
+            ("abc def ghi\nxyz uvw", "w x $ ` . x", "abc f ghi\nxyz uvw", (0, 4)),
+            ("abc def ghi\nxyz uvw", "w x j ` . x", "abc f ghi\nxyz uvw", (0, 4)),
+            ("abc def ghi\nxyz uvw", "j x k ' . x", "abc def ghi\nz uvw", (1, 0)),
+            ("abc def ghi\nxyz uvw", "w c w Q Q esc 0 ` [ x", "abc Q ghi\nxyz uvw", (0, 4)),
+            ("abc def ghi\nxyz uvw", "w c w Q Q esc 0 ` ] x", "abc QQghi\nxyz uvw", (0, 6)),
+            ("abc def ghi\nxyz uvw", "w m [ $ ` [ x", "abc ef ghi\nxyz uvw", (0, 4)),
+            ("abc def ghi\nxyz uvw", "w m < l m > 0 g v d", "abc f ghi\nxyz uvw", (0, 4)),
+            ("abc def ghi\nxyz uvw", "j d d ` [ x", "bc def ghi", (0, 0)),
+            ("abc def ghi\nxyz uvw", "w d w $ ` [ x", "abc hi\nxyz uvw", (0, 4)),
+            ("abc def ghi\nxyz uvw", "w R X Y esc 0 ` ] x", "abc XY ghi\nxyz uvw", (0, 6)),
+            ("abc def ghi\nxyz uvw", "j y y k p ` ] x", "abc def ghi\nxyz uv\nxyz uvw", (1, 5)),
+            ("abc def ghi\nxyz uvw", "w J ` [ x", "abc def ghixyz uvw", (0, 11)),
+            ("abc def ghi\nxyz uvw", "w > > ` ] x", "\tabc def gh\nxyz uvw", (0, 10)),
+            ("abc def ghi\nxyz uvw", "w 2 r Q 0 ` . x", "abc Qf ghi\nxyz uvw", (0, 5)),
+            ("abc def ghi\nxyz uvw", "u", "abc def ghi\nxyz uvw", (0, 0)),
+        ]);
+    }
+
+    #[test]
+    fn marks_a_to_z_name_their_note() {
+        let (mut v, mut d) = setup("one two\nthree", (0, 4));
+        v.enter_note(&mut d, "Home");
+        keys(&mut v, &mut d, "m A");
+        let mut other = Document::new("x\ny");
+        v.enter_note(&mut other, "Other");
+        let go = Action::GoMark { note: "Home".into(), mark: 'A', line: false };
+        assert_eq!(keys(&mut v, &mut other, "` A"), vec![go]);
+        assert_eq!(keys(&mut v, &mut other, "d ' A"), vec![Action::Message("Mark A is in another note".into())]);
+        assert_eq!(other.text(), "x\ny"); // (and the d didn't wait for more)
+        v.renamed("Home", "Start");
+        let go = Action::GoMark { note: "Start".into(), mark: 'A', line: true };
+        assert_eq!(keys(&mut v, &mut other, "' A"), vec![go]);
+        keys(&mut v, &mut other, "m A"); // set again here: Start loses it
+        v.enter_note(&mut d, "Start");
+        let go = Action::GoMark { note: "Other".into(), mark: 'A', line: true };
+        assert_eq!(keys(&mut v, &mut d, "' A"), vec![go]);
+        v.enter_note(&mut d, "Start");
+        keys(&mut v, &mut d, "m B");
+        v.enter_note(&mut other, "Other");
+        v.forget(|n| n != "Start"); // deleted
+        assert_eq!(keys(&mut v, &mut other, "' B"), vec![Action::Message("Mark not set".into())]);
+        keys(&mut v, &mut other, "G d d"); // (`'[` is where the line was: past the end now)
+        assert_eq!(keys(&mut v, &mut other, "' ["), vec![Action::Message("Mark has invalid line number".into())]);
     }
 }

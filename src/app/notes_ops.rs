@@ -120,9 +120,10 @@ impl App {
     }
 
     /// Notes moved (old id -> new id): follow them in the graph, the history and the editor.
-    fn moved(&mut self, moved: &HashMap<String, String>) {
+    pub(super) fn moved(&mut self, moved: &HashMap<String, String>) {
         for (old, new) in moved {
             self.graph.rename_key(old, new);
+            self.pane.renamed(old, new);
             for h in self.history.iter_mut().filter(|h| *h == old) {
                 *h = new.clone();
             }
