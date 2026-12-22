@@ -213,11 +213,6 @@ pub fn col_at_x(line: &str, start: usize, end: usize, x: i64) -> usize {
     cluster_start(line, end).max(start)
 }
 
-/// How many lines at the end of `a` and `b` are equal.
-fn same_rev(a: &[String], b: &[String]) -> usize {
-    a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count()
-}
-
 pub fn is_word(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
@@ -289,16 +284,15 @@ impl Document {
 
     /// Replace everything (e.g. reloaded from disk) as one undoable step.
     pub fn set_text(&mut self, text: &str) {
-        if self.session.is_some() {
-            self.session = Some(false); // the reload is a step of its own
-        }
+        // the reload is a step of its own, also inside a group
+        let session = self.session.take();
         self.checkpoint(EditKind::Other);
+        self.session = session.map(|_| false);
         let mut new: Vec<String> = text.split('\n').map(String::from).collect();
         // only the lines that differ go into the undo step
-        let same = |a: &[String], b: &[String]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
-        let head = same(&self.lines, &new);
+        let head = self.lines.iter().zip(&new).take_while(|(x, y)| x == y).count();
         let room = self.lines.len().min(new.len()) - head;
-        let tail = same_rev(&self.lines[head..], &new[head..]).min(room);
+        let tail = self.lines.iter().rev().zip(new.iter().rev()).take_while(|(x, y)| x == y).count().min(room);
         let middle: Vec<String> = new.drain(head..new.len() - tail).collect();
         self.splice(head, self.lines.len() - tail, middle);
         self.cur = self.clamp(self.cur);
@@ -981,6 +975,17 @@ mod tests {
         d.undo();
         assert_eq!(d.text(), "one two");
         d.redo();
+        assert_eq!(d.text(), "one XY Z\nW");
+        // a reload inside a group is a step of its own
+        d.begin_group();
+        d.type_char('a');
+        d.set_text("reloaded");
+        d.type_char('b');
+        d.end_group();
+        d.undo();
+        assert_eq!(d.text(), "reloaded");
+        d.undo();
+        d.undo();
         assert_eq!(d.text(), "one XY Z\nW");
         // an undo inside a group: what is typed after it is a new step
         d.begin_group();
