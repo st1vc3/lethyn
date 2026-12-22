@@ -1461,4 +1461,113 @@ mod tests {
         let app = App::new(Vault::new(d.path()), Some("Old"), None, Config::default());
         assert_eq!(app.pane.message, "Opened as Windows-1252"); // in place of the startup hint
     }
+
+    fn vim_app(files: &[(&str, &str)]) -> (App, tempfile::TempDir) {
+        let d = tempfile::tempdir().unwrap();
+        for (name, text) in files {
+            std::fs::write(d.path().join(format!("{name}.md")), text).unwrap();
+        }
+        let cfg = Config { vim: true, ..Config::default() };
+        let mut app = App::new(Vault::new(d.path()), Some("Home"), None, cfg);
+        app.layout(140, 40);
+        (app, d)
+    }
+
+    #[test]
+    fn vim_replace_mode_moves_with_the_arrows_like_nvim() {
+        // a move starts a new change: backspace can't go back past it, a count is dropped, and `.`
+        // repeats what was typed after it (as an insert); checked against nvim
+        let cases = [
+            ("abc def ghi\nxyz uvw", "w R X Y left Z esc 0 ` [ x", "abc Xf ghi\nxyz uvw", (0, 5)),
+            ("abc def ghi\nxyz uvw", "w R X Y left esc 0 ` ] x", "abc XY ghi\nxyz uvw", (0, 6)),
+            ("abc def ghi\nxyz uvw", "w R X Y right Z W esc j 0 .", "abc XYfZWhi\nZWxyz uvw", (1, 1)),
+            ("abc def ghi\nxyz uvw", "w R X Y left Z esc u u ctrl+r", "abc XYf ghi\nxyz uvw", (0, 4)),
+            ("abc def ghi\nxyz uvw", "w 3 R X Y left Z esc", "abc XZf ghi\nxyz uvw", (0, 5)),
+            ("abc def ghi\nxyz uvw", "w R X Y left backspace backspace Z esc", "abcZXYf ghi\nxyz uvw", (0, 3)),
+            ("abc def ghi\nxyz uvw", "w R X Y end Z esc u", "abc XYf ghi\nxyz uvw", (0, 10)),
+            ("abc def ghi\nxyz uvw", "w R X Y home Z esc", "Zbc XYf ghi\nxyz uvw", (0, 0)),
+            ("abc def ghi\nxyz uvw", "w R X Y down Z esc", "abc XYf ghi\nxyz uvZ", (1, 6)),
+            ("abc def ghi\nxyz uvw", "j R X Y up Z esc u", "abc def ghi\nXYz uvw", (0, 2)),
+            ("abcdef ghi\nxyz", "l R X Y left Z esc", "aXZdef ghi\nxyz", (0, 2)),
+            ("abcdef ghi\nxyz", "l R X Y left left Z esc", "aZYdef ghi\nxyz", (0, 1)),
+            ("abcdef ghi\nxyz", "l R X Y left backspace esc", "aXYdef ghi\nxyz", (0, 0)),
+            ("abcdef ghi\nxyz", "l R X Y left backspace backspace esc", "aXYdef ghi\nxyz", (0, 0)),
+            ("abcdef ghi\nxyz", "l R X Y right backspace esc", "aXYdef ghi\nxyz", (0, 2)),
+            ("abcdef ghi\nxyz", "l R X Y right Z backspace backspace backspace esc", "aXYdef ghi\nxyz", (0, 1)),
+            ("abcdef ghi\nxyz", "l R X Y left Z backspace backspace esc", "aXYdef ghi\nxyz", (0, 0)),
+            ("abcdef ghi\nxyz", "l R X Y left Z esc u", "aXYdef ghi\nxyz", (0, 2)),
+            ("abcdef ghi\nxyz", "l R X Y left Z esc u u", "abcdef ghi\nxyz", (0, 1)),
+            ("abcdef ghi\nxyz", "l R X Y left Z esc u u ctrl+r", "aXYdef ghi\nxyz", (0, 1)),
+            ("abcdef ghi\nxyz", "l R X Y left Z esc u u ctrl+r ctrl+r", "aXZdef ghi\nxyz", (0, 2)),
+            ("abcdef ghi\nxyz", "l R X Y left Z esc j 0 .", "aXZdef ghi\nZxyz", (1, 0)),
+            ("abcdef ghi\nxyz", "l R X Y right Z W esc j 0 .", "aXYdZW ghi\nZWxyz", (1, 1)),
+            ("abcdef ghi\nxyz", "l 3 R X Y left Z esc", "aXZdef ghi\nxyz", (0, 2)),
+            ("abcdef ghi\nxyz", "l 3 R X Y esc", "aXYXYXYghi\nxyz", (0, 6)),
+            ("abcdef ghi\nxyz", "l R X Y home Z esc", "ZXYdef ghi\nxyz", (0, 0)),
+            ("abcdef ghi\nxyz", "l R X Y end Z esc", "aXYdef ghiZ\nxyz", (0, 10)),
+            ("abcdef ghi\nxyz", "l R X Y end Z esc u", "aXYdef ghi\nxyz", (0, 9)),
+            ("abcdef ghi\nxyz", "l R X Y down Z esc", "aXYdef ghi\nxyzZ", (1, 3)),
+            ("abcdef ghi\nxyz", "l R X Y down Z esc u", "aXYdef ghi\nxyz", (1, 2)),
+            ("abcdef ghi\nxyz", "$ R X Y ctrl+left Z esc", "abcdef ZhXY\nxyz", (0, 7)),
+            ("abcdef ghi\nxyz", "l R X Y left right Z backspace backspace backspace esc", "aXYdef ghi\nxyz", (0, 0)),
+            ("abcdef ghi\nxyz", "l R X Y left esc", "aXYdef ghi\nxyz", (0, 1)),
+            ("abcdef ghi\nxyz", "l R X Y left esc u", "abcdef ghi\nxyz", (0, 1)),
+            ("abcdef ghi\nxyz", "l R left esc", "abcdef ghi\nxyz", (0, 0)),
+            ("abcdef ghi\nxyz", "l R right esc", "abcdef ghi\nxyz", (0, 1)),
+            ("abcdef ghi\nxyz", "l R X enter Y left Z esc", "aX\nZdef ghi\nxyz", (1, 0)),
+            ("abcdef ghi\nxyz", "l R X enter Y left backspace backspace esc", "aX\nYdef ghi\nxyz", (0, 0)),
+            (
+                "abcdef ghi\nxyz",
+                "l R X Y right right backspace backspace backspace backspace esc",
+                "aXYdef ghi\nxyz",
+                (0, 0),
+            ),
+            ("abcdef ghi\nxyz", "j l R X Y up Z esc", "abcZef ghi\nxXY", (0, 3)),
+            ("abcdef ghi\nxyz", "l R X Y left Z esc ` [", "aXZdef ghi\nxyz", (0, 2)),
+            ("abcdef ghi\nxyz", "l R X Y left Z esc ` ]", "aXZdef ghi\nxyz", (0, 3)),
+            ("abcdef ghi\nxyz", "l R X Y left Z esc ` ^", "aXZdef ghi\nxyz", (0, 3)),
+            ("abcdef ghi\nxyz", "l R X Y left Z esc ` .", "aXZdef ghi\nxyz", (0, 2)),
+            ("abcdef ghi\nxyz", "l R X Y left esc ` [", "aXYdef ghi\nxyz", (0, 1)),
+            ("abcdef ghi\nxyz", "l R X Y left esc ` ]", "aXYdef ghi\nxyz", (0, 3)),
+            ("abcdef ghi\nxyz", "l R X Y left esc ` ^", "aXYdef ghi\nxyz", (0, 2)),
+            ("abcdef ghi\nxyz", "l R X Y left esc .", "aXYdef ghi\nxyz", (0, 2)),
+            ("abcdef ghi\nxyz", "$ R X Y Z esc u", "abcdef ghi\nxyz", (0, 9)),
+            ("abcdef ghi\nxyz", "$ R X Y Z left left backspace backspace backspace esc", "abcdef ghXYZ\nxyz", (0, 6)),
+        ];
+        for (text, ks, want, cur) in cases {
+            let (mut app, _d) = vim_app(&[("Home", text)]);
+            for k in ks.split(' ') {
+                ev(&mut app, if k == "space" { " " } else { k });
+            }
+            let doc = &app.pane.doc;
+            let at = (doc.cur.0, doc.lines[doc.cur.0][..doc.cur.1].chars().count());
+            assert_eq!((doc.text().as_str(), at), (want, cur), "{text:?} {ks}");
+        }
+    }
+
+    #[test]
+    fn vim_marks_a_to_z_open_their_note_and_go_with_it() {
+        let (mut app, d) = vim_app(&[("Home", "one two\nthree"), ("Other", "x")]);
+        for k in ["w", "m", "A", ":", "e", " ", "O", "t", "h", "e", "r", "enter", "`", "A"] {
+            ev(&mut app, k);
+        }
+        assert_eq!((app.pane.note.as_deref(), app.pane.doc.cur), (Some("Home"), (0, 4)));
+        for k in [":", "r", "e", "n", "a", "m", "e", " ", "S", "t", "a", "r", "t", "enter", "ctrl+o"] {
+            ev(&mut app, k);
+        }
+        assert_eq!(app.pane.note.as_deref(), Some("Other"));
+        for k in ["'", "A"] {
+            ev(&mut app, k);
+        }
+        assert_eq!((app.pane.note.as_deref(), app.pane.doc.cur), (Some("Start"), (0, 0)));
+        ev(&mut app, "ctrl+o");
+        std::fs::remove_file(d.path().join("Start.md")).unwrap();
+        app.vault.notes.shift_remove("Start");
+        app.pane.forget_missing(&app.vault);
+        for k in ["'", "A"] {
+            ev(&mut app, k);
+        }
+        assert_eq!(app.pane.note.as_deref(), Some("Other"));
+        assert_eq!(app.pane.message, "Mark not set");
+    }
 }

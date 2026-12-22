@@ -132,8 +132,12 @@ impl EditorPane {
         self.completion = Some(Completion { start, query, items, sel, rows: (0, 0, 0) });
     }
 
-    /// The vault changed: drop popup and switcher entries for notes that are gone.
+    /// The vault changed: drop popup and switcher entries, and vim's marks, of notes that are gone.
     pub fn forget_missing(&mut self, vault: &Vault) {
+        self.marks.retain(|note, _| vault.notes.contains_key(note));
+        if let Some(v) = self.vim.as_mut() {
+            v.forget(|note| vault.notes.contains_key(note));
+        }
         if let Some(comp) = self.completion.as_mut() {
             comp.items.retain(|i| i.is_empty() || vault.notes.contains_key(i));
             if comp.items.is_empty() {

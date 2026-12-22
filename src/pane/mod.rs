@@ -187,7 +187,25 @@ impl EditorPane {
         }
         if let Some(v) = self.vim.as_mut() {
             v.reset();
+            v.enter_note(&mut self.doc, note);
             v.settle(&mut self.doc);
+        }
+    }
+
+    /// A note was renamed (or moved): its vim marks go with it.
+    pub fn renamed(&mut self, old: &str, new: &str) {
+        if let Some(marks) = self.marks.remove(old) {
+            self.marks.insert(new.to_string(), marks);
+        }
+        if let Some(v) = self.vim.as_mut() {
+            v.renamed(old, new);
+        }
+    }
+
+    /// Vim's `'A`: the note mark A is in was opened; go to the mark.
+    pub fn go_to_mark(&mut self, vault: &Vault, mark: char, line: bool) {
+        for k in [if line { "'" } else { "`" }, &mark.to_string()] {
+            self.vim_key(vault, k);
         }
     }
 
@@ -542,7 +560,6 @@ impl EditorPane {
 
     /// Editing keys. Returns what the app should do: copy to the clipboard, or a vim command.
     pub fn on_key(&mut self, vault: &Vault, ev: &Event) -> Vec<Out> {
-        let tw = self.text_w();
         self.follow = true;
         self.last_click = NO_CLICK; // a key between two clicks: not a double-click
         let key = match ev {
@@ -564,6 +581,14 @@ impl EditorPane {
             Event::Key(k) => k.as_str(),
             _ => return vec![],
         };
+        if self.vim.as_ref().is_some_and(|v| v.mode == Mode::Replace && v.cmdline.is_none()) {
+            // vim's replace mode: the keys that move the cursor in insert mode move it here too
+            let from = self.doc.cur;
+            if self.move_key(key, false) {
+                self.vim.as_mut().unwrap().replace_moved(&mut self.doc, from);
+                return vec![];
+            }
+        }
         if self.vim_command_mode() {
             return self.vim_key(vault, key);
         }
@@ -671,26 +696,39 @@ impl EditorPane {
                 }
             }
             "esc" => doc.anchor = None,
-            _ => match base.as_str() {
-                "left" | "ctrl+left" | "alt+left" | "alt+b" => doc.left(sel, base != "left"),
-                "right" | "ctrl+right" | "alt+right" | "alt+f" => doc.right(sel, base != "right"),
-                "up" => doc.vertical(-1, tw, sel),
-                "down" => doc.vertical(1, tw, sel),
-                "home" | "super+left" => doc.home(sel, tw),
-                "end" | "super+right" => doc.end(sel, tw),
-                "ctrl+home" | "super+up" => doc.doc_start(sel),
-                "ctrl+end" | "super+down" => doc.doc_end(sel),
-                "pageup" | "pagedown" => {
-                    let step = self.text_rows() as isize - 2;
-                    let step = if base == "pageup" { -step } else { step };
-                    self.doc.vertical(step, tw, sel);
-                    self.top = self.advance(self.top, step);
+            _ => {
+                if !self.move_key(&base, sel) {
+                    self.follow = false;
                 }
-                _ => self.follow = false,
-            },
+            }
         }
         self.update_completion(vault);
         result
+    }
+
+    /// A key that moves the cursor (`select`: and selects, with shift). Returns false for any
+    /// other key.
+    fn move_key(&mut self, key: &str, select: bool) -> bool {
+        let tw = self.text_w();
+        let doc = &mut self.doc;
+        match key {
+            "left" | "ctrl+left" | "alt+left" | "alt+b" => doc.left(select, key != "left"),
+            "right" | "ctrl+right" | "alt+right" | "alt+f" => doc.right(select, key != "right"),
+            "up" => doc.vertical(-1, tw, select),
+            "down" => doc.vertical(1, tw, select),
+            "home" | "super+left" => doc.home(select, tw),
+            "end" | "super+right" => doc.end(select, tw),
+            "ctrl+home" | "super+up" => doc.doc_start(select),
+            "ctrl+end" | "super+down" => doc.doc_end(select),
+            "pageup" | "pagedown" => {
+                let step = self.text_rows() as isize - 2;
+                let step = if key == "pageup" { -step } else { step };
+                self.doc.vertical(step, tw, select);
+                self.top = self.advance(self.top, step);
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// A key in vim's normal, visual or command-line mode.

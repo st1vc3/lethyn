@@ -338,6 +338,17 @@ impl App {
                 }
             }
             vim::Action::Follow => self.follow_at_cursor(),
+            vim::Action::GoMark { note, mark, line } => {
+                self.open(&note, true);
+                if self.pane.note.as_deref() == Some(note.as_str()) {
+                    self.pane.go_to_mark(&self.vault, mark, line);
+                } else {
+                    self.pane.flash("Mark not set"); // its note is gone
+                    if let Some(v) = self.pane.vim.as_mut() {
+                        v.lost_mark(mark);
+                    }
+                }
+            }
             vim::Action::Back => self.go(-1),
             vim::Action::Forward => self.go(1),
             vim::Action::Pane(c) => self.switch_pane(c),

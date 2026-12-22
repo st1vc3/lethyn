@@ -441,7 +441,21 @@ struct Step {
     len: Option<usize>,
     cur: Pos,
     anchor: Option<Pos>,
+    /// where the cursor was when the change was first made (the same for its undo and its redo)
+    before: Pos,
 }
+
+/// What an undo or redo did, for vim's rule of where the cursor goes after one: the lines that
+/// differ are now lines `at..at + lines`, and the cursor was at `before` when the change was made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Undone {
+    pub at: usize,
+    pub lines: usize,
+    pub before: Pos,
+}
+
+/// Vim's marks of where things happened: they stay when their line is deleted.
+const SPOTS: &str = ".[]<>^";
 
 /// The most undo steps kept.
 const UNDO_STEPS: usize = 500;
@@ -610,7 +624,8 @@ impl Document {
             || matches!(self.group, Some((k, t, cur))
                 if k == kind && kind != EditKind::Other && now - t <= 1.0 && cur == self.cur);
         if !continues {
-            self.undo.push(Step { at: 0, lines: vec![], len: None, cur: self.cur, anchor: self.anchor });
+            let (cur, anchor) = (self.cur, self.anchor);
+            self.undo.push(Step { at: 0, lines: vec![], len: None, cur, anchor, before: cur });
             if self.undo.len() > UNDO_STEPS {
                 self.undo.remove(0);
             }
@@ -648,7 +663,8 @@ impl Document {
     /// Lines `a..b` become `new`: move the marks below, and those on the lines that changed. Lines
     /// the same at both ends of the range keep their marks; of the lines between, a mark goes to
     /// the new line in the same place (or the last one, as when J joins its line), and goes away
-    /// when no line is left there (`dd`).
+    /// when no line is left there (`dd`). Vim's marks of where things happened (`.` `[` `]` `<`
+    /// `>` `^`) don't go away: they go to the line after the deleted ones, as in vim.
     fn follow_marks(&mut self, a: usize, b: usize, new: &[String]) {
         if self.marks.is_empty() {
             return;
@@ -658,12 +674,13 @@ impl Document {
         let room = old.len().min(new.len()) - head;
         let tail = old.iter().rev().zip(new.iter().rev()).take_while(|(x, y)| x == y).count().min(room);
         let changed = new.len() - head - tail;
-        self.marks.retain(|_, p| {
+        self.marks.retain(|&name, p| {
             if p.0 >= b - tail {
                 p.0 = p.0 + new.len() - (b - a);
             } else if p.0 >= a + head {
                 if changed == 0 {
-                    return false;
+                    p.0 = a + head;
+                    return SPOTS.contains(name);
                 }
                 p.0 = a + head + (p.0 - a - head).min(changed - 1);
             }
@@ -741,6 +758,7 @@ impl Document {
         new[0].insert_str(0, &head);
         new[last].push_str(&tail);
         self.splice(a.0, b.0 + 1, new);
+        self.marks.insert('.', a);
         self.cur = end;
         self.anchor = None;
         self.changed();
@@ -870,6 +888,7 @@ impl Document {
             })
             .collect();
         self.splice(a.0, last + 1, new);
+        self.marks.insert('.', (a.0, 0));
         let moved = |p: Pos| match p.0.checked_sub(a.0).and_then(|i| shifts.get(i)) {
             Some(&n) => (p.0, (p.1 as isize + n).max(0) as usize),
             None => p,
@@ -879,33 +898,43 @@ impl Document {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(s) = self.undo.pop() else { return false };
-        let back = self.restore(s);
-        self.redo.push(back);
-        true
+        self.undo_step(false).is_some()
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(s) = self.redo.pop() else { return false };
-        let back = self.restore(s);
-        self.undo.push(back);
-        true
+        self.undo_step(true).is_some()
+    }
+
+    /// Undo (or redo) a step: the cursor goes back to where it was before the step (or where it
+    /// was at the undo). Returns what changed, or None when there is nothing to undo (redo).
+    pub fn undo_step(&mut self, redo: bool) -> Option<Undone> {
+        let s = if redo { self.redo.pop() } else { self.undo.pop() }?;
+        let (back, undone) = self.restore(s);
+        if redo { &mut self.undo } else { &mut self.redo }.push(back);
+        Some(undone)
     }
 
     /// Put back what a step remembers; returns the step that goes the other way.
-    fn restore(&mut self, s: Step) -> Step {
+    fn restore(&mut self, s: Step) -> (Step, Undone) {
         let (at, len) = (s.at, s.len.map(|_| s.lines.len()));
+        let old = &self.lines[at..at + s.len.unwrap_or(0)];
+        // the lines that really differ
+        let head = old.iter().zip(&s.lines).take_while(|(x, y)| x == y).count();
+        let room = old.len().min(s.lines.len()) - head;
+        let tail = old.iter().rev().zip(s.lines.iter().rev()).take_while(|(x, y)| x == y).count().min(room);
+        let undone = Undone { at: at + head, lines: s.lines.len() - head - tail, before: s.before };
         self.follow_marks(at, at + s.len.unwrap_or(0), &s.lines);
         self.note_change(at, s.len.unwrap_or(0), s.lines.len());
         let lines = self.lines.splice(at..at + s.len.unwrap_or(0), s.lines).collect();
-        let back = Step { at, len, lines, cur: self.cur, anchor: self.anchor };
+        let back = Step { at, len, lines, cur: self.cur, anchor: self.anchor, before: s.before };
         (self.cur, self.anchor) = (s.cur, s.anchor);
+        self.marks.insert('.', (undone.at, 0));
         self.group = None;
         if self.session.is_some() {
             self.session = Some(false); // typing on starts a new step
         }
         self.changed();
-        back
+        (back, undone)
     }
 
     // --- motions ---------------------------------------------------------------------------

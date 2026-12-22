@@ -1108,3 +1108,98 @@ fn vim_replace_mode_types_over_the_text_and_backspace_puts_it_back() {
     k.type_text("u"); // the whole session undoes as one step
     vim_save(&mut k, &home, "# Home\n\nabcdef\n");
 }
+
+#[test]
+fn vim_marks_a_to_z_open_their_note_and_follow_it_when_renamed() {
+    let c = ctx();
+    let (mut k, _) = vim_on(&c, "# Home\n\none two\nthree\n");
+    k.type_text("0wmA:e Other");
+    k.key(&["enter"]);
+    k.wait_text("Back to [[Home]].", 3.0);
+    k.type_text("d'A"); // an operator doesn't reach into another note
+    k.wait_for("the refusal", 3.0, |k| k.status().contains("Mark A is in another note"));
+    k.type_text("`Ax"); // opens Home, at the mark
+    k.wait_text("one wo", 3.0);
+    k.key(&["ctrl+o"]); // and back
+    k.wait_text("Back to [[Home]].", 3.0);
+    k.key(&["ctrl+i"]);
+    k.wait_text("one wo", 3.0);
+    k.type_text(":rename Start");
+    k.key(&["enter"]);
+    k.wait_for("the rename", 3.0, |k| k.status().contains("Renamed"));
+    k.type_text(":e Other");
+    k.key(&["enter"]);
+    k.wait_text("Back to [[Start]].", 3.0);
+    k.type_text("'Ax"); // the mark went with its note: to the start of its line
+    let start = c.vault.join("Start.md");
+    vim_save(&mut k, &start, "# Home\n\nne wo\nthree\n");
+}
+
+#[test]
+fn vim_special_marks_and_gv_find_the_last_change_selection_and_insert() {
+    let c = ctx();
+    let (mut k, home) = vim_on(&c, "# Home\n\none two three\nfour\n");
+    k.type_text("0wve");
+    k.key(&["esc"]);
+    k.type_text("0gvd"); // the selection again
+    vim_save(&mut k, &home, "# Home\n\none  three\nfour\n");
+    k.type_text("G`.x"); // back to the last change
+    vim_save(&mut k, &home, "# Home\n\none three\nfour\n");
+    k.type_text("0iX");
+    k.key(&["esc"]);
+    k.type_text("G`^x"); // where insert mode was left
+    vim_save(&mut k, &home, "# Home\n\nXne three\nfour\n");
+    k.type_text("jyyG`]x"); // the end of the last yank
+    vim_save(&mut k, &home, "# Home\n\nXne three\nfou\n");
+}
+
+#[test]
+fn vim_at_colon_repeats_the_last_command_line() {
+    let c = ctx();
+    let (mut k, home) = vim_on(&c, "# Home\n\none\ntwo\nthree\n");
+    k.type_text(":4");
+    k.key(&["enter"]);
+    k.type_text("gg@:xG@@x"); // @@ repeats it again (until the next command line, like `:w`)
+    vim_save(&mut k, &home, "# Home\n\none\no\nthree\n");
+}
+
+#[test]
+fn vim_arrow_keys_in_replace_mode_move_and_start_a_new_change() {
+    let c = ctx();
+    let (mut k, home) = vim_on(&c, "# Home\n\nabcdef\n");
+    k.type_text("0RXY");
+    k.key(&["left"]);
+    k.type_text("Z");
+    k.key(&["end"]);
+    k.type_text("!");
+    k.key(&["esc"]);
+    k.wait_text("NORMAL", 3.0);
+    vim_save(&mut k, &home, "# Home\n\nXZcdef!\n");
+    k.type_text("u"); // the text typed after the last move
+    vim_save(&mut k, &home, "# Home\n\nXZcdef\n");
+    k.type_text("u");
+    vim_save(&mut k, &home, "# Home\n\nXYcdef\n");
+    k.type_text("0RQ");
+    k.key(&["right"]);
+    k.key(&["backspace"]); // before where typing began again: it only moves
+    k.key(&["backspace"]);
+    k.key(&["esc"]);
+    k.wait_text("NORMAL", 3.0);
+    vim_save(&mut k, &home, "# Home\n\nQYcdef\n");
+}
+
+#[test]
+fn vim_redo_puts_the_cursor_at_the_start_of_the_change() {
+    let c = ctx();
+    let (mut k, home) = vim_on(&c, "# Home\n\none two\nthree\n");
+    k.type_text("0wiXY");
+    k.key(&["esc"]);
+    k.type_text("u");
+    k.key(&["ctrl+r"]);
+    k.type_text("x"); // on the X, where the insert began, as in nvim
+    vim_save(&mut k, &home, "# Home\n\none Ytwo\nthree\n");
+    k.type_text("0ddpu");
+    k.key(&["ctrl+r"]);
+    k.type_text("x"); // where the put was made from
+    vim_save(&mut k, &home, "# Home\n\nhree\none Ytwo\n");
+}
