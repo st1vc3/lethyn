@@ -30,6 +30,14 @@ select text, double-click a word, and drag either divider to resize the panes.
 The editor soft-wraps lines, continues lists when you press enter, and closes `[[` for you. Changes made on disk by other apps (Obsidian
 itself, git) are picked up every 2 s. A clean buffer reloads; a buffer with unsaved edits keeps them.
 
+Notes are saved the way their files were written: line endings, a byte order mark, and the
+encoding. Most notes are UTF-8. A UTF-16 file (with a byte order mark) is read as UTF-16, and any
+other file that isn't UTF-8 as Windows-1252, one character per byte; such a note opens with a
+short message ("Opened as Windows-1252") and is saved back the same way, so the bytes you didn't
+edit stay exactly as they were. Type a character the encoding has no room for (an emoji in a
+Windows-1252 note, say) and the note is not saved until you remove it: the message names the
+character and its line. Nothing is lost meanwhile; quitting keeps the text aside and says where.
+
 ## Views
 
 The editor shows Markdown three ways. `F3` (or `ctrl+r`) opens a picker: `1` `2` `3` or the arrows

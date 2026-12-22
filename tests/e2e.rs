@@ -981,3 +981,57 @@ fn vim_undo_takes_back_a_whole_insert_and_the_change_that_began_it() {
     k.type_text("u");
     k.wait_for("the undo", 3.0, |k| k.text().contains("See [[Other]]."));
 }
+
+/// The bytes of a note file.
+fn bytes(path: &Path) -> Vec<u8> {
+    std::fs::read(path).unwrap_or_default()
+}
+
+#[test]
+fn a_windows_1252_note_is_edited_and_saved_in_windows_1252() {
+    let c = ctx();
+    let home = c.vault.join("Home.md");
+    // smart quotes, an accent, the euro sign, and 0x81, which Windows-1252 leaves undefined
+    let before = b"# Home\r\n\r\nIt\x92s caf\xe9, \x93quoted\x94 \x80 \x81 See [[Other]].\r\n".to_vec();
+    std::fs::write(&home, &before).unwrap();
+    let mut k = c.run();
+    k.wait_text("It’s café, “quoted” €", 5.0);
+    // 0x81 is a control character, drawn as a replacement glyph (which the emulated screen drops)
+    assert!(String::from_utf8_lossy(&k.raw()).contains("€ \u{fffd} See "));
+    k.wait_for("the notice", 3.0, |k| k.status().contains("Opened as Windows-1252"));
+    k.key(&["ctrl+end"]);
+    k.type_text("½ more");
+    let mut after = [&before[..], b"\xbd more"].concat();
+    k.wait_for("autosave", 4.0, |_| bytes(&home) == after);
+    // A character Windows-1252 has no byte for is never dropped or replaced: the save waits.
+    k.type_text(" 😀");
+    k.wait_for("the save error", 5.0, |k| k.status().contains("Windows-1252 has no “😀” (line 4)"));
+    assert_eq!(bytes(&home), after);
+    k.key(&["backspace", "backspace"]);
+    k.wait_for("nothing left to save", 3.0, |k| !header(k).contains('●')); // (the text on disk again)
+    assert_eq!(bytes(&home), after);
+    // Renaming the note it links to rewrites the link in Windows-1252, and nothing else.
+    k.key(&["ctrl+p"]);
+    k.type_text("Other");
+    k.key(&["enter"]);
+    k.wait_for("Other to open", 3.0, |k| header(k).contains("Other"));
+    k.key(&["f2", "ctrl+u"]);
+    k.type_text("Élan");
+    k.key(&["enter"]);
+    after = [&before[..before.len() - 12], b"[[\xc9lan]].\r\n\xbd more"].concat();
+    k.wait_for("the link to follow", 3.0, |_| bytes(&home) == after);
+}
+
+#[test]
+fn a_utf16_note_is_edited_and_saved_in_utf16() {
+    let c = ctx();
+    let home = c.vault.join("Home.md");
+    let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+    std::fs::write(&home, utf16("\u{feff}# Home\r\n\r\n日本 See [[Other]].\r\n")).unwrap();
+    let mut k = c.run();
+    k.wait_text("日本 See [[Other]].", 5.0);
+    k.wait_for("the notice", 3.0, |k| k.status().contains("Opened as UTF-16LE"));
+    k.key(&["ctrl+end"]);
+    k.type_text("😀 more");
+    k.wait_for("autosave", 4.0, |_| bytes(&home) == utf16("\u{feff}# Home\r\n\r\n日本 See [[Other]].\r\n😀 more"));
+}

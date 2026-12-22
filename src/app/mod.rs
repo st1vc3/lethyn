@@ -25,7 +25,7 @@ use crate::markdown::{find_footnote, footnote_at, heading_link_at};
 use crate::pane::{EditorPane, PromptKind};
 use crate::screen::{Style, Surface};
 use crate::theme::Theme;
-use crate::vault::{Edges, UNRESOLVED, Vault, note_name};
+use crate::vault::{Edges, Encoding, UNRESOLVED, Vault, note_name};
 
 mod input;
 mod notes_ops;
@@ -224,11 +224,13 @@ impl App {
         if let Some(start) = start {
             app.open(&start, true);
         }
-        app.pane.flash(if app.pane.vim.is_some() {
-            "hold Esc for all keys · cmd+p opens notes · i to type"
-        } else {
-            "hold Esc for all keys · ctrl+p opens notes · [[ links them"
-        });
+        if app.opened_as().is_none() {
+            app.pane.flash(if app.pane.vim.is_some() {
+                "hold Esc for all keys · cmd+p opens notes · i to type"
+            } else {
+                "hold Esc for all keys · ctrl+p opens notes · [[ links them"
+            });
+        } // else that notice says more
         app
     }
 
@@ -291,6 +293,15 @@ impl App {
             self.hist_i = self.history.len() - 1;
         }
         self.refresh_meta();
+        if let Some(msg) = self.opened_as() {
+            self.pane.flash(&msg);
+        }
+    }
+
+    /// "Opened as ..." when the open note's file is not UTF-8 (it is saved back the same way).
+    fn opened_as(&self) -> Option<String> {
+        let encoding = self.vault.notes.get(self.pane.note.as_deref()?)?.format.encoding;
+        (encoding != Encoding::Utf8).then(|| format!("Opened as {}", encoding.name()))
     }
 
     pub fn go(&mut self, step: isize) {
@@ -1404,5 +1415,20 @@ mod tests {
         assert_eq!((rec.fps, rec.max_width, rec.max_seconds), (10, 100, 5.0));
         rec.add(crate::export::Image { w: 300, h: 50, rgb: vec![255; 300 * 50 * 3] }, clock::now());
         assert_eq!(rec.frames[0].w, 100);
+    }
+
+    #[test]
+    fn opening_a_note_that_is_not_utf8_says_how_it_was_read() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("Old.md"), b"caf\xe9").unwrap();
+        let mut app = make_app(d.path(), &[("Home", "x")]);
+        assert!(app.pane.message.starts_with("hold Esc"));
+        app.open("Old", true);
+        assert_eq!(app.pane.message, "Opened as Windows-1252");
+        app.pane.message.clear();
+        app.open("Home", true);
+        assert_eq!(app.pane.message, "");
+        let app = App::new(Vault::new(d.path()), Some("Old"), None, Config::default());
+        assert_eq!(app.pane.message, "Opened as Windows-1252"); // in place of the startup hint
     }
 }

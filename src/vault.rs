@@ -111,34 +111,128 @@ pub fn fold(name: &str) -> String {
     name.nfc().collect::<String>().to_lowercase()
 }
 
+/// A text encoding a note's file is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Encoding {
+    Utf8,
+    /// UTF-16 with a byte order mark, little- or big-endian (Windows "Unicode")
+    Utf16Le,
+    Utf16Be,
+    /// any other bytes: each one is a character, so a file in an encoding lethyn doesn't know
+    /// still reads and saves back byte for byte
+    Windows1252,
+}
+
+/// Windows-1252 from 0x80 to 0x9f (the rest is Latin-1). The five bytes it leaves undefined are
+/// the C1 controls of the same number, as in browsers, so every byte has its own character.
+const CP1252: [char; 32] = [
+    '\u{20ac}', '\u{81}', '\u{201a}', '\u{192}', '\u{201e}', '\u{2026}', '\u{2020}', '\u{2021}', //
+    '\u{2c6}', '\u{2030}', '\u{160}', '\u{2039}', '\u{152}', '\u{8d}', '\u{17d}', '\u{8f}', //
+    '\u{90}', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}', '\u{2022}', '\u{2013}', '\u{2014}', //
+    '\u{2dc}', '\u{2122}', '\u{161}', '\u{203a}', '\u{153}', '\u{9d}', '\u{17e}', '\u{178}',
+];
+
+impl Encoding {
+    /// As the user is told it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Encoding::Utf8 => "UTF-8",
+            Encoding::Utf16Le => "UTF-16LE",
+            Encoding::Utf16Be => "UTF-16BE",
+            Encoding::Windows1252 => "Windows-1252",
+        }
+    }
+
+    /// The file's bytes as text and the encoding they are in: UTF-8 when they are valid UTF-8,
+    /// UTF-16 when they start with its byte order mark and are valid UTF-16, else Windows-1252.
+    /// Encoding the text again gives back exactly these bytes.
+    pub fn detect(bytes: &[u8]) -> (String, Encoding) {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return (text.into(), Encoding::Utf8);
+        }
+        let utf16 = |be: bool| -> Option<String> {
+            let units = bytes.chunks(2).map(|p| {
+                <[u8; 2]>::try_from(p).ok().map(|p| if be { u16::from_be_bytes(p) } else { u16::from_le_bytes(p) })
+            });
+            char::decode_utf16(units.collect::<Option<Vec<u16>>>()?).collect::<Result<String, _>>().ok()
+        };
+        if bytes.starts_with(b"\xff\xfe")
+            && let Some(text) = utf16(false)
+        {
+            return (text, Encoding::Utf16Le);
+        }
+        if bytes.starts_with(b"\xfe\xff")
+            && let Some(text) = utf16(true)
+        {
+            return (text, Encoding::Utf16Be);
+        }
+        let text = bytes.iter().map(|&b| if (0x80..0xa0).contains(&b) { CP1252[b as usize - 0x80] } else { b as char });
+        (text.collect(), Encoding::Windows1252)
+    }
+
+    /// `text` in this encoding, or the byte offset of the first character it has no bytes for.
+    pub fn encode(self, text: &str) -> Result<Vec<u8>, usize> {
+        let units = |be: bool| -> Vec<u8> {
+            text.encode_utf16().flat_map(|u| if be { u.to_be_bytes() } else { u.to_le_bytes() }).collect()
+        };
+        match self {
+            Encoding::Utf8 => Ok(text.as_bytes().to_vec()),
+            Encoding::Utf16Le => Ok(units(false)),
+            Encoding::Utf16Be => Ok(units(true)),
+            Encoding::Windows1252 => text
+                .char_indices()
+                .map(|(i, c)| match c as u32 {
+                    u @ (0..0x80 | 0xa0..0x100) => Ok(u as u8),
+                    _ => CP1252.iter().position(|&h| h == c).map(|k| 0x80 + k as u8).ok_or(i),
+                })
+                .collect(),
+        }
+    }
+}
+
 /// How a note's file is written, so saving it keeps what the editor does not show.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Format {
     /// lines end in \r\n (Windows)
     pub crlf: bool,
-    /// the file is valid UTF-8; one that isn't is shown with replacement characters and is
-    /// never written, since that would destroy what they stand for
-    pub utf8: bool,
-    /// the file starts with a UTF-8 byte order mark (some Windows editors write one)
+    pub encoding: Encoding,
+    /// the file starts with a byte order mark (always in UTF-16; some Windows editors write one
+    /// in UTF-8 too)
     pub bom: bool,
 }
 
 impl Default for Format {
     fn default() -> Format {
-        Format { crlf: false, utf8: true, bom: false }
+        Format { crlf: false, encoding: Encoding::Utf8, bom: false }
     }
 }
 
-/// Text with \n line ends, no byte order mark, invalid UTF-8 replaced, and how the file was
-/// written.
+impl Format {
+    /// The bytes of a file with `text` (\n line ends) in this format. A character the encoding
+    /// has no bytes for is an error naming it and its line: it is never dropped or replaced.
+    pub fn encode(&self, text: &str) -> std::io::Result<Vec<u8>> {
+        let body = if self.crlf { text.replace('\n', "\r\n") } else { text.to_string() };
+        let body = if self.bom { format!("\u{feff}{body}") } else { body };
+        self.encoding.encode(&body).map_err(|at| {
+            let c = body[at..].chars().next().unwrap();
+            let line = body[..at].matches('\n').count() + 1;
+            let shown = if c.is_control() { format!("U+{:04X}", c as u32) } else { format!("“{c}”") };
+            let msg = format!("{} has no {shown} (line {line})", self.encoding.name());
+            Error::new(ErrorKind::InvalidData, msg)
+        })
+    }
+}
+
+/// Text with \n line ends, no byte order mark, and how the file was written (see `Format`).
 pub fn read_text(path: &Path) -> std::io::Result<(String, Format)> {
-    let bytes = std::fs::read(path)?;
-    let utf8 = std::str::from_utf8(&bytes).is_ok();
-    let bom = bytes.starts_with("\u{feff}".as_bytes());
-    let text = String::from_utf8_lossy(&bytes[if bom { 3 } else { 0 }..]);
+    let (text, encoding) = Encoding::detect(&std::fs::read(path)?);
+    let (text, bom) = match text.strip_prefix('\u{feff}') {
+        Some(rest) => (rest, true),
+        None => (&text[..], false),
+    };
     let crlf = text.contains("\r\n");
-    let text = if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text.into_owned() };
-    Ok((text, Format { crlf, utf8, bom }))
+    let text = if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text.into() };
+    Ok((text, Format { crlf, encoding, bom }))
 }
 
 #[derive(Debug, Clone)]
@@ -171,7 +265,7 @@ pub type Edges = BTreeSet<(String, String)>;
 pub struct Relinked {
     /// notes rewritten
     pub updated: usize,
-    /// notes that needed it but could not be written (read-only, not UTF-8, ...)
+    /// notes that needed it but could not be written (read-only, a character their encoding lacks, ...)
     pub failed: Vec<String>,
 }
 
@@ -387,14 +481,12 @@ impl Vault {
 
     /// Write a note. The file keeps its line endings, its permissions, and its identity: a
     /// symlink is written through, a hard-linked file in place. A file changed on disk since it
-    /// was last read is copied aside first (see `conflicts`), so neither version is lost. A
-    /// read-only file, or one that isn't UTF-8, is refused.
+    /// was last read is copied aside first (see `conflicts`), so neither version is lost. It stays
+    /// in its encoding: text that encoding can't hold is refused, as is a read-only file.
     pub fn save(&mut self, note_id: &str, text: &str) -> std::io::Result<()> {
         let path = self.path(note_id);
         let (format, known) = self.notes.get(note_id).map_or((Format::default(), None), |n| (n.format, Some(n.stamp)));
-        if !format.utf8 {
-            return Err(Error::new(ErrorKind::InvalidData, "the file isn't UTF-8 text; lethyn won't overwrite it"));
-        }
+        let bytes = format.encode(text)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -409,8 +501,6 @@ impl Vault {
                 self.keep_conflict(note_id)?;
             }
         }
-        let bytes = if format.crlf { text.replace('\n', "\r\n") } else { text.to_string() };
-        let bytes = if format.bom { format!("\u{feff}{bytes}") } else { bytes };
         // The new text goes to a file beside the note first. Usually that file replaces the note;
         // a hard-linked note is written in place instead (a new file would split the link), and
         // the side file only proves there is room, so a full disk never leaves the note cut short.
@@ -419,7 +509,7 @@ impl Vault {
         let in_place = meta.as_ref().is_some_and(|m| m.nlink() > 1);
         let written = (|| {
             let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(bytes.as_bytes())?;
+            f.write_all(&bytes)?;
             if let Some(m) = &meta {
                 f.set_permissions(m.permissions())?;
             }
@@ -431,7 +521,7 @@ impl Vault {
             std::fs::remove_file(&tmp)?; // (its room is what the longer note needs)
             // Not truncated: the old text stays until it is overwritten.
             let mut f = std::fs::OpenOptions::new().write(true).open(&real)?;
-            f.write_all(bytes.as_bytes())?;
+            f.write_all(&bytes)?;
             f.set_len(bytes.len() as u64)?;
             f.sync_all()
         })();
@@ -1193,19 +1283,149 @@ mod tests {
     }
 
     #[test]
-    fn saving_keeps_line_endings_and_never_writes_a_file_that_is_not_utf8() {
+    fn saving_keeps_line_endings_and_the_file_s_encoding() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("Win.md"), "a\r\nsee [[Home]]\r\n").unwrap();
         std::fs::write(d.path().join("Latin.md"), b"caf\xe9 see [[Home]]\n").unwrap();
         let mut v = make(d.path(), &[("Home", "")]);
         assert_eq!(v.notes["Win"].text, "a\nsee [[Home]]\n");
-        let (_, r) = v.rename_note("Home", "Start").unwrap();
-        assert_eq!(read(d.path(), "Win.md"), "a\r\nsee [[Start]]\r\n");
-        assert_eq!(r.failed, ["Latin"]);
-        assert_eq!(std::fs::read(d.path().join("Latin.md")).unwrap(), b"caf\xe9 see [[Home]]\n");
-        assert_eq!(v.save("Latin", "x").unwrap_err().kind(), ErrorKind::InvalidData);
+        assert_eq!(v.notes["Latin"].text, "café see [[Home]]\n");
+        assert_eq!(v.notes["Latin"].format.encoding, Encoding::Windows1252);
+        let (_, r) = v.rename_note("Home", "Début").unwrap();
+        assert_eq!((r.updated, r.failed.len()), (2, 0));
+        assert_eq!(read(d.path(), "Win.md"), "a\r\nsee [[Début]]\r\n");
+        assert_eq!(std::fs::read(d.path().join("Latin.md")).unwrap(), b"caf\xe9 see [[D\xe9but]]\n");
         v.save("Win", "one\ntwo\n").unwrap();
         assert_eq!(read(d.path(), "Win.md"), "one\r\ntwo\r\n");
+    }
+
+    /// Tiny xorshift, so the random files are the same every run.
+    fn random_bytes(seed: &mut u64, len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                *seed ^= *seed << 13;
+                *seed ^= *seed >> 7;
+                *seed ^= *seed << 17;
+                (*seed >> 24) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn any_bytes_read_and_encode_back_exactly() {
+        let every: Vec<u8> = (0..=255).collect();
+        let (text, encoding) = Encoding::detect(&every);
+        assert_eq!(encoding, Encoding::Windows1252);
+        assert_eq!(text.chars().count(), 256);
+        assert_eq!(text.chars().collect::<HashSet<char>>().len(), 256, "each byte is its own character");
+        assert_eq!(encoding.encode(&text).unwrap(), every);
+        let mut seed = 0x2545_f491_4f6c_dd1d;
+        for n in 0..3000 {
+            let mut bytes = random_bytes(&mut seed, n % 200);
+            if n % 3 == 0 {
+                let bom: &[u8] = [&b"\xff\xfe"[..], b"\xfe\xff", b"\xef\xbb\xbf"][n % 9 / 3];
+                bytes.splice(0..0, bom.iter().copied());
+            }
+            let (text, encoding) = Encoding::detect(&bytes);
+            assert_eq!(encoding.encode(&text).unwrap(), bytes, "{encoding:?} {bytes:?}");
+        }
+    }
+
+    #[test]
+    fn a_note_saved_without_changes_is_the_same_file() {
+        let d = tempfile::tempdir().unwrap();
+        let mut seed = 0x9e37_79b9_7f4a_7c15;
+        let mut files = vec![];
+        for n in 0..200 {
+            // without a lone \r, which is read as a line end (and saved as one)
+            let mut bytes: Vec<u8> = random_bytes(&mut seed, n * 3).into_iter().filter(|&b| b != b'\r').collect();
+            if n % 2 == 0 {
+                bytes = bytes.split(|&b| b == b'\n').collect::<Vec<_>>().join(&b"\r\n"[..]); // Windows lines
+            }
+            if n % 5 == 0 {
+                bytes.splice(0..0, *b"\xff\xfe");
+            }
+            std::fs::write(d.path().join(format!("n{n}.md")), &bytes).unwrap();
+            files.push(bytes);
+        }
+        let mut v = Vault::new(d.path());
+        for (n, bytes) in files.iter().enumerate() {
+            let id = format!("n{n}");
+            let text = v.notes[&id].text.clone();
+            v.save(&id, &text).unwrap();
+            assert_eq!(&std::fs::read(v.path(&id)).unwrap(), bytes, "{:?}", v.notes[&id].format);
+        }
+    }
+
+    #[test]
+    fn windows_1252_shows_its_punctuation_and_saves_edits_in_it() {
+        assert_eq!(Encoding::detect(b"\x80\x85\x8a\x91\x92\x93\x94\x96\x97\x99\x9f\xe9").0, "€…Š‘’“”–\u{2014}™Ÿé");
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("Old.md"), b"\x93Hi\x94 \x81\x8d\x8f\x90\x9d\r\n").unwrap();
+        let mut v = Vault::new(d.path());
+        let f = v.notes["Old"].format;
+        assert_eq!((f.encoding, f.crlf, f.bom), (Encoding::Windows1252, true, false));
+        let text = v.notes["Old"].text.replace("Hi", "Où ça, 5 €");
+        v.save("Old", &text).unwrap();
+        assert_eq!(
+            std::fs::read(d.path().join("Old.md")).unwrap(),
+            b"\x93O\xf9 \xe7a, 5 \x80\x94 \x81\x8d\x8f\x90\x9d\r\n"
+        );
+    }
+
+    #[test]
+    fn a_character_the_encoding_lacks_is_refused_by_name_and_the_file_kept() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("Old.md"), b"caf\xe9\r\n[[Home]]\r\n").unwrap();
+        let mut v = make(d.path(), &[("Home", "")]);
+        let refused = |v: &mut Vault, text: &str| v.save("Old", text).unwrap_err();
+        let e = refused(&mut v, "café\nsmile 😀\n");
+        assert_eq!((e.kind(), e.to_string()), (ErrorKind::InvalidData, "Windows-1252 has no “😀” (line 2)".into()));
+        let e = refused(&mut v, "a\u{80}");
+        assert_eq!(e.to_string(), "Windows-1252 has no U+0080 (line 1)");
+        assert_eq!(std::fs::read(d.path().join("Old.md")).unwrap(), b"caf\xe9\r\n[[Home]]\r\n");
+        assert_eq!(v.notes["Old"].text, "café\n[[Home]]\n");
+        // a rename to a name the file can't hold leaves the link as it was, and says so
+        let (_, r) = v.rename_note("Home", "日本").unwrap();
+        assert_eq!(r.failed, ["Old"]);
+        assert_eq!(std::fs::read(d.path().join("Old.md")).unwrap(), b"caf\xe9\r\n[[Home]]\r\n");
+    }
+
+    #[test]
+    fn utf16_with_a_byte_order_mark_is_read_and_saved_as_utf16() {
+        let d = tempfile::tempdir().unwrap();
+        let le = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        let be = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_be_bytes).collect() };
+        std::fs::write(d.path().join("Le.md"), le("\u{feff}日本\r\n[[Be]] 😀\r\n")).unwrap();
+        std::fs::write(d.path().join("Be.md"), be("\u{feff}x [[Le]]")).unwrap();
+        // not UTF-16 after all: odd length, a lone surrogate; read byte by byte instead
+        std::fs::write(d.path().join("Odd.md"), b"\xff\xfeab\x00").unwrap();
+        std::fs::write(d.path().join("Lone.md"), b"\xff\xfe\x00\xd8a\x00").unwrap();
+        let mut v = Vault::new(d.path());
+        assert_eq!(v.notes["Le"].text, "日本\n[[Be]] 😀\n");
+        assert_eq!(v.notes["Le"].links, ["Be"]);
+        assert_eq!(v.notes["Be"].text, "x [[Le]]");
+        let f = v.notes["Le"].format;
+        assert_eq!((f.encoding, f.crlf, f.bom), (Encoding::Utf16Le, true, true));
+        assert_eq!(v.notes["Be"].format.encoding, Encoding::Utf16Be);
+        assert_eq!(v.notes["Odd"].format.encoding, Encoding::Windows1252);
+        assert_eq!(v.notes["Lone"].format.encoding, Encoding::Windows1252);
+        assert_eq!(v.backlinks("Le"), ["Be"]);
+        v.save("Le", "日本\n[[Be]] 😀 ✓\n").unwrap();
+        assert_eq!(std::fs::read(d.path().join("Le.md")).unwrap(), le("\u{feff}日本\r\n[[Be]] 😀 ✓\r\n"));
+        let (_, r) = v.rename_note("Le", "Gauche").unwrap();
+        assert_eq!(r.updated, 1);
+        assert_eq!(std::fs::read(d.path().join("Be.md")).unwrap(), be("\u{feff}x [[Gauche]]"));
+    }
+
+    #[test]
+    fn a_byte_order_mark_before_bytes_that_are_not_utf8_is_kept_as_bytes() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("a.md"), b"\xef\xbb\xbfcaf\xe9").unwrap();
+        let mut v = Vault::new(d.path());
+        assert_eq!(v.notes["a"].text, "\u{ef}\u{bb}\u{bf}café");
+        v.save("a", "\u{ef}\u{bb}\u{bf}café!").unwrap();
+        assert_eq!(std::fs::read(d.path().join("a.md")).unwrap(), b"\xef\xbb\xbfcaf\xe9!");
     }
 
     #[test]
