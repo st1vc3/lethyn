@@ -175,6 +175,11 @@ struct Layout {
 }
 
 fn shape(text: &str) -> Layout {
+    shape_with(text, &[], true)
+}
+
+/// `shape` with OpenType `features` set; with `join_spaces` a space goes with the run before it.
+fn shape_with(text: &str, features: &[rustybuzz::Feature], join_spaces: bool) -> Layout {
     let faces = &fonts().faces;
     let mut glyphs = vec![];
     let mut x = 0.0f32;
@@ -197,7 +202,9 @@ fn shape(text: &str) -> Layout {
         match runs.last_mut() {
             // Spaces join the run before them, except an emoji's: the emoji font's space is wide.
             Some((g, s))
-                if *g == f || (c.is_whitespace() && Some(*g) != emoji) || (Some(*g) == emoji && emoji_continues(c)) =>
+                if *g == f
+                    || (join_spaces && c.is_whitespace() && Some(*g) != emoji)
+                    || (Some(*g) == emoji && emoji_continues(c)) =>
             {
                 s.push(c)
             }
@@ -208,7 +215,7 @@ fn shape(text: &str) -> Layout {
         let face = &faces[fi];
         let mut buf = rustybuzz::UnicodeBuffer::new();
         buf.push_str(&run);
-        let out = rustybuzz::shape(&face.face, &[], buf);
+        let out = rustybuzz::shape(&face.face, features, buf);
         for (info, pos) in out.glyph_infos().iter().zip(out.glyph_positions()) {
             let (gx, gy) = (x + pos.x_offset as f32 / face.upem, pos.y_offset as f32 / face.upem);
             glyphs.push((fi, info.glyph_id as u16, gx, gy));
@@ -391,6 +398,8 @@ pub struct Renderer {
     /// straight-alpha copy, for transparent frames
     out: Vec<u8>,
     layouts: HashMap<String, Layout>,
+    /// widths without kerning, by text
+    plain_widths: HashMap<String, f32>,
     /// glyph outlines in font units
     outlines: HashMap<(usize, u16), Option<Path>>,
     /// (face, glyph, size in quarter pixels, subpixel offset) -> mask
@@ -410,6 +419,7 @@ impl Renderer {
             pixmap: None,
             out: vec![],
             layouts: HashMap::new(),
+            plain_widths: HashMap::new(),
             outlines: HashMap::new(),
             masks: HashMap::new(),
             color_glyphs: HashMap::new(),
@@ -432,6 +442,20 @@ impl Renderer {
 
     pub fn text_width(&mut self, text: &str, px: f64) -> f64 {
         self.layout(text).advance as f64 * px
+    }
+
+    /// The width of `text` from its characters' own advances, without kerning and with each space
+    /// in the first font that has one: what the Python version measures, so that both lay out the
+    /// cheatsheet alike (either moves a width by a fraction of a pixel, enough to wrap a
+    /// description in one and not the other).
+    pub fn plain_width(&mut self, text: &str, px: f64) -> f64 {
+        if self.plain_widths.len() > 20000 {
+            self.plain_widths.clear();
+        }
+        let no_kerning = [rustybuzz::Feature::new(rustybuzz::ttf_parser::Tag::from_bytes(b"kern"), 0, ..)];
+        let w =
+            *self.plain_widths.entry(text.to_string()).or_insert_with(|| shape_with(text, &no_kerning, false).advance);
+        w as f64 * px
     }
 
     fn glyph_mask(&mut self, fi: usize, gid: u16, size_q: u32, sub: u8) -> Option<&GlyphMask> {

@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::clock;
-use crate::editor::{Pos, text_width, wrap};
-use crate::markdown::{BlockState, Kind, View};
+use crate::editor::{Pos, Widths, text_width, wrap};
+use crate::markdown::{BlockState, Kind, View, fit_width};
 use crate::plural;
 use crate::screen::{Style, Surface};
 use crate::theme::Theme;
@@ -56,6 +56,70 @@ pub(super) fn styles(t: &Theme) -> HashMap<Kind, Style> {
         (Kind::TableMark, s.fg(t.faint)),
         (Kind::TableHead, s.bold(true)),
     ])
+}
+
+/// A message cut to `room` cells so that it still reads: a “name” in it loses its middle first
+/// (keeping at least 12 cells of it), then the clauses after its " · " go, last first, and only
+/// then is the end cut off.
+pub fn fit_message(msg: &str, room: usize) -> String {
+    let mut msg = msg;
+    loop {
+        if text_width(msg) <= room {
+            return msg.to_string();
+        }
+        if let Some(fitted) = elide_name(msg, room) {
+            return fitted;
+        }
+        let name_end = msg.find('”').unwrap_or(0);
+        match msg[name_end..].rfind(" · ") {
+            Some(i) => msg = &msg[..name_end + i],
+            None => break,
+        }
+    }
+    fit_end(msg, room)
+}
+
+/// `text` in `room` cells: when it is longer, its start and "…".
+pub fn fit_end(text: &str, room: usize) -> String {
+    if text_width(text) <= room {
+        return text.to_string();
+    }
+    format!("{}…", text[..fit_width(text, room.saturating_sub(1))].trim_end())
+}
+
+/// `msg` with the middle of its “name” replaced by "…" to fit `room` cells, if 12 or more cells
+/// of the name are left.
+fn elide_name(msg: &str, room: usize) -> Option<String> {
+    let open = msg.find('“')? + '“'.len_utf8();
+    let close = open + msg[open..].find('”')?;
+    let name = &msg[open..close];
+    let keep = room.checked_sub(text_width(msg) - text_width(name) + 1).filter(|&k| k >= 12)?;
+    let head = &name[..fit_width(name, keep - keep / 2)];
+    let tail = &name[tail_start(name, keep / 2)..];
+    Some(format!("{}{head}…{tail}{}", &msg[..open], &msg[close..]))
+}
+
+/// Where the shortest end of `text` that is `width` cells or less starts (a character cluster
+/// is never split).
+fn tail_start(text: &str, width: usize) -> usize {
+    let (mut widths, mut col, mut starts) = (Widths::default(), 0, vec![]);
+    for (i, ch) in text.char_indices() {
+        let (w, joins) = widths.next(ch);
+        if !joins {
+            starts.push((i, col));
+        }
+        col += w;
+    }
+    starts.into_iter().find(|&(_, before)| col - before <= width).map_or(text.len(), |(i, _)| i)
+}
+
+/// What is being typed, in `room` cells: when it is longer, its end (where the typing is) with
+/// "…" before it.
+pub fn fit_input(text: &str, room: usize) -> String {
+    if text_width(text) <= room {
+        return text.to_string();
+    }
+    format!("…{}", &text[tail_start(text, room.saturating_sub(1))..])
 }
 
 /// The keys of a focus mode, longest first: the status bar shows the longest that fits.
@@ -166,7 +230,7 @@ impl EditorPane {
         let bottom = self.h - 1;
         while row < bottom && li < self.doc.lines.len() {
             let state = self.state(li);
-            let view = Rc::new(self.view_with(li, rendered, &mut is_resolved));
+            let view = Rc::new(self.view_with(li, rendered, tw, &mut is_resolved));
             let text = &view.text;
             let starts = wrap(text, tw);
             // rendered text draws a horizontal rule across the text column
@@ -253,7 +317,8 @@ impl EditorPane {
                 s.put(x, y, &format!(" {} ", self.mode.to_uppercase()), Style::new(t.badge, t.accent).bold(true), None);
             let room = self.w - x - 2;
             if recent {
-                s.put_fit(x + 1, y, &self.message, status.fg(t.foreground), self.w - 1);
+                let msg = fit_message(&self.message, (self.w - 1 - (x + 1)).max(0) as usize);
+                s.put(x + 1, y, &msg, status.fg(t.foreground), None);
             } else if let Some(hint) = hints.iter().find(|h| text_width(h) as i32 <= room) {
                 s.put(x + 1, y, hint, status, None);
             }
@@ -292,8 +357,9 @@ impl EditorPane {
         ];
         let follow = if self.vim.is_some() { "gf open link" } else { "ctrl+enter open link" };
         let link_hints = [format!("{follow} · hold esc: keys"), follow.to_string(), "F1 keys".to_string()];
+        let message = fit_message(&self.message, (self.w - 1 - x).max(0) as usize);
         let hints: Vec<&str> = if recent {
-            vec![&self.message]
+            vec![&message]
         } else if self.focused && self.link_under_cursor().is_some() {
             link_hints.iter().map(String::as_str).collect()
         } else if self.vim.is_some() {

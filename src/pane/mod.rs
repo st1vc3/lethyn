@@ -349,11 +349,11 @@ impl EditorPane {
 
     /// Line `li` as it is shown: in the text, or on the rendered side (`rendered`) where every
     /// line is rendered. `resolved(target)` says whether a link target exists.
-    fn view_with(&self, li: usize, rendered: bool, resolved: &mut dyn FnMut(&str) -> bool) -> View {
+    fn view_with(&self, li: usize, rendered: bool, room: usize, resolved: &mut dyn FnMut(&str) -> bool) -> View {
         let (line, state) = (&self.doc.lines[li], self.state(li));
         let spans = highlight(line, state, resolved);
         if rendered || !self.revealed(li) {
-            View::rendered(line, state, &spans, self.table(li).as_ref())
+            View::rendered(line, state, &spans, self.table(li).as_ref(), room)
         } else {
             View::source(line, &spans)
         }
@@ -361,7 +361,7 @@ impl EditorPane {
 
     /// Line `li` as it is shown, for layout.
     fn view(&self, li: usize) -> View {
-        self.view_with(li, false, &mut |_| true)
+        self.view_with(li, false, self.text_w(), &mut |_| true)
     }
 
     fn rows_of(&self, li: usize) -> usize {
@@ -478,7 +478,13 @@ impl EditorPane {
         self.last_click = NO_CLICK; // a key between two clicks: not a double-click
         let key = match ev {
             Event::Paste(text) => {
-                self.doc.insert(text);
+                // a link's name is one line: lines pasted into one keep the link whole
+                let text = if self.open_link().is_some() && text.contains(['\n', '\r']) {
+                    text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
+                } else {
+                    text.clone()
+                };
+                self.doc.insert(&text);
                 self.update_completion(vault);
                 return vec![];
             }
@@ -512,6 +518,21 @@ impl EditorPane {
             v.leave_insert(&mut self.doc); // insert -> normal
             self.completion = None;
             return vec![];
+        }
+        if self.doc.selection().is_none()
+            && let Some((_, end)) = self.open_link()
+        {
+            match key {
+                // a name has no brackets: `[[` in a link would only nest it
+                "[" => return vec![],
+                // the link is done (nothing to complete, or an alias or heading closed the popup): step out
+                "enter" => {
+                    self.doc.move_to((self.doc.cur.0, end + 2), false);
+                    self.update_completion(vault);
+                    return vec![];
+                }
+                _ => {}
+            }
         }
 
         let sel = key.starts_with("shift+") || key.starts_with("ctrl+shift+") || key.starts_with("alt+shift+");
@@ -1107,6 +1128,74 @@ mod tests {
         let mut p = pane(&v, "", (0, 0));
         typed(&mut p, &v, "a [[Cri");
         assert_eq!(p.text_for_links(), "a ");
+    }
+
+    #[test]
+    fn enter_in_a_link_steps_out_of_it_instead_of_splitting_it() {
+        let (_d, v) = vault();
+        for (typing, file) in [("[[Crim|al", "[[Crim|al]]"), ("[[Crimson Garden#", "[[Crimson Garden#]]")] {
+            let mut p = pane(&v, "", (0, 0));
+            typed(&mut p, &v, typing);
+            assert!(p.completion.is_none(), "{typing}");
+            keys(&mut p, &v, &["enter"]);
+            assert_eq!((p.doc.text().as_str(), p.doc.cur), (file, (0, file.len())), "{typing}");
+            keys(&mut p, &v, &["enter"]); // out of the link, enter is a new line again
+            assert_eq!(p.doc.lines.len(), 2);
+        }
+        // the popup takes enter while it has something to take
+        let mut p = pane(&v, "", (0, 0));
+        typed(&mut p, &v, "[[crim");
+        keys(&mut p, &v, &["enter"]);
+        assert_eq!(p.doc.text(), "[[Crimson Garden]]");
+    }
+
+    #[test]
+    fn a_link_does_not_nest_or_take_a_new_line() {
+        let (_d, v) = vault();
+        let mut p = pane(&v, "", (0, 0));
+        typed(&mut p, &v, "[[[[");
+        assert_eq!(p.doc.text(), "[[]]");
+        assert_eq!(p.completion.as_ref().unwrap().start, (0, 2));
+        p.on_key(&v, &Event::Paste("one\n  two \r\n\nthree\n".into()));
+        assert_eq!((p.doc.text().as_str(), p.doc.cur), ("[[one two three]]", (0, 15)));
+        // outside a link, a paste keeps its lines and brackets work as ever
+        let mut p = pane(&v, "", (0, 0));
+        p.on_key(&v, &Event::Paste("a\nb [".into()));
+        typed(&mut p, &v, "[");
+        assert_eq!(p.doc.text(), "a\nb [[]]");
+        p.on_key(&v, &Event::Paste("x\ny".into()));
+        assert_eq!(p.doc.text(), "a\nb [[x y]]");
+    }
+
+    #[test]
+    fn a_long_message_keeps_the_name_it_is_about() {
+        use super::draw::{fit_input, fit_message};
+        let msg = "Changed on disk: that version is “Home (conflict 2026-12-22 110013)” · your edits stay";
+        assert_eq!(fit_message(msg, 100), msg);
+        assert_eq!(
+            fit_message(msg, 80),
+            "Changed on disk: that version is “Home (conflic…12-22 110013)” · your edits stay"
+        );
+        assert_eq!(fit_message(msg, 58), "Changed on disk: that version is “Home (confl…-22 110013)”");
+        assert_eq!(fit_message(msg, 40), "Changed on disk: that version is “Home…");
+        assert_eq!(fit_message("Saved /a/long/path/to/a/file.png", 12), "Saved /a/lo…");
+        assert_eq!(fit_message("Created “日本語のとても長い名前のノート”", 30), "Created “日本語のと…のノート”");
+        assert_eq!(fit_input("a long query", 20), "a long query");
+        assert_eq!(fit_input("a long query", 8), "…g query");
+        assert_eq!(fit_input("日本語のノート", 6), "…ート");
+
+        // in a 60-column pane, the status bar shows it whole but for the name's middle
+        let (_d, v) = vault();
+        let mut p = pane_sized(&v, "", (0, 0), 60, 20);
+        p.flash(msg);
+        let status = draw(&mut p, &v).row_text(19);
+        assert_eq!(status.trim_end(), " Changed on disk: that version is “Home (confl…-22 110013)”", "{status}");
+        (p.mode, p.message_t) = ("graph".into(), clock::now());
+        let status = draw(&mut p, &v).row_text(19);
+        assert!(
+            status.contains(" GRAPH  Changed on disk: that version is “Home") && status.contains("110013)”"),
+            "{status}"
+        );
     }
 
     // --- switcher ----------------------------------------------------------------------

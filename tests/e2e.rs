@@ -746,3 +746,123 @@ fn vim_mode_edits_saves_and_switches_panes() {
     k.type_text("l");
     k.wait_for("back in the editor", 3.0, |k| k.status().contains("NORMAL"));
 }
+
+/// The rows of the editor's text column (right of the divider), trailing spaces trimmed.
+fn right_rows(k: &FakeKitty) -> Vec<String> {
+    let d = divider_col(k);
+    k.lines().iter().map(|l| l.chars().skip(d + 1).collect::<String>().trim_end().to_string()).collect()
+}
+
+#[test]
+fn live_preview_keeps_a_wide_table_on_its_grid_and_renders_nested_markdown() {
+    let c = ctx();
+    let note = "# Home\n\n| Name | Qty | Note |\n|:--|--:|:-:|\n| 日本語 | 1 | wide cell content that is very long and should be cut somewhere far |\n| ragged | 2 |\n\n**bold _italic_** and ~~gone **too**~~\n> > nested\n\nSetext\n==============\n";
+    std::fs::write(c.vault.join("Home.md"), note).unwrap();
+    let settings = c.config.join("lethyn/lethyn.yml");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(&settings, "editor: {view: live}\n").unwrap();
+    let mut k = c.run_with(Options { cols: 90, rows: 24, ..Options::default() });
+    k.key(&["ctrl+g"]); // with the graph focused every line is rendered
+    k.wait_text("GRAPH", 5.0);
+    k.wait_text("bold italic and gone too", 5.0);
+    let rows = right_rows(&k);
+    let at =
+        |text: &str| rows.iter().position(|r| r.contains(text)).unwrap_or_else(|| panic!("{text:?}\n{}", k.text()));
+    let head = at("Name");
+    // one row each, in a grid as wide as the text column
+    assert!(rows[head].contains("│ Qty │") && rows[head + 1].contains("┼─────┼"), "{}", k.text());
+    assert!(rows[head + 2].trim_start().starts_with("日本語") && rows[head + 2].ends_with('…'), "{}", k.text());
+    assert!(rows[head + 3].trim_start().starts_with("ragged") && rows[head + 3].ends_with('│'), "{}", k.text());
+    assert_eq!(rows[head + 4], "", "{}", k.text());
+    assert!(!rows.iter().any(|r| r.trim() == "│"), "{}", k.text());
+    assert!(
+        rows[at("nested")].trim() == "│ │ nested" && rows[at("Setext") + 1].trim() == "==============",
+        "{}",
+        k.text()
+    );
+
+    // side by side: the rendered side keeps the grid too, in its own width
+    k.key(&["esc", "f3", "3"]);
+    k.wait_text("View: side by side", 5.0);
+    let lines = k.lines();
+    let y =
+        lines.iter().position(|l| l.contains("日本語 ") && l.contains('…')).unwrap_or_else(|| panic!("{}", k.text()));
+    assert!(lines[y + 1].contains("ragged") && lines[y - 1].contains('┼'), "{}", k.text());
+}
+
+#[test]
+fn a_link_being_typed_never_splits_or_nests() {
+    let c = ctx();
+    let home = c.vault.join("Home.md");
+    let mut k = c.run();
+    k.wait_text("See [[Other]].", 5.0);
+    k.key(&["ctrl+end"]);
+    // after an alias the popup has closed: enter finishes the link instead of breaking it
+    k.type_text("[[Oth|al");
+    k.key(&["enter"]);
+    k.type_text(" and [[[[");
+    k.paste("Oth\ner");
+    k.key(&["esc", "enter"]);
+    k.type_text("!");
+    let want = "# Home\n\nSee [[Other]].\n[[Oth|al]] and [[Oth er]]!";
+    k.wait_for("autosave", 5.0, |_| read(&home) == want);
+}
+
+#[test]
+fn the_quick_switcher_fits_a_narrow_window() {
+    let c = ctx();
+    std::fs::write(c.vault.join("A note with a name far too long for a narrow window.md"), "").unwrap();
+    let mut k = c.run_with(Options { cols: 70, rows: 20, ..Options::default() });
+    k.key(&["ctrl+p"]);
+    k.type_text("aa");
+    k.wait_text("+ Create “aa”", 3.0);
+    let row = k.lines().into_iter().find(|l| l.contains("+ Create")).unwrap();
+    assert!(row.contains("“aa”  ") && !row.contains("”shift"), "{row}"); // never runs into its key
+    k.key(&["ctrl+u"]);
+    k.type_text("far too");
+    k.wait_text("A note with a name", 3.0);
+    let row = k.lines().into_iter().find(|l| l.contains("A note with a name")).unwrap();
+    assert!(row.trim_end().trim_end_matches('│').trim_end().ends_with('…'), "{row}");
+    // a long query shows its end, where the typing is
+    k.key(&["ctrl+u"]);
+    k.paste("a query much longer than the box it is typed into, ending here");
+    k.wait_text("ending here", 3.0);
+    let row = k.lines().into_iter().find(|l| l.contains("› …")).unwrap_or_else(|| panic!("{}", k.text()));
+    assert!(row.contains("ending here"), "{row}");
+}
+
+#[test]
+fn the_cheatsheet_fits_a_small_window() {
+    let c = ctx();
+    let mut k = c.run_with(Options { cols: 30, rows: 10, ..Options::default() });
+    k.key(&["f1"]);
+    k.wait_for("the cheatsheet", 5.0, |k| k.overlay().is_some());
+    let sheet = k.overlay().unwrap();
+    assert_eq!((sheet.w, sheet.h), (300, 200));
+    assert_eq!(sheet.px(150, 100)[3], 255); // the panel
+    // with room around it on every side, not cut off at the bottom
+    for (x, y) in [(150, 2), (150, 197), (2, 100), (297, 100)] {
+        assert!(sheet.px(x, y)[3] < 255, "the panel reaches ({x}, {y})");
+    }
+}
+
+#[test]
+fn a_long_message_keeps_the_note_name_readable() {
+    let c = ctx();
+    let settings = c.config.join("lethyn/lethyn.yml");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(&settings, "editor: {autosave: 60}\n").unwrap();
+    let mut k = c.run();
+    k.wait_text("See [[Other]].", 5.0);
+    k.key(&["ctrl+end"]);
+    k.type_text("mine");
+    std::fs::write(c.vault.join("Home.md"), "# Home\n\ntheirs\n").unwrap();
+    k.wait_text("Changed on disk", 10.0);
+    // a 60-column pane: the message shows whole but for the middle of the copy's name
+    let status: String = k.status().chars().skip(divider_col(&k) + 1).collect();
+    let status = status.trim_end();
+    assert!(
+        status.starts_with(" Changed on disk: that version is “Home (confl…") && status.ends_with(")”"),
+        "{status:?}"
+    );
+}

@@ -171,7 +171,11 @@ impl Surface {
         if x + crate::editor::text_width(text) as i32 <= right {
             return self.put(x, y, text, style, Some(right));
         }
-        let end = self.put(x, y, text, style, Some(right - 1));
+        let mut end = self.put(x, y, text, style, Some(right - 1));
+        // "word…", not "word …"
+        while end > x.max(0) && (0..self.h).contains(&y) && self.rows[y as usize][(end - 1) as usize].0 == ' ' {
+            end -= 1;
+        }
         self.put(end, y, "…", style, Some(right))
     }
 
@@ -370,8 +374,8 @@ mod tests {
     fn put_fit_ends_long_text_with_an_ellipsis() {
         let mut s = Surface::new(0, 0, 10, 2, S);
         assert_eq!(s.put_fit(0, 0, "short", S, 10), 5);
-        assert_eq!(s.put_fit(0, 1, "much too long", S, 10), 10);
-        assert_eq!(text(&s, 1), "much too \u{2026}");
+        assert_eq!(s.put_fit(0, 1, "much too long", S, 10), 9);
+        assert_eq!(text(&s, 1), "much too\u{2026} "); // no space before the ellipsis
         let mut s = Surface::new(0, 0, 6, 1, S);
         s.put_fit(0, 0, "日本語です", S, 6); // a wide character never straddles the ellipsis
         assert_eq!(text(&s, 0), "日本\u{2026} ");
