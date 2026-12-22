@@ -118,6 +118,7 @@ const KEYS: &[&str] = &[
     "j",
     "k",
     "l",
+    "ctrl+t",
 ];
 
 fn run(seed: u32, vim: bool, events: usize) {

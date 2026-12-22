@@ -1316,3 +1316,78 @@ fn vim_space_and_backspace_go_on_to_other_lines_and_gj_moves_by_screen_rows() {
     k.type_text("0wviwiwd"); // iw again on a selection: on over the white space after the word
     vim_save(&mut k, &home, &text.replacen("word word ", "word ", 1));
 }
+
+/// The highlight behind ==marked text==, and behind the matches of a search.
+const MARKED: [u8; 3] = [220, 190, 90];
+
+/// The row on screen that contains `text`, and where in it (in cells).
+fn row_with(k: &FakeKitty, text: &str) -> (usize, usize) {
+    let lines = k.lines();
+    let y = lines.iter().position(|l| l.contains(text)).unwrap_or_else(|| panic!("no “{text}” in\n{}", k.text()));
+    (y, lines[y][..lines[y].find(text).unwrap()].chars().count())
+}
+
+#[test]
+fn ctrl_t_searches_the_text_of_every_note_and_opens_a_line() {
+    let c = ctx();
+    std::fs::write(c.vault.join("Notes/Idea.md"), "# Idea\n\nGo back home.\n").unwrap();
+    let mut k = c.run();
+    k.key(&["ctrl+t"]);
+    k.wait_text("Search the text of every note…", 3.0);
+    k.type_text("back");
+    k.wait_text("2 lines in 2 notes", 3.0);
+    // the folders' notes first, as in the file browser; the match highlighted
+    let (y, x) = row_with(&k, "Notes/Idea  3  Go back home.");
+    let (y2, x2) = row_with(&k, "Other       3  Back to [[Home]].");
+    assert!(y2 == y + 1 && x2 == x, "{}", k.text());
+    let at = (x + "Notes/Idea  3  Go ".len()) as u16;
+    for i in 0..4 {
+        assert_eq!(k.cell(at + i, y as u16).1, Some(MARKED), "{}", k.text());
+    }
+    assert_ne!(k.cell(at + 4, y as u16).1, Some(MARKED));
+    k.key(&["down", "enter"]);
+    k.wait_for("Other at the match", 3.0, |k| header(k).contains("Other") && k.status().contains("Ln 3, Col 1"));
+    k.key(&["ctrl+alt+left"]);
+    k.wait_for("back home", 3.0, |k| header(k).contains("Home") && !k.text().contains("2 lines"));
+}
+
+#[test]
+fn ctrl_t_in_vim_mode_and_n_goes_on() {
+    let c = ctx();
+    let settings = c.config.join("lethyn/lethyn.yml");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(&settings, "editor:\n  vim: true\n").unwrap();
+    std::fs::write(c.vault.join("Other.md"), "# Other\n\nan Apple\napple pie\nmore apples\n").unwrap();
+    // wide: the status bar has room for the cursor's place beside the welcome message
+    let mut k = c.run_with(Options { cols: 200, ..Options::default() });
+    k.wait_text("NORMAL", 5.0);
+    k.key(&["ctrl+t"]);
+    k.type_text("apple");
+    k.wait_text("3 lines in 1 note", 3.0);
+    k.key(&["enter"]);
+    k.wait_for("the first match", 3.0, |k| header(k).contains("Other") && k.status().contains("Ln 3, Col 4"));
+    k.type_text("n");
+    k.wait_for("the next one", 3.0, |k| k.status().contains("Ln 4, Col 1"));
+    k.type_text("n");
+    k.wait_for("and the next", 3.0, |k| k.status().contains("Ln 5, Col 6"));
+}
+
+#[test]
+fn the_text_search_fits_a_narrow_window() {
+    let c = ctx();
+    let long = "word ".repeat(40);
+    std::fs::write(c.vault.join("Notes/A note with a long name.md"), format!("{long}needle {long}\n")).unwrap();
+    let mut k = c.run_with(Options { cols: 70, rows: 16, ..Options::default() });
+    k.key(&["ctrl+t"]);
+    k.type_text("needle");
+    k.wait_text("1 line", 3.0);
+    let (y, _) = row_with(&k, "…needle");
+    let row: String = k.lines()[y].chars().skip(divider_col(&k) + 1).collect();
+    // the note's name cut, the line cut on both sides, the box's edge clear
+    assert!(row.contains(" A no…ame  1  …needle wo… "), "{row}");
+    let (_, bx) = row_with(&k, "› needle");
+    let panel = k.cell(bx as u16 - 2, y as u16).1;
+    assert!(panel.is_some() && panel != Some(MARKED), "{panel:?} at {bx} {y}\n{}", k.text());
+    k.key(&["esc"]);
+    k.wait_for("closed", 3.0, |k| !k.text().contains("needle"));
+}

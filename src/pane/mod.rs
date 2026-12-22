@@ -19,9 +19,11 @@ use crate::vault::Vault;
 use crate::vim::{self, Mode, Vim};
 
 mod draw;
+mod grep;
 mod popups;
 
 use draw::styles;
+pub use grep::{Found, Grep};
 pub use popups::{Choice, Completion, Prompt, PromptKind, Switcher};
 
 const SCROLLOFF: usize = 2;
@@ -35,6 +37,8 @@ pub enum Action {
     Choose(Choice),
     /// a view picked from the F3 picker
     View(ViewMode),
+    /// a hit picked in the ctrl+t search
+    Found(Found),
 }
 
 /// What a key in the editor asks the app to do.
@@ -77,6 +81,10 @@ pub struct EditorPane {
     /// seconds into a GIF recording
     pub recording: Option<f64>,
     pub switcher: Option<Switcher>,
+    /// ctrl+t: the search in every note's text, while open
+    pub grep: Option<Grep>,
+    /// its query and highlighted row when it was closed, for the next time it opens
+    grep_last: (String, usize),
     pub completion: Option<Completion>,
     /// completion closed with esc at this start
     dismissed: Option<Pos>,
@@ -138,6 +146,8 @@ impl EditorPane {
             mode: "editor".into(),
             recording: None,
             switcher: None,
+            grep: None,
+            grep_last: (String::new(), 0),
             completion: None,
             dismissed: None,
             vim: vim.then(Vim::default),
@@ -232,6 +242,17 @@ impl EditorPane {
             v.settle(&mut self.doc);
         }
         self.follow = true;
+    }
+
+    /// A hit of the ctrl+t search was opened: the cursor goes to it, with the line in the middle
+    /// of the pane. In vim, `''` goes back, and `n` goes on to the next match.
+    pub fn land(&mut self, p: Pos, query: &str) {
+        if let Some(v) = self.vim.as_mut() {
+            self.doc.marks.insert('\'', self.doc.cur);
+            v.set_search(query);
+        }
+        self.go_to(p);
+        self.scroll_cursor('z');
     }
 
     /// Put the cursor on the heading with this text (ignoring case), at the top of the pane.
@@ -765,6 +786,10 @@ impl EditorPane {
 
     /// Mouse inside the pane (col/row relative to it).
     pub fn on_mouse(&mut self, vault: &Vault, m: Mouse, col: i32, row: i32) -> Option<Action> {
+        if m.wheel != 0 && self.grep.is_some() {
+            self.grep_wheel(m.wheel as i32);
+            return None;
+        }
         if m.wheel != 0 {
             self.last_click = NO_CLICK; // other text is under the mouse now
             self.scroll(-3 * m.wheel as isize);
@@ -779,6 +804,12 @@ impl EditorPane {
         if self.switcher.is_some() {
             if m.press && !m.motion && m.button == 0 {
                 return self.switcher_click(vault, col, row).map(Action::Choose);
+            }
+            return None;
+        }
+        if self.grep.is_some() {
+            if m.press && !m.motion && m.button == 0 {
+                return self.grep_click(vault, col, row).map(Action::Found);
             }
             return None;
         }
@@ -855,12 +886,20 @@ impl EditorPane {
     /// scrolls both, a click puts the raw cursor there, ctrl+click follows a link, and a click on
     /// a task box ticks it.
     pub fn on_preview_mouse(&mut self, vault: &Vault, m: Mouse, col: i32, row: i32) -> Option<Action> {
+        if m.wheel != 0 && self.grep.is_some() {
+            self.grep_wheel(m.wheel as i32);
+            return None;
+        }
         if m.wheel != 0 {
             self.scroll(-3 * m.wheel as isize);
             return None;
         }
         if self.picker.is_some() && m.press && !m.motion {
             self.picker = None; // a click elsewhere closes it
+        }
+        if self.grep.is_some() && m.press && !m.motion {
+            self.close_grep(); // a click elsewhere closes it
+            return None;
         }
         if self.switcher.is_some() || self.prompt.is_some() || self.picker.is_some() {
             return None;

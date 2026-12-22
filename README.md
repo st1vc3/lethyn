@@ -39,6 +39,7 @@ Write as in any editor; type `[[` to link to another note. These keys get you ar
 | Key | |
 |---|---|
 | `ctrl+p` | open or create a note |
+| `ctrl+t` | search the text of every note |
 | `ctrl+enter` | follow the link under the cursor |
 | `F3` | the view: raw, live preview, or side by side |
 | `ctrl+g` / `ctrl+e` | the graph / the file browser (`esc` back) |

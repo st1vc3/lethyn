@@ -100,7 +100,7 @@ fn elide_name(msg: &str, room: usize) -> Option<String> {
 
 /// Where the shortest end of `text` that is `width` cells or less starts (a character cluster
 /// is never split).
-fn tail_start(text: &str, width: usize) -> usize {
+pub(super) fn tail_start(text: &str, width: usize) -> usize {
     let (mut widths, mut col, mut starts) = (Widths::default(), 0, vec![]);
     for (i, ch) in text.char_indices() {
         let (w, joins) = widths.next(ch);
@@ -155,6 +155,9 @@ impl EditorPane {
         }
         if self.switcher.is_some() {
             return Some(self.draw_switcher(s));
+        }
+        if self.grep.is_some() {
+            return Some(self.draw_grep(s));
         }
         if self.prompt.is_some() {
             return self.draw_prompt(s);

@@ -583,6 +583,13 @@ impl Vim {
         }
     }
 
+    /// A search made elsewhere (ctrl+t's): `n` and `N` go on with it, as after a `/`.
+    pub fn set_search(&mut self, pat: &str) {
+        if !pat.is_empty() {
+            self.search = Some(Search { pat: pat.to_string(), back: false, whole: false, typed: true });
+        }
+    }
+
     /// Whether a key failed since the last call (a macro stops at a failure, as in vim).
     pub fn take_failed(&mut self) -> bool {
         std::mem::take(&mut self.failed)

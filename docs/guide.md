@@ -7,6 +7,7 @@ How to use lethyn. The [README](../README.md) has the pictures.
 | Key | Action |
 |---|---|
 | `ctrl+p` / `ctrl+o` | quick switcher: open or create a note |
+| `ctrl+t` | search the text of every note: a row for each line it is in (see Searching every note) |
 | `[[` | link autocomplete (`enter`/`tab` accept, `esc` dismiss) |
 | `ctrl+enter`, `ctrl+click` | follow the link under the cursor (creates missing notes) |
 | `ctrl+alt+←/→`, `ctrl+-`, header `‹ ›` | back / forward |
@@ -146,7 +147,26 @@ the status bar shows the mode. Hold `esc` for the full list.
 With vim on, every ctrl key is vim's (`ctrl+o`, `ctrl+r`, `ctrl+d`, `ctrl+e`, `ctrl+w`...), so the
 app's own shortcuts move to cmd, like a Mac app: `cmd+p` open, `cmd+g` graph, `cmd+e` files,
 `cmd+s` save, `cmd+[` / `cmd+]` back / forward, `cmd+shift+n` new note (kitty keeps `cmd+n`),
-`cmd+/` keys. The function keys and `ctrl+q` stay as they are.
+`cmd+/` keys. The function keys, `ctrl+t` (search every note) and `ctrl+q` stay as they are.
+
+## Searching every note
+
+`ctrl+t` searches the text of every note as you type, the way `ctrl+p` finds a note by its name.
+Each line with a match is a row: the note (its folder dimmed), the line number and the line, with
+the matches highlighted and `…` where the line goes on. The open note comes first, as it is in
+the editor, then the others in the order of the file browser. The text is plain, not a pattern,
+and case doesn't matter unless the query has a capital letter (as in vim with `smartcase`).
+
+`↑ ↓` (or `ctrl+n` `ctrl+p`, `tab` `shift+tab`), `pgup` `pgdn` and the mouse wheel move through
+the rows; `enter` or a click opens the note with the cursor on the match, and `esc` or a click
+outside closes the search. Back (`ctrl+alt+←`, `cmd+[`, `ctrl+o` in vim) returns to where you
+were. With vim on, the query becomes the last search, so `n` and `N` go on to the next matches in
+that note, and `''` goes back to where the cursor was before (where the note opened, when it is
+another note).
+
+`ctrl+t` again brings back the last query, selected: type to replace it, or `→` to add to it. A
+search stops at 1000 lines ("1000+"). In a big vault it goes on in the background while you
+type, so the keys never wait for it.
 
 ## Settings
 

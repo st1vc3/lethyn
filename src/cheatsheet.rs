@@ -17,6 +17,7 @@ const NAVIGATE: Section = Section {
     title: "Move around",
     rows: &[
         ("ctrl+p", "open or create a note"),
+        ("ctrl+t", "search the text of every note"),
         ("ctrl+g", "graph (esc returns)"),
         ("ctrl+e", "file browser (esc returns)"),
         ("ctrl+enter", "follow the link under the cursor"),
@@ -30,6 +31,7 @@ const NAVIGATE_VIM: Section = Section {
     title: "Move around",
     rows: &[
         ("cmd+p", "open or create a note"),
+        ("ctrl+t", "search the text of every note"),
         ("cmd+g", "graph (esc returns)"),
         ("cmd+e", "file browser (esc returns)"),
         ("gf  enter", "follow the link under the cursor"),
