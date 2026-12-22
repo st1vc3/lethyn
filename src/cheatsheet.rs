@@ -485,19 +485,22 @@ mod tests {
     fn a_small_window_wraps_descriptions_before_shrinking_the_text() {
         let mut r = Renderer::new(Arc::new(Theme::default()));
         let l = fit(&mut r, &sections(false), 500.0, 400.0, 1.0);
-        assert!(l.columns.len() > 1 && l.px > 9.0); // readable, in columns
+        assert!(l.columns.len() > 1 && l.px > MIN_PX, "{} {:?}", l.px, l.columns); // readable, in columns
         assert!(l.descs.iter().flatten().any(|d| d.len() > 1)); // by wrapping some descriptions
         let big = fit(&mut r, &sections(false), 1600.0, 1000.0, 1.0);
         assert!(big.descs.iter().flatten().all(|d| d.len() == 1)); // a large window doesn't wrap
     }
 
     #[test]
-    fn the_sheet_is_laid_out_as_in_the_python_version() {
-        // 60 x 18 cells of 10 x 20 pixels: the Python version wrapped "fit · labels · ..." here
+    fn the_sheet_is_measured_as_in_the_python_version() {
+        // The exact layout depends on the system font (the two versions were compared on many
+        // sizes with the same font); what makes them agree must hold with any font: text sizes
+        // on the half pixel, no kerning, and a space between fallback glyphs in the main font.
         let mut r = Renderer::new(Arc::new(Theme::default()));
-        let l = fit(&mut r, &sections(false), 600.0, 360.0, 1.0);
-        assert_eq!((l.px, &l.columns), (9.5, &vec![vec![0, 1], vec![2, 3]]));
-        assert!(l.descs.iter().flatten().all(|d| d.len() == 1), "{:?}", l.descs);
-        assert!((r.plain_width("ctrl+alt+← →", 7.0) - 41.713).abs() < 0.001); // the space in the main font
+        let l = fit(&mut r, &sections(false), 600.0, 360.0, 1.0); // 60 x 18 cells of 10 x 20 pixels
+        assert_eq!(((l.px * 2.0).fract(), &l.columns), (0.0, &vec![vec![0, 1], vec![2, 3]]));
+        let mut w = |s: &str| r.plain_width(s, 7.0);
+        let whole = w("ctrl+alt+← →");
+        assert!((whole - (w("ctrl+alt+←") + w(" ") + w("→"))).abs() < 0.01, "{whole}");
     }
 }
