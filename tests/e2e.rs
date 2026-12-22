@@ -1281,3 +1281,38 @@ fn vim_redo_puts_the_cursor_at_the_start_of_the_change() {
     k.type_text("x"); // where the put was made from
     vim_save(&mut k, &home, "# Home\n\nhree\none Ytwo\n");
 }
+
+#[test]
+fn vim_dollar_keeps_to_line_ends_and_visual_mode_takes_the_line_break() {
+    let c = ctx();
+    let (mut k, home) = vim_on(&c, "# Home\n\nabc def\nxy\nlast one\n");
+    k.type_text("$jjx"); // after `$`, j goes to the end of each line
+    vim_save(&mut k, &home, "# Home\n\nabc def\nxy\nlast on\n");
+    k.type_text("2k$vjd"); // onto a shorter line: past its end, so the line break goes too
+    vim_save(&mut k, &home, "# Home\n\nabc delast on\n");
+    k.type_text("u");
+    vim_save(&mut k, &home, "# Home\n\nabc def\nxy\nlast on\n");
+    k.type_text("0wddux"); // undo comes back to the first non-blank, as in vim
+    vim_save(&mut k, &home, "# Home\n\nbc def\nxy\nlast on\n");
+}
+
+#[test]
+fn vim_space_and_backspace_go_on_to_other_lines_and_gj_moves_by_screen_rows() {
+    let c = ctx();
+    let long = "word ".repeat(60);
+    let (mut k, home) = vim_on(&c, &format!("# Home\n\nab\ncd\n{long}\nnext\n"));
+    k.type_text("$ x"); // space at the end of a line: on to the next one
+    vim_save(&mut k, &home, &format!("# Home\n\nab\nd\n{long}\nnext\n"));
+    k.key(&["backspace"]); // and back
+    k.type_text("x");
+    vim_save(&mut k, &home, &format!("# Home\n\na\nd\n{long}\nnext\n"));
+    k.type_text("jj0gjx"); // one row down on the screen, in the same long line
+    k.type_text(":w");
+    k.key(&["enter"]);
+    k.wait_for("the save", 3.0, |_| read(&home).lines().nth(4).is_some_and(|l| l.len() == long.len() - 1));
+    let text = read(&home);
+    assert!(text.lines().nth(4).unwrap().starts_with("word word"), "{text}");
+    assert!(text.ends_with("\nnext\n"), "{text}");
+    k.type_text("0wviwiwd"); // iw again on a selection: on over the white space after the word
+    vim_save(&mut k, &home, &text.replacen("word word ", "word ", 1));
+}

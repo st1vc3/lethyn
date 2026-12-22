@@ -1172,7 +1172,7 @@ mod tests {
         keys(&mut app, "u"); // the macro undoes as one step
         assert_eq!(app.pane.doc.text(), "one!\n-\ntwo\nthree");
         // a macro that plays itself and never fails stops after MACRO_MAX keys
-        keys(&mut app, "q b l @ b q @ b");
+        keys(&mut app, "g g q b j k @ b q @ b");
         assert!(app.pane.message.starts_with("Macro stopped"), "{}", app.pane.message);
         // a jump to another note keeps each note's marks
         keys(&mut app, "G m a : e space O t h e r enter j m a");

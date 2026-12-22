@@ -1000,13 +1000,27 @@ impl Document {
 
     /// Move by `rows` visual (wrapped) rows, keeping the visual column.
     pub fn vertical(&mut self, rows: isize, width: usize, select: bool) {
+        let (p, moved) = self.row_target(rows, width);
+        if moved < rows.unsigned_abs() {
+            // Past the first/last row: go to the very start/end, like most editors.
+            let p = if rows > 0 { (p.0, self.lines[p.0].len()) } else { (p.0, 0) };
+            return self.move_to(p, select);
+        }
+        self.move_to_keep(p, select, true);
+    }
+
+    /// Where `rows` visual (wrapped) rows up or down from the cursor are, at the visual column it
+    /// wants to be in (after vim's `$`, the end of the row), and how many rows that is: fewer at
+    /// the first or last row.
+    pub fn row_target(&mut self, rows: isize, width: usize) -> (Pos, usize) {
         let (mut r, c) = self.cur;
         let mut starts = Rows::new(&self.lines[r], width);
         let mut k = starts.row_of(c);
         let a = starts.start(k).unwrap();
         let goal = *self.goal_x.get_or_insert_with(|| text_width(&self.lines[r][a..c]));
         let down = rows > 0;
-        for _ in 0..rows.unsigned_abs() {
+        let mut moved = 0;
+        while moved < rows.unsigned_abs() {
             if down && starts.start(k + 1).is_some() {
                 k += 1;
             } else if !down && k > 0 {
@@ -1020,16 +1034,14 @@ impl Document {
                 k = 0;
                 starts = Rows::new(&self.lines[r], width);
             } else {
-                // Past the first/last row: go to the very start/end, like most editors.
-                let p = if down { (r, self.lines[r].len()) } else { (r, 0) };
-                return self.move_to(p, select);
+                break;
             }
+            moved += 1;
         }
         let line = &self.lines[r];
         let (a, next) = (starts.start(k).unwrap(), starts.start(k + 1));
         let end = next.map_or(line.len(), |n| prev_cluster(line, n));
-        let col = col_at_x(line, a, end.max(a), goal as i64);
-        self.move_to_keep((r, col), select, true);
+        ((r, col_at_x(line, a, end.max(a), goal.min(i64::MAX as usize) as i64)), moved)
     }
 
     /// Start of the visual row; pressed again, toggles to the first non-blank character.

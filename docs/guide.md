@@ -112,10 +112,12 @@ bracket, registers (`"ayy` `"ap`, `"Ayy` appends, `"0` the last yank, `"_` disca
 and forward, `ctrl+w h j k l` between panes, and `:w` `:q` `ZZ` `:e name` `:rename name`
 `:view [raw|live|split]` `:set fenc=utf-8` (saves the note as UTF-8, like `F4`). `@:` runs the
 last `:` command again, and `@@` after it too. In visual mode `p` replaces the selection, `r` every
-selected character, and `u` `U` `~` change case; `gv` selects the last selection again. Yanks go to
-the system clipboard too. Searches ignore case unless what you type has a capital; `*` and `#`
-always ignore it. After `u` or `ctrl+r` the cursor is where vim puts it: at the start of what
-changed.
+selected character, and `u` `U` `~` change case; `gv` selects the last selection again. There the
+cursor can also go just past the end of a line (`$`, `l`), so the selection takes the line break.
+After `$`, `j` and `k` keep to the ends of lines. Space and backspace go on to the next or previous
+line, and `gj` `gk` move by rows on the screen where a long line wraps. Yanks go to the system
+clipboard too. Searches ignore case unless what you type has a capital; `*` and `#` always ignore
+it. After `u` or `ctrl+r` the cursor is where vim puts it: at the start of what changed.
 
 - **Marks**: `ma` (`a` to `z`) marks the cursor's place in the note, `'a` goes back to its line and
   `` `a `` to the very place; both work after an operator (`d'a`, `` y`a ``). A mark stays with its
