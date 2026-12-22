@@ -615,6 +615,12 @@ impl FakeKitty {
         None
     }
 
+    /// Memory the app holds (resident set size), in MB.
+    pub fn rss_mb(&self) -> f64 {
+        let out = Command::new("ps").args(["-o", "rss=", "-p", &self.child.id().to_string()]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse::<f64>().unwrap_or(0.0) / 1024.0
+    }
+
     /// CPU time the app has used so far, in seconds.
     pub fn cpu_seconds(&self) -> f64 {
         let out = Command::new("ps").args(["-o", "time=", "-p", &self.child.id().to_string()]).output().unwrap();

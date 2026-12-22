@@ -222,14 +222,17 @@ pub fn pending(v: &Vim) -> String {
 }
 
 impl Vim {
+    /// Insert mode: what is typed until Esc (and the change that started it) undoes as one step.
     pub fn enter_insert(&mut self, doc: &mut Document) {
         self.mode = Mode::Insert;
         doc.anchor = None;
+        doc.begin_group();
     }
 
     /// Esc in insert mode: back to normal, the cursor onto the last character typed.
     pub fn leave_insert(&mut self, doc: &mut Document) {
         self.mode = Mode::Normal;
+        doc.end_group();
         let (r, c) = doc.cur;
         doc.move_to((r, if c > 0 { prev_boundary(&doc.lines[r], c) } else { 0 }), false);
     }
@@ -741,6 +744,7 @@ impl Vim {
                 "c" => {
                     self.register = (text, true);
                     let indent = doc.lines[r0][..first_non_blank(doc, r0)].to_string();
+                    doc.begin_group();
                     doc.replace((r0, 0), (r1, line_len(doc, r1)), &indent, EditKind::Other);
                     self.enter_insert(doc);
                     return vec![Action::Yanked];
@@ -779,6 +783,7 @@ impl Vim {
             ">" | "<" => self.operate(doc, op, lo, hi, Reach::Lines),
             "c" => {
                 self.register = (text, false);
+                doc.begin_group();
                 doc.replace(lo, hi, "", EditKind::Other);
                 self.enter_insert(doc);
                 vec![Action::Yanked]
@@ -1118,6 +1123,24 @@ mod tests {
         let (mut v, mut d) = setup("ac", (0, 0));
         keys(&mut v, &mut d, "a b esc");
         assert_eq!((d.text().as_str(), d.cur), ("abc", (0, 1)));
+    }
+
+    #[test]
+    fn an_insert_session_undoes_as_one_step_with_its_change() {
+        // a multi-character token is an edit of its own outside a session
+        let (mut v, mut d) = setup("one two", (0, 4));
+        keys(&mut v, &mut d, "i X <ab> Y esc u");
+        assert_eq!(d.text(), "one two");
+        let (mut v, mut d) = setup("one two", (0, 4));
+        keys(&mut v, &mut d, "c w Q <ab> esc u");
+        assert_eq!(d.text(), "one two");
+        keys(&mut v, &mut d, "<ctrl+r>");
+        assert_eq!(d.text(), "one Qab");
+        let (mut v, mut d) = setup("a\nb", (0, 0));
+        keys(&mut v, &mut d, "c c x esc o y esc u");
+        assert_eq!(d.text(), "x\nb");
+        keys(&mut v, &mut d, "u");
+        assert_eq!(d.text(), "a\nb");
     }
 
     #[test]

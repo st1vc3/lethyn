@@ -119,22 +119,26 @@ pub struct Format {
     /// the file is valid UTF-8; one that isn't is shown with replacement characters and is
     /// never written, since that would destroy what they stand for
     pub utf8: bool,
+    /// the file starts with a UTF-8 byte order mark (some Windows editors write one)
+    pub bom: bool,
 }
 
 impl Default for Format {
     fn default() -> Format {
-        Format { crlf: false, utf8: true }
+        Format { crlf: false, utf8: true, bom: false }
     }
 }
 
-/// Text with \n line ends, invalid UTF-8 replaced, and how the file was written.
+/// Text with \n line ends, no byte order mark, invalid UTF-8 replaced, and how the file was
+/// written.
 pub fn read_text(path: &Path) -> std::io::Result<(String, Format)> {
     let bytes = std::fs::read(path)?;
     let utf8 = std::str::from_utf8(&bytes).is_ok();
-    let text = String::from_utf8_lossy(&bytes);
+    let bom = bytes.starts_with("\u{feff}".as_bytes());
+    let text = String::from_utf8_lossy(&bytes[if bom { 3 } else { 0 }..]);
     let crlf = text.contains("\r\n");
     let text = if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text.into_owned() };
-    Ok((text, Format { crlf, utf8 }))
+    Ok((text, Format { crlf, utf8, bom }))
 }
 
 #[derive(Debug, Clone)]
@@ -406,6 +410,7 @@ impl Vault {
             }
         }
         let bytes = if format.crlf { text.replace('\n', "\r\n") } else { text.to_string() };
+        let bytes = if format.bom { format!("\u{feff}{bytes}") } else { bytes };
         match &meta {
             Some(m) if m.nlink() > 1 => {
                 let mut f = std::fs::OpenOptions::new().write(true).truncate(true).open(&real)?;
@@ -1033,6 +1038,16 @@ mod tests {
         std::fs::remove_file(d.path().join("a.md")).unwrap();
         assert_eq!(v.scan(), HashSet::from(["a".to_string()]));
         assert_eq!(v.notes.keys().collect::<Vec<_>>(), ["b"]);
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_hidden_and_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = make(d.path(), &[("a", "\u{feff}# Title\r\n\r\n[[b]]\r\n")]);
+        assert_eq!(v.notes["a"].text, "# Title\n\n[[b]]\n");
+        assert_eq!(v.notes["a"].links, ["b"]);
+        v.save("a", "# Title\n\n[[c]]\n").unwrap();
+        assert_eq!(std::fs::read(d.path().join("a.md")).unwrap(), "\u{feff}# Title\r\n\r\n[[c]]\r\n".as_bytes());
     }
 
     #[test]
