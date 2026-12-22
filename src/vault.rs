@@ -411,25 +411,32 @@ impl Vault {
         }
         let bytes = if format.crlf { text.replace('\n', "\r\n") } else { text.to_string() };
         let bytes = if format.bom { format!("\u{feff}{bytes}") } else { bytes };
-        match &meta {
-            Some(m) if m.nlink() > 1 => {
-                let mut f = std::fs::OpenOptions::new().write(true).truncate(true).open(&real)?;
-                f.write_all(bytes.as_bytes())?;
-                f.sync_all()?;
+        // The new text goes to a file beside the note first. Usually that file replaces the note;
+        // a hard-linked note is written in place instead (a new file would split the link), and
+        // the side file only proves there is room, so a full disk never leaves the note cut short.
+        let file_name = real.file_name().unwrap().to_string_lossy();
+        let tmp = real.with_file_name(format!(".{file_name}.tmp"));
+        let in_place = meta.as_ref().is_some_and(|m| m.nlink() > 1);
+        let written = (|| {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(bytes.as_bytes())?;
+            if let Some(m) = &meta {
+                f.set_permissions(m.permissions())?;
             }
-            _ => {
-                let file_name = real.file_name().unwrap().to_string_lossy();
-                let tmp = real.with_file_name(format!(".{file_name}.tmp"));
-                let mut f = std::fs::File::create(&tmp)?;
-                f.write_all(bytes.as_bytes())?;
-                if let Some(m) = &meta {
-                    f.set_permissions(m.permissions())?;
-                }
-                f.sync_all()?;
-                drop(f);
-                std::fs::rename(&tmp, &real)?;
+            f.sync_all()?;
+            drop(f);
+            if !in_place {
+                return std::fs::rename(&tmp, &real);
             }
-        }
+            std::fs::remove_file(&tmp)?; // (its room is what the longer note needs)
+            // Not truncated: the old text stays until it is overwritten.
+            let mut f = std::fs::OpenOptions::new().write(true).open(&real)?;
+            f.write_all(bytes.as_bytes())?;
+            f.set_len(bytes.len() as u64)?;
+            f.sync_all()
+        })();
+        let _ = std::fs::remove_file(&tmp);
+        written?;
         self.set_text(note_id, text);
         let note = self.notes.get_mut(note_id).unwrap();
         note.stamp = std::fs::metadata(&real).map(|m| Stamp::of(&m)).unwrap_or_default();
@@ -1226,9 +1233,14 @@ mod tests {
         assert_eq!(mode("Private.md"), 0o600);
         v.save("Shared", "both names").unwrap();
         assert_eq!(std::fs::read_to_string(outside.path().join("other-name.md")).unwrap(), "both names");
+        v.save("Shared", "both").unwrap(); // written in place, so cut to the shorter text
+        assert_eq!(std::fs::read_to_string(outside.path().join("other-name.md")).unwrap(), "both");
         assert_eq!(v.save("Locked", "y").unwrap_err().kind(), ErrorKind::PermissionDenied);
         assert_eq!(read(d.path(), "Locked.md"), "x");
         assert!(v.conflicts.is_empty());
+        let mut files = std::fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>();
+        files.sort();
+        assert_eq!(files, ["Linked.md", "Locked.md", "Private.md", "Shared.md"]); // no side files left
     }
 
     #[test]
