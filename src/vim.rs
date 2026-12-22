@@ -228,6 +228,58 @@ fn word_back(f: &Flat, i: usize, big: bool) -> usize {
 }
 
 /// `ge`: back to the end of the previous word (None at the start of the text).
+/// `iw` `aw` (`around`) in visual mode on a selection: where it goes from the cursor at `i`, one
+/// object further (`back`: before it): the next run of word characters or of white space, and with
+/// `aw` both. As in vim, white space at the end of a line leads into the next line's first
+/// character, and going back, a run stops at the start of its line.
+fn extend_word(f: &Flat, i: usize, back: bool, around: bool, big: bool) -> Option<usize> {
+    let n = f.len();
+    let white = |i: usize| f.cls(i, big) == SPACE;
+    let run_end = |mut i: usize| {
+        while i + 1 < n && f.cls(i + 1, big) == f.cls(i, big) {
+            i += 1;
+        }
+        i
+    };
+    let run_start = |mut i: usize| {
+        while i > 0 && f.pos[i].1 > 0 && f.cls(i - 1, big) == f.cls(i, big) {
+            i -= 1;
+        }
+        i
+    };
+    let next_word = |mut i: usize| {
+        while i < n && white(i) {
+            i += 1;
+        }
+        i
+    };
+    // the end of white space: before the next word, or on it when it starts a line
+    let white_end = |i: usize| match next_word(i) {
+        j if j >= n => n - 1,
+        j if f.pos[j].1 == 0 => j,
+        j => j - 1,
+    };
+    if back {
+        let i = i.checked_sub(1)?;
+        let s = run_start(i);
+        Some(if around && s > 0 && (white(i) || white(s - 1)) { run_start(s - 1) } else { s })
+    } else {
+        let i = i + 1;
+        if i >= n {
+            return None;
+        }
+        Some(match (around, white(i)) {
+            (false, true) => white_end(i),
+            (false, false) => run_end(i),
+            (true, true) => run_end(next_word(i).min(n - 1)),
+            (true, false) => {
+                let e = run_end(i);
+                if e + 1 < n && white(e + 1) { white_end(e + 1) } else { e }
+            }
+        })
+    }
+}
+
 fn word_end_back(f: &Flat, mut i: usize, big: bool) -> Option<usize> {
     if i == 0 {
         return None;
@@ -330,6 +382,8 @@ struct Replaced {
 #[derive(Default)]
 pub struct Vim {
     pub mode: Mode,
+    /// how wide the editor's rows are (where lines wrap), for `gj` `gk`; 0 when unknown
+    pub wrap: usize,
     keys: Vec<String>,
     /// ":" "/" or "?" and what was typed after it
     pub cmdline: Option<String>,
@@ -396,6 +450,12 @@ fn first_non_blank(doc: &Document, r: usize) -> usize {
 
 fn clamp_normal(doc: &Document, (r, c): Pos) -> Pos {
     (r, c.min(last_char(doc, r)))
+}
+
+/// Where a visual selection that ends on `p` ends: after its character, or on the end of a line
+/// (just past its last character, where `$` goes in visual mode), after the line break.
+fn visual_end(doc: &Document, (r, c): Pos) -> Pos {
+    if c >= line_len(doc, r) && r + 1 < doc.lines.len() { (r + 1, 0) } else { (r, next_cluster(&doc.lines[r], c)) }
 }
 
 /// A position as a byte offset into doc.text().
@@ -738,6 +798,12 @@ impl Vim {
         }
         self.mode = Mode::Normal;
         doc.anchor = None;
+        let c = clamp_normal(doc, doc.cur);
+        if c != doc.cur {
+            // off the end of the line: the column it wants is where it is now
+            doc.cur = c;
+            doc.goal_x = None;
+        }
     }
 
     /// `gv`: select the last visual selection again (in visual mode, the two swap).
@@ -745,7 +811,7 @@ impl Vim {
         let (Some(&lo), Some(&hi)) = (doc.marks.get(&'<'), doc.marks.get(&'>')) else { return false };
         let (mode, back) = self.visuals.get(&self.note).copied().unwrap_or((Mode::Visual, false));
         self.end_visual(doc);
-        let (lo, hi) = (clamp_normal(doc, mark_pos(doc, lo)), clamp_normal(doc, mark_pos(doc, hi)));
+        let (lo, hi) = (mark_pos(doc, lo), mark_pos(doc, hi));
         (doc.anchor, doc.cur) = if back { (Some(hi), lo) } else { (Some(lo), hi) };
         doc.goal_x = None;
         self.mode = mode;
@@ -757,7 +823,7 @@ impl Vim {
         let a = doc.anchor?;
         let (lo, hi) = if a <= doc.cur { (a, doc.cur) } else { (doc.cur, a) };
         match self.mode {
-            Mode::Visual => Some((lo, (hi.0, next_cluster(&doc.lines[hi.0], hi.1)))),
+            Mode::Visual => Some((lo, visual_end(doc, hi))),
             Mode::VisualLine => Some(((lo.0, 0), (hi.0, line_len(doc, hi.0)))),
             _ => doc.selection(),
         }
@@ -814,6 +880,10 @@ impl Vim {
         let mut keys = vec![if self.mode == Mode::VisualLine { "V" } else { "v" }.to_string()];
         if self.mode == Mode::VisualLine {
             keys.extend(times(b.0 - a.0, "j"));
+        } else if doc.goal_x == Some(usize::MAX) {
+            // selected with `$`: to the end of the line again
+            keys.extend(times(b.0 - a.0, "j"));
+            keys.push("$".into());
         } else if a.0 == b.0 {
             keys.extend(times(doc.lines[a.0][a.1..b.1].chars().count(), "l"));
         } else {
@@ -1009,7 +1079,10 @@ impl Vim {
                 }
                 let r = doc.cur.0;
                 let end = (r + total - 1).min(doc.lines.len() - 1);
-                return Some(self.operate(doc, op, doc.cur, (end, LINE_END), Reach::Lines));
+                // (as in vim, all but y end on the first non-blank: the operator starts at whichever
+                // comes first, and undo brings the cursor back there)
+                let end = (end, if op == "y" { LINE_END } else { first_non_blank(doc, end) });
+                return Some(self.operate(doc, op, doc.cur, end, Reach::Lines));
             }
             if m == "i" || m == "a" {
                 let obj = rest.get(j + 1)?;
@@ -1046,6 +1119,9 @@ impl Vim {
                     Some(self.warning.take().map(Action::Message).into_iter().collect())
                 }
                 Motion::To(mut end, mut reach) => {
+                    if reach == Reach::Lines && !matches!(m, "j" | "k" | "down" | "up" | "ctrl+n" | "ctrl+p") {
+                        end.1 = first_non_blank(doc, end.0); // (where the motion goes: G, gg, +, ctrl+d...)
+                    }
                     // dw on the last word of a line stops at the line's end
                     if (m == "w" || m == "W") && reach == Reach::Exclusive && end.0 > r {
                         end = (r, line_len(doc, r));
@@ -1054,8 +1130,9 @@ impl Vim {
                         }
                     }
                     let (lo, mut hi) = if doc.cur <= end { (doc.cur, end) } else { (end, doc.cur) };
-                    if reach == Reach::Exclusive && hi.0 > lo.0 && hi.1 == 0 {
-                        // vim's rule for an exclusive motion that ends at the start of a line: it
+                    if reach == Reach::Exclusive && hi.0 > lo.0 && hi.1 == 0 && !(m == "backspace" && lo.1 > 0) {
+                        // vim's rule for an exclusive motion that ends at the start of a line (but not a
+                        // backspace back onto the end of the line above, which takes its line break): it
                         // ends with the line before instead, and takes whole lines when it starts
                         // in the indent (`:h exclusive-linewise`)
                         hi = (hi.0 - 1, line_len(doc, hi.0 - 1));
@@ -1071,6 +1148,17 @@ impl Vim {
 
         if visual && (k == "i" || k == "a") {
             let obj = rest.first()?;
+            let anchor = doc.anchor.unwrap_or(doc.cur);
+            if matches!(obj.as_str(), "w" | "W") && self.mode == Mode::Visual && anchor != doc.cur {
+                // a selection already: one more word, or the white space after it, that way (as in vim)
+                let f = Flat::new(doc);
+                let back = doc.cur < anchor;
+                match extend_word(&f, f.index(doc.cur), back, k == "a", obj == "W") {
+                    Some(i) => doc.cur = f.pos[i.min(f.len() - 1)],
+                    None => self.failed = true,
+                }
+                return Some(vec![]);
+            }
             if let Some((a, b)) = text_object(doc, k == "a", obj) {
                 doc.anchor = Some(a);
                 doc.cur = (b.0, prev_cluster(&doc.lines[b.0], b.1));
@@ -1193,11 +1281,12 @@ impl Vim {
             }
             "J" | "~" | "u" | "U" if visual => {
                 let (a, b) = self.selection(doc).unwrap_or((doc.cur, doc.cur));
+                let rows = (doc.anchor.unwrap_or(doc.cur).0, doc.cur.0);
                 let start = self.visual_start(doc);
                 self.end_visual(doc);
                 doc.cur = start; // (where undo brings the cursor back)
                 if k == "J" {
-                    join(doc, a.0, (b.0 - a.0).max(1));
+                    join(doc, rows.0.min(rows.1), rows.0.abs_diff(rows.1).max(1));
                 } else {
                     change_case(doc, a, b, k);
                     doc.move_to(start, false);
@@ -1269,13 +1358,12 @@ impl Vim {
             "p" | "P" => out = self.put(doc, k == "p", n),
             "u" | "ctrl+r" => {
                 for _ in 0..n {
-                    let goal = doc.goal_x.unwrap_or_else(|| text_width(&doc.lines[doc.cur.0][..doc.cur.1]));
                     let Some(undone) = doc.undo_step(k == "ctrl+r") else {
                         let which = if k == "u" { "oldest" } else { "newest" };
                         out.push(Action::Message(format!("Already at {which} change")));
                         break;
                     };
-                    after_undo(doc, undone, goal);
+                    after_undo(doc, undone);
                 }
             }
             "r" => {
@@ -1349,10 +1437,14 @@ impl Vim {
                         if JUMPS.contains(&k) || k == "g" && matches!(arg, "g" | "*" | "#") {
                             doc.marks.insert('\'', doc.cur); // `''` comes back here
                         }
-                        let keep_goal =
-                            matches!(k, "j" | "k" | "down" | "up" | "ctrl+n" | "ctrl+p" | "ctrl+d" | "ctrl+u");
+                        // (ctrl+d and ctrl+u go to the first non-blank, as with vim's 'startofline')
+                        let keep_goal = matches!(k, "j" | "k" | "down" | "up" | "ctrl+n" | "ctrl+p")
+                            || k == "g" && matches!(arg, "j" | "k");
                         let p = if reach == Reach::Lines && !keep_goal { (p.0, first_non_blank(doc, p.0)) } else { p };
                         doc.move_to_keep(p, visual, keep_goal);
+                        if matches!(k, "$" | "end") {
+                            doc.goal_x = Some(usize::MAX); // the end of every line it moves to next
+                        }
                     }
                 }
             }
@@ -1404,11 +1496,47 @@ impl Vim {
         let f = || Flat::new(doc);
         let at = |f: &Flat, i: usize| f.pos[i.min(f.len())];
         let to = |p: Pos, reach| Motion::To(p, reach);
+        let visual = matches!(self.mode, Mode::Visual | Mode::VisualLine);
         match k.as_str() {
-            "h" | "left" | "backspace" => to((r, chars_back(&doc.lines[r], c, n)), Reach::Exclusive),
-            "l" | "right" | "space" | " " => {
-                let limit = if operator { line_len(doc, r) } else { last_char(doc, r) };
-                to((r, chars_fwd(&doc.lines[r], c, n).min(limit).max(c)), Reach::Exclusive)
+            // (without an operator, h and l fail where they can't move: the column the cursor wants
+            // stays)
+            "h" | "left" if c == 0 && !operator => Motion::Invalid,
+            "h" | "left" => to((r, chars_back(&doc.lines[r], c, n)), Reach::Exclusive),
+            "l" | "right" => {
+                // (in visual mode, or for an operator, up to just past the last character)
+                let limit = if operator || visual { line_len(doc, r) } else { last_char(doc, r) };
+                let p = chars_fwd(&doc.lines[r], c, n).min(limit);
+                if p <= c && !operator { Motion::Invalid } else { to((r, p.max(c)), Reach::Exclusive) }
+            }
+            "backspace" => {
+                // like h, on to the end of the line above (vim's 'whichwrap' "b")
+                let (mut r, mut c) = (r, c);
+                for _ in 0..n {
+                    if c > 0 {
+                        c = prev_cluster(&doc.lines[r], c);
+                    } else if r > 0 {
+                        r -= 1;
+                        c = if operator || visual { line_len(doc, r) } else { last_char(doc, r) };
+                    } else {
+                        break;
+                    }
+                }
+                if (r, c) == doc.cur && !operator { Motion::Invalid } else { to((r, c), Reach::Exclusive) }
+            }
+            "space" | " " => {
+                // like l, on to the start of the line below (vim's 'whichwrap' "s")
+                let (mut r, mut c) = (r, c);
+                for _ in 0..n {
+                    let limit = if operator || visual { line_len(doc, r) } else { last_char(doc, r) };
+                    if c < limit {
+                        c = next_cluster(&doc.lines[r], c).min(limit);
+                    } else if r < last {
+                        (r, c) = (r + 1, 0);
+                    } else {
+                        break;
+                    }
+                }
+                if (r, c) == doc.cur && !operator { Motion::Invalid } else { to((r, c), Reach::Exclusive) }
             }
             "j" | "k" | "down" | "up" | "ctrl+n" | "ctrl+p" | "ctrl+d" | "ctrl+u" => {
                 let down = matches!(k.as_str(), "j" | "down" | "ctrl+n" | "ctrl+d");
@@ -1417,16 +1545,18 @@ impl Vim {
                 if target == r && !operator {
                     return Motion::Invalid;
                 }
+                // (the column it wants: after `$` the end of every line, which in visual mode is just
+                // past its last character)
                 let goal = *doc.goal_x.get_or_insert_with(|| text_width(&doc.lines[r][..c]));
                 let line = &doc.lines[target];
-                to((target, col_at_x(line, 0, line.len(), goal as i64)), Reach::Lines)
+                to((target, col_at_x(line, 0, line.len(), goal.min(i64::MAX as usize) as i64)), Reach::Lines)
             }
-            "+" | "-" | "_" => {
-                if k == "+" && r == last || k == "-" && r == 0 {
+            "+" | "enter" | "-" | "_" => {
+                if matches!(k.as_str(), "+" | "enter") && r == last || k == "-" && r == 0 {
                     return Motion::Invalid;
                 }
                 let target = match k.as_str() {
-                    "+" => r + n,
+                    "+" | "enter" => r + n,
                     "-" => r.saturating_sub(n),
                     _ => r + n - 1,
                 };
@@ -1447,7 +1577,7 @@ impl Vim {
             "$" | "end" => {
                 let t = (r + n - 1).min(last);
                 to(
-                    (t, if operator { line_len(doc, t) } else { last_char(doc, t) }),
+                    (t, if operator || visual { line_len(doc, t) } else { last_char(doc, t) }),
                     if operator { Reach::Exclusive } else { Reach::Inclusive },
                 )
             }
@@ -1463,6 +1593,15 @@ impl Vim {
             "g" => match keys.get(1).map(String::as_str) {
                 None => Motion::Pending,
                 Some("g") => to(((n.max(1)).min(last + 1) - 1, 0), Reach::Lines),
+                Some(d @ ("j" | "k")) => {
+                    // by rows on the screen, where a long line wraps
+                    let rows = if d == "j" { n as isize } else { -(n as isize) };
+                    let width = if self.wrap == 0 { usize::MAX } else { self.wrap }; // (0: unknown, no wrapping)
+                    match doc.row_target(rows, width) {
+                        (_, 0) => Motion::Invalid,
+                        (p, _) => to(p, Reach::Exclusive),
+                    }
+                }
                 Some(e @ ("e" | "E")) => {
                     let (f, big) = (f(), e == "E");
                     let Some(i) = word_end_back(&f, f.index((r, c)), big) else { return Motion::Invalid };
@@ -1664,8 +1803,8 @@ impl Vim {
             let text: String = doc.lines[r0..=r1].iter().map(|l| format!("{l}\n")).collect();
             match op {
                 _ if CASE_OPS.contains(&op) => {
-                    doc.cur = (r0, 0);
                     change_case(doc, (r0, 0), (r1, line_len(doc, r1)), op);
+                    doc.move_to(lo, false); // (where the operator started, as in vim)
                     set_changed(doc, (r0, 0), (r1, LINE_END));
                     return vec![];
                 }
@@ -1749,6 +1888,10 @@ impl Vim {
         let start = self.visual_start(doc);
         let end = doc.anchor.unwrap_or(doc.cur).max(doc.cur);
         self.end_visual(doc);
+        if !lines && matches!(op, "d" | "c" | "y") && end.1 >= line_len(doc, end.0) {
+            // to the end of a line (`v$`): its line break too
+            return self.operate(doc, op, start, visual_end(doc, end), Reach::Exclusive);
+        }
         self.operate(doc, op, start, end, if lines { Reach::Lines } else { Reach::Inclusive })
     }
 
@@ -1785,7 +1928,9 @@ impl Vim {
             doc.replace(at, at, &text.repeat(n), EditKind::Other);
             let end = doc.cur;
             set_changed(doc, at, before(doc, end));
-            doc.move_to((end.0, prev_cluster(&doc.lines[end.0], end.1)), false);
+            // on the last character put, or with more than one line, on the first (as in vim)
+            let p = if text.contains('\n') { at } else { (end.0, prev_cluster(&doc.lines[end.0], end.1)) };
+            doc.move_to(p, false);
         }
         vec![]
     }
@@ -1824,6 +1969,8 @@ impl Vim {
         if lines || line_mode {
             let r = lo.0 + usize::from(lines && !line_mode);
             doc.move_to((r, first_non_blank(doc, r)), false);
+        } else if body.contains('\n') {
+            doc.move_to(lo, false); // more than one line: on the first character put (as in vim)
         } else {
             let end = doc.cur;
             doc.move_to((end.0, prev_cluster(&doc.lines[end.0], end.1)), false);
@@ -2090,15 +2237,16 @@ fn join(doc: &mut Document, r: usize, n: usize) {
 }
 
 /// The cursor after an undo or redo, as vim puts it: where it was when the change was made, if
-/// that is on the lines that changed or next to them; else on the first of them, at the column it
-/// wants to be in (`goal`). `'[` `']` and `'.` go to the lines that changed.
-fn after_undo(doc: &mut Document, u: Undone, goal: usize) {
+/// that is on the lines that changed or next to them; else on the first non-blank of the first of
+/// them (or of that line, if it is gone). `'[` `']` and `'.` go to the lines that changed.
+fn after_undo(doc: &mut Document, u: Undone) {
     let last = doc.lines.len() - 1;
-    let p = if (u.at.saturating_sub(1)..=u.at + u.lines).contains(&u.before.0) {
+    let near = (u.at.saturating_sub(1)..=u.at + u.lines).contains(&u.before.0);
+    let p = if near && u.before.0 <= last {
         mark_pos(doc, u.before)
     } else {
-        let line = &doc.lines[u.at.min(last)];
-        (u.at.min(last), col_at_x(line, 0, line.len(), goal as i64))
+        let r = if near { last } else { u.at.min(last) };
+        (r, first_non_blank(doc, r))
     };
     doc.move_to(p, false);
     set_changed(doc, (u.at, 0), (u.at + u.lines.max(1) - 1, 0));
@@ -2870,15 +3018,15 @@ mod tests {
             ("abc def\nxyz", "w o X Y esc u", "abc def\nxyz", (0, 4)),
             ("abc def\nxyz", "j l O X Y esc u ctrl+r", "abc def\nXY\nxyz", (1, 1)),
             ("abc def\nxyz", "j l O X Y esc u", "abc def\nxyz", (1, 1)),
-            ("abc def\nxyz", "w d d u ctrl+r", "xyz", (0, 2)),
-            ("abc def\nxyz", "w d d u", "abc def\nxyz", (0, 4)),
-            ("abc def\nxyz", "j l d d u ctrl+r", "abc def", (0, 1)),
-            ("abc def\nxyz", "j l d d u", "abc def\nxyz", (1, 1)),
-            ("a\nbcd\nefgh\nij", "j l l d d u ctrl+r", "a\nefgh\nij", (1, 2)),
+            ("abc def\nxyz", "w d d u ctrl+r", "xyz", (0, 0)),
+            ("abc def\nxyz", "w d d u", "abc def\nxyz", (0, 0)),
+            ("abc def\nxyz", "j l d d u ctrl+r", "abc def", (0, 0)),
+            ("abc def\nxyz", "j l d d u", "abc def\nxyz", (1, 0)),
+            ("a\nbcd\nefgh\nij", "j l l d d u ctrl+r", "a\nefgh\nij", (1, 0)),
             ("a\nbcd\nefgh\nij", "j l l 2 d d u ctrl+r", "a\nij", (1, 1)),
             ("a\nbcd\nefgh\nij", "j l l 2 d d u", "a\nbcd\nefgh\nij", (1, 2)),
-            ("a\nbcd\nefgh\nij", "G l d d u ctrl+r", "a\nbcd\nefgh", (2, 1)),
-            ("a\nbcd\nefgh\nij", "G l d d u", "a\nbcd\nefgh\nij", (3, 1)),
+            ("a\nbcd\nefgh\nij", "G l d d u ctrl+r", "a\nbcd\nefgh", (2, 0)),
+            ("a\nbcd\nefgh\nij", "G l d d u", "a\nbcd\nefgh\nij", (3, 0)),
             ("abc def\nxyz", "w x u ctrl+r", "abc ef\nxyz", (0, 4)),
             ("abc def\nxyz", "w x u", "abc def\nxyz", (0, 4)),
             ("abc def\nxyz", "w 3 x u ctrl+r", "abc \nxyz", (0, 3)),
@@ -2894,10 +3042,10 @@ mod tests {
             ("abc def\nxyz", "w J u ctrl+r", "abc def xyz", (0, 4)),
             ("abc def\nxyz", "w J u", "abc def\nxyz", (0, 4)),
             ("abc def\n  xyz\nlast", "w J u ctrl+r", "abc def xyz\nlast", (0, 4)),
-            ("abc def\nxyz", "w > > u ctrl+r", "\tabc def\nxyz", (0, 4)),
-            ("abc def\nxyz", "w > > u", "abc def\nxyz", (0, 4)),
+            ("abc def\nxyz", "w > > u ctrl+r", "\tabc def\nxyz", (0, 0)),
+            ("abc def\nxyz", "w > > u", "abc def\nxyz", (0, 0)),
             ("abc def\nxyz", "w > j u ctrl+r", "\tabc def\n\txyz", (0, 4)),
-            ("abc def\nxyz", "j l > > u ctrl+r", "abc def\n\txyz", (1, 1)),
+            ("abc def\nxyz", "j l > > u ctrl+r", "abc def\n\txyz", (1, 0)),
             ("\tabc def\nxyz", "w < < u ctrl+r", "abc def\nxyz", (0, 1)),
             ("\tabc def\nxyz", "w < < u", "\tabc def\nxyz", (0, 1)),
             ("abcdef\nxyz", "l R X Y esc u ctrl+r", "aXYdef\nxyz", (0, 1)),
@@ -2916,6 +3064,7 @@ mod tests {
             ("abc def ghi\nxyz\nlast", "w ~ u ctrl+r", "abc Def ghi\nxyz\nlast", (0, 4)),
             ("abc def ghi\nxyz\nlast", "w g U w u ctrl+r", "abc DEF ghi\nxyz\nlast", (0, 4)),
             ("abc def ghi\nxyz\nlast", "w g U w u", "abc def ghi\nxyz\nlast", (0, 4)),
+            ("abc def ghi\nxyz\nlast", "w v j d u ctrl+r", "abc last", (0, 4)),
             ("abc def ghi\nxyz\nlast", "w v j d u", "abc def ghi\nxyz\nlast", (0, 4)),
             ("abc def ghi\nxyz\nlast", "j V j d u ctrl+r", "abc def ghi", (0, 0)),
             ("abc def ghi\nxyz\nlast", "j V j d u", "abc def ghi\nxyz\nlast", (1, 0)),
@@ -2928,6 +3077,7 @@ mod tests {
             ("abc def ghi\nxyz\nlast", "G d d u ctrl+r", "abc def ghi\nxyz", (1, 0)),
             ("abc def ghi\nxyz\nlast", "G o n e w esc u ctrl+r", "abc def ghi\nxyz\nlast\nnew", (2, 0)),
             ("abc def ghi\nxyz\nlast", "G o n e w esc u", "abc def ghi\nxyz\nlast", (2, 0)),
+            ("abc def ghi\n\txyz\nlast", "w j l d d k u", "abc def ghi\n\txyz\nlast", (1, 1)),
             ("abc def ghi\n\txyz\nlast", "j d d k $ u", "abc def ghi\n\txyz\nlast", (1, 0)),
             ("abc def ghi\n\txyz\nlast", "j d d k $ u ctrl+r", "abc def ghi\nlast", (1, 0)),
             ("abc def ghi\nxyz\nlast", "w i a b esc j i c d esc u ctrl+r", "abc abdef ghi\nxycdz\nlast", (1, 2)),
@@ -2946,11 +3096,20 @@ mod tests {
             ("abc def ghi\n  xyz uvw\nlast", "j c c Q esc u", "abc def ghi\n  xyz uvw\nlast", (1, 0)),
             ("abc def ghi\n  xyz uvw\nlast", "j c c Q esc u ctrl+r", "abc def ghi\n  Q\nlast", (1, 0)),
             ("abc def ghi\n  xyz uvw\nlast", "j l V j d u", "abc def ghi\n  xyz uvw\nlast", (1, 0)),
+            ("abc def ghi\n  xyz uvw\nlast", "j $ v k d u", "abc def ghi\n  xyz uvw\nlast", (0, 10)),
+            ("abc def ghi\n  xyz uvw\nlast", "j $ v k d u ctrl+r", "abc def ghi\nlast", (0, 10)),
             ("abc def ghi\n  xyz uvw\nlast", "w d b u", "abc def ghi\n  xyz uvw\nlast", (0, 0)),
             ("abc def ghi\n  xyz uvw\nlast", "G d k u", "abc def ghi\n  xyz uvw\nlast", (1, 0)),
-            ("abc def ghi\n  xyz uvw\nlast", "G l d k u ctrl+r", "abc def ghi", (0, 1)),
+            ("abc def ghi\n  xyz uvw\nlast", "G l d k u ctrl+r", "abc def ghi", (0, 0)),
             ("abc def ghi\n  xyz uvw\nlast", "w g U U u", "abc def ghi\n  xyz uvw\nlast", (0, 0)),
             ("abc def ghi\n  xyz uvw\nlast", "w g U U u ctrl+r", "ABC DEF GHI\n  xyz uvw\nlast", (0, 0)),
+            ("abc def ghi\n  xyz uvw\nlast", "j l l y y G p u", "abc def ghi\n  xyz uvw\nlast", (2, 0)),
+            (
+                "abc def ghi\n  xyz uvw\nlast",
+                "j l l y y G P u ctrl+r",
+                "abc def ghi\n  xyz uvw\n  xyz uvw\nlast",
+                (2, 0),
+            ),
             ("abc def ghi\n  xyz uvw\nlast", "w 3 J u ctrl+r", "abc def ghi xyz uvw last", (0, 4)),
             ("abc def ghi\n  xyz uvw\nlast", "w ~ ~ ~ u", "abc DEf ghi\n  xyz uvw\nlast", (0, 6)),
             ("abc def ghi\n  xyz uvw\nlast", "w 3 ~ u ctrl+r", "abc DEF ghi\n  xyz uvw\nlast", (0, 4)),
@@ -3040,5 +3199,372 @@ mod tests {
         assert_eq!(keys(&mut v, &mut other, "' B"), vec![Action::Message("Mark not set".into())]);
         keys(&mut v, &mut other, "G d d"); // (`'[` is where the line was: past the end now)
         assert_eq!(keys(&mut v, &mut other, "' ["), vec![Action::Message("Mark has invalid line number".into())]);
+    }
+
+    #[test]
+    fn end_of_line_and_visual_moves_match_nvim() {
+        // `$` keeps to the ends of lines, visual mode reaches past the last character (and takes
+        // the line break), space and backspace go on to the next / previous line, linewise
+        // operators start on the first non-blank (vim's 'startofline'); checked against nvim
+        check(&[
+            ("abc def ghi\nxyz uvw\nlast", "w y w P u ` [", "abc def ghi\nxyz uvw\nlast", (0, 0)),
+            ("abc def ghi\nxyz uvw\nlast", "w x u ` ]", "abc def ghi\nxyz uvw\nlast", (0, 0)),
+            ("abc def ghi\nxyz uvw\nlast", "w i X esc u ` ]", "abc def ghi\nxyz uvw\nlast", (0, 0)),
+            ("abc def ghi\nxyz uvw\nlast", "w r X u ` ]", "abc def ghi\nxyz uvw\nlast", (0, 0)),
+            ("abc def ghi\nxyz uvw\nlast", "w ~ u ` ]", "abc def ghi\nxyz uvw\nlast", (0, 0)),
+            ("abc def ghi\nxyz uvw\nlast", "w d w u ` ]", "abc def ghi\nxyz uvw\nlast", (0, 0)),
+            ("abc def ghi\nxyz uvw\nlast", "w d w u ctrl+r ` ]", "abc ghi\nxyz uvw\nlast", (0, 0)),
+            ("abc def ghi\nxyz uvw\nlast", "w c w Q esc u ` ]", "abc def ghi\nxyz uvw\nlast", (0, 0)),
+            ("abc def ghi\nxyz uvw\nlast", "y y P u ` ]", "abc def ghi\nxyz uvw\nlast", (1, 0)),
+            ("abc def ghi\nxyz uvw\nlast", "w J u ` ]", "abc def ghi\nxyz uvw\nlast", (1, 0)),
+            ("abc\nxyz uvw\nlast", "$ v j d", "ablast", (0, 2)),
+            ("abc\nxyz uvw\nlast", "j $ v k d", "abc\nlast", (0, 2)),
+            ("abc\nxyz uvw\nlast", "j $ k x", "ab\nxyz uvw\nlast", (0, 1)),
+            ("abc\nxyz uvw\nlast", "$ j j x", "abc\nxyz uvw\nlas", (2, 2)),
+            ("abc\nxyz uvw\nlast", "2 $ x", "abc\nxyz uv\nlast", (1, 5)),
+            ("abc\nxyz uvw\nlast", "j $ v k k d", "abc\nlast", (0, 2)),
+            ("abc\nxyz uvw\nlast", "v $ d", "xyz uvw\nlast", (0, 0)),
+            ("abc\nxyz uvw\nlast", "v $ y P", "abc\nabc\nxyz uvw\nlast", (0, 0)),
+            ("abc\nxyz uvw\nlast", "j l l l l v k d", "abcvw\nlast", (0, 3)),
+            ("abc\nxyz uvw\nlast", "j l l l l v k l d", "abcvw\nlast", (0, 3)),
+            ("abc\nxyz uvw\nlast", "v l l l l d", "xyz uvw\nlast", (0, 0)),
+            ("abc\nxyz uvw\nlast", "v l l l l l d", "xyz uvw\nlast", (0, 0)),
+            ("abc\nxyz uvw\nlast", "$ v j h d", "ab\nlast", (0, 1)),
+            ("abc\nxyz uvw\nlast", "j $ v k h d", "ab\nlast", (0, 1)),
+            ("abc\nxyz uvw\nlast", "j $ v k esc x", "ab\nxyz uvw\nlast", (0, 1)),
+            ("abc\nxyz uvw\nlast", "j $ v k o d", "abc\nlast", (0, 2)),
+            ("abc\nxyz uvw\nlast", "j $ h k x", "ab\nxyz uvw\nlast", (0, 1)),
+            ("abc\nxyz uvw\nlast", "j $ v k ~", "abc\nXYZ UVW\nlast", (0, 2)),
+            ("abc\nxyz uvw\nlast", "j $ v k y P", "ab\nxyz uvwc\nxyz uvw\nlast", (0, 1)),
+            ("abc\nxyz uvw\nlast", "j $ v k r Q", "abc\nQQQQQQQ\nlast", (0, 2)),
+            ("abc\nxyz uvw\nlast", "j $ v k c Q esc", "abcQ\nlast", (0, 3)),
+            ("abc\nxyz uvw\nlast", "j $ v k J", "abc xyz uvw\nlast", (0, 3)),
+            ("abc\nxyz uvw\nlast", "j $ v k p", "abc\nlast", (0, 2)),
+            ("abc\n\nlast", "v j d", "last", (0, 0)),
+            ("abc\n\nlast", "l l v j d", "ablast", (0, 2)),
+            ("abc\n\nlast", "$ v j j d", "ab", (0, 1)),
+            ("abc\nxyz uvw\nlast", "j $ v k w d", "abc\n\nlast", (1, 0)),
+            ("abc\nxyz uvw\nlast", "j $ v k e d", "abc\nxy\nlast", (1, 1)),
+            ("abc\nxyz uvw\nlast", "j $ v k b d", "\nlast", (0, 0)),
+            ("abc\nxyz uvw\nlast", "j $ v k 0 d", "\nlast", (0, 0)),
+            ("abc\nxyz uvw\nlast", "j $ v k $ d", "abc\nlast", (0, 2)),
+            ("abc\nxyz uvw\nlast", "j $ v k ^ d", "\nlast", (0, 0)),
+            ("abc\nxyz uvw\nlast", "j $ d k x", "ast", (0, 0)),
+            ("abc\nxyz uvw\nlast", "j $ y y k x", "ab\nxyz uvw\nlast", (0, 1)),
+            ("abc\nxyz uvw\nlast", "j $ i Q esc k x", "ab\nxyz uvQw\nlast", (0, 1)),
+            ("abc\nxyz uvw\nlast", "j $ a Q esc k x", "ab\nxyz uvwQ\nlast", (0, 1)),
+            ("abc\nxyz uvw\nlast", "j $ x k x", "ab\nxyz uv\nlast", (0, 1)),
+            ("abc\nxyz uvw\nlast", "j $ r Q k x", "ab\nxyz uvQ\nlast", (0, 1)),
+            ("abc\nxyz uvw\nlast", "j $ ~ k x", "ab\nxyz uvW\nlast", (0, 1)),
+            ("abc\nxyz uvw\nlast", "j $ u k x", "ab\nxyz uvw\nlast", (0, 1)),
+            ("abc\nxyz uvw\nlast", "j $ f w k x", "ab\nxyz uvw\nlast", (0, 1)),
+            ("abc\nxyz uvw\nlast", "j $ g g x", "bc\nxyz uvw\nlast", (0, 0)),
+            ("abc\nxyz uvw\nlast", "j $ G k x", "abc\nyz uvw\nlast", (1, 0)),
+            ("abc\nxyz uvw\nlast", "j $ / l enter k x", "abc\nyz uvw\nlast", (1, 0)),
+            ("abc\nxyz uvw\nlast", "j $ ctrl+d k x", "abc\nyz uvw\nlast", (1, 0)),
+            ("abc\nxyz uvw\nlast", "j $ % k x", "ab\nxyz uvw\nlast", (0, 1)),
+            ("abc\nxyz uvw\nlast", "j $ J k x", "ab\nxyz uvw last", (0, 1)),
+            ("abc\nxyz uvw\nlast", "j $ p k x", "ab\nxyz uvw\nlast", (0, 1)),
+            ("abc\nxyz uvw\nlast", "j $ m a g g ` a k x", "ab\nxyz uvw\nlast", (0, 1)),
+            ("abc\nxyz uvw\nlast", "j $ V k esc x", "ab\nxyz uvw\nlast", (0, 1)),
+            ("abc\nxyz uvw\nlast", "j $ v esc k x", "ab\nxyz uvw\nlast", (0, 1)),
+            ("abc\nxyz uvw\nlast", "j $ v k esc j x", "abc\nxy uvw\nlast", (1, 2)),
+            ("abc\nxyz uvw\nlast", "j $ g j x", "abc\nxyz uvw\nlas", (2, 2)),
+            ("abc\nxyz uvw\nlast", "j $ ctrl+n x", "abc\nxyz uvw\nlas", (2, 2)),
+            ("abc\nxyz uvw\nlast", "j $ - x", "bc\nxyz uvw\nlast", (0, 0)),
+            ("abc\nxyz uvw\nlast", "j $ + x", "abc\nxyz uvw\nast", (2, 0)),
+            ("abc\nxyz uvw\nlast", "j $ enter k x", "abc\nyz uvw\nlast", (1, 0)),
+            ("abc\nxyz uvw\nlast", "$ j l k x", "ab\nxyz uvw\nlast", (0, 1)),
+            ("abc\nxyz uvw\nlast", "j $ d d k x", "bc\nlast", (0, 0)),
+            ("abc\nxyz uvw\nlast", "j $ d j x", "bc", (0, 0)),
+            ("abc\nxyz uvw\nlast", "j $ y j k x", "ab\nxyz uvw\nlast", (0, 1)),
+            ("abc\nxyz uvw\nlast", "g g $ j u", "abc\nxyz uvw\nlast", (1, 6)),
+            ("abc def\nxyz uvw\nlast", "l v j y G p", "abc def\nxyz uvw\nlbc def\nxyast", (2, 1)),
+            ("abc def\nxyz uvw\nlast", "l v j y G P", "abc def\nxyz uvw\nbc def\nxylast", (2, 0)),
+            ("abc def\nxyz uvw\nlast", "l v j y G 2 p", "abc def\nxyz uvw\nlbc def\nxybc def\nxyast", (2, 1)),
+            ("abc def\nxyz uvw\nlast", "l v j y G $ p", "abc def\nxyz uvw\nlastbc def\nxy", (2, 4)),
+            ("abc def\nxyz uvw\nlast", "l v j y G v l p", "abc def\nxyz uvw\nbc def\nxyst", (2, 0)),
+            ("abc def\nxyz uvw\nlast", "l v j d p", "azbc def\nxy uvw\nlast", (0, 2)),
+            ("abc def\nxyz uvw\nlast", "l v j d P", "abc def\nxyz uvw\nlast", (0, 1)),
+            ("abc def\nxyz uvw\nlast", "l v j y G p ` ]", "abc def\nxyz uvw\nlbc def\nxyast", (3, 1)),
+            ("abc def\nxyz uvw\nlast", "l v j y G p ` [", "abc def\nxyz uvw\nlbc def\nxyast", (2, 1)),
+            ("abc def\nxyz uvw\nlast", "G y w P u ` ]", "abc def\nxyz uvw\nlast", (2, 0)),
+            ("abc def\nxyz uvw\nlast", "G y w P u ' ]", "abc def\nxyz uvw\nlast", (2, 0)),
+            ("abc def\nxyz uvw\nlast", "G y y P u ` ]", "abc def\nxyz uvw\nlast", (2, 0)),
+            ("abc def\nxyz uvw\nlast", "y y j p u ` ]", "abc def\nxyz uvw\nlast", (2, 0)),
+            ("abc def\nxyz uvw\nlast", "y w j p u ` [", "abc def\nxyz uvw\nlast", (1, 0)),
+            ("abc def\nxyz uvw\nlast", "y w j p u ctrl+r ` [", "abc def\nxabc yz uvw\nlast", (1, 0)),
+            ("abc def\nxyz uvw\nlast", "l v j y G p u ` ]", "abc def\nxyz uvw\nlast", (2, 0)),
+            ("abc def\nxyz uvw\nlast", "y w j x u ` ]", "abc def\nxyz uvw\nlast", (1, 0)),
+            ("abc def\nxyz uvw\nlast", "y w j i Q esc u ` ]", "abc def\nxyz uvw\nlast", (1, 0)),
+            ("abc def\nxyz uvw\nlast", "y w j ~ u ` ]", "abc def\nxyz uvw\nlast", (1, 0)),
+            ("abc def\nxyz uvw\nlast", "y w j r Q u ` ]", "abc def\nxyz uvw\nlast", (1, 0)),
+            ("abc def\nxyz uvw\nlast", "j v $ esc ` >", "abc def\nxyz uvw\nlast", (1, 6)),
+            ("abc def\nxyz uvw\nlast", "j v $ esc ' >", "abc def\nxyz uvw\nlast", (1, 0)),
+            ("abc def\nxyz uvw\nlast", "j v $ esc g v d", "abc def\nlast", (1, 0)),
+            ("abc def\nxyz uvw\nlast", "j v $ o esc x", "abc def\nyz uvw\nlast", (1, 0)),
+            ("abc def\nxyz uvw\nlast", "v $ d j .", "xyz uvw\n", (1, 0)),
+            ("abc def\nxyz uvw\nlast", "v l d j $ .", "c def\nxyz uvlast", (1, 6)),
+            ("abc def\nxyz uvw\nlast", "v $ r Q", "QQQQQQQ\nxyz uvw\nlast", (0, 0)),
+            ("abc def\nxyz uvw\nlast", "v $ u", "abc def\nxyz uvw\nlast", (0, 0)),
+            ("abc def\nxyz uvw\nlast", "v $ c Q esc", "Qxyz uvw\nlast", (0, 0)),
+            ("abc def\nxyz uvw\nlast", "v $ J", "abc def xyz uvw\nlast", (0, 7)),
+            ("abc def\nxyz uvw\nlast", "v $ j J", "abc def xyz uvw\nlast", (0, 7)),
+            ("abc def\nxyz uvw\nlast", "v $ >", "\tabc def\nxyz uvw\nlast", (0, 1)),
+            ("abc def\nxyz uvw\nlast", "v $ x", "xyz uvw\nlast", (0, 0)),
+            ("abc def\nxyz uvw\nlast", "j $ v $ $ d", "abc def\nxyz uvlast", (1, 6)),
+            ("abc def\nxyz uvw\nlast", "v $ h d", "\nxyz uvw\nlast", (0, 0)),
+            ("abc def\nxyz uvw\nlast", "V $ j d", "last", (0, 0)),
+            ("abc def\nxyz uvw\nlast", "V $ v d", "xyz uvw\nlast", (0, 0)),
+            ("abc def\nxyz uvw\nlast", "$ V k v d", "abc de\nxyz uvw\nlast", (0, 5)),
+            ("abc def\nxyz uvw\nlast", "v $ V v d", "xyz uvw\nlast", (0, 0)),
+            ("abc def\nxyz uvw\nlast", "v $ o o d", "xyz uvw\nlast", (0, 0)),
+            ("abc def\nxyz uvw\nlast", "v $ y $ p", "abc defabc def\n\nxyz uvw\nlast", (0, 7)),
+            ("abc def\nxyz uvw\nlast", "$ i Q esc j x", "abc deQf\nxyz uv\nlast", (1, 5)),
+            ("abc def\nxyz uvw\nlast", "$ a Q esc j x", "abc defQ\nxyz uv\nlast", (1, 5)),
+            ("abc def\nxyz uvw\nlast", "$ A Q esc j x", "abc defQ\nxyz uv\nlast", (1, 5)),
+            ("abc def\nxyz uvw\nlast", "$ x j x", "abc de\nxyz uw\nlast", (1, 5)),
+            ("abc def\nxyz uvw\nlast", "$ y y j x", "abc def\nxyz uv\nlast", (1, 5)),
+            ("abc def\nxyz uvw\nlast", "$ u j x", "abc def\nxyz uv\nlast", (1, 5)),
+            ("abc def\nxyz uvw\nlast", "j $ u k x", "abc de\nxyz uvw\nlast", (0, 5)),
+            ("abc def\nxyz uvw\nlast", "$ 2 j x", "abc def\nxyz uvw\nlas", (2, 2)),
+            ("abc def\nxyz uvw\nlast", "$ G x", "abc def\nxyz uvw\nast", (2, 0)),
+            ("abc def\nxyz uvw\nlast", "$ j 0 k x", "bc def\nxyz uvw\nlast", (0, 0)),
+            ("abc def\nxyz uvw\nlast", "$ m a j x", "abc def\nxyz uv\nlast", (1, 5)),
+            ("abc def\nxyz uvw\nlast", "$ d j", "last", (0, 0)),
+            ("abc def\nxyz uvw\nlast", "$ y j j x", "abc def\nxyz uv\nlast", (1, 5)),
+            ("abc def\nxyz uvw\nlast", "$ q a q j x", "abc def\nxyz uv\nlast", (1, 5)),
+            ("abc def\nxyz uvw\nlast", "$ / x enter k x", "bc def\nxyz uvw\nlast", (0, 0)),
+            ("abc def\nxyz uvw\nlast", "$ : 2 enter k x", "bc def\nxyz uvw\nlast", (0, 0)),
+            ("abc def\nxyz uvw\nlast", "$ down x", "abc def\nxyz uv\nlast", (1, 5)),
+            ("abc def\nxyz uvw\nlast", "$ end j x", "abc def\nxyz uv\nlast", (1, 5)),
+            ("abc def\nxyz uvw\nlast", "end j x", "abc def\nxyz uv\nlast", (1, 5)),
+            ("abc def\nxyz uvw\nlast", "j $ v k end d", "abc def\nlast", (0, 6)),
+            ("abc def\nxyz uvw\nlast", "v end d", "xyz uvw\nlast", (0, 0)),
+            ("abc def\nxyz uvw\nlast", "v right right right right right right right right d", "xyz uvw\nlast", (0, 0)),
+            ("abc def\nxyz uvw\nlast", "v space space space space space space space space d", "yz uvw\nlast", (0, 0)),
+            ("abc def\nxy\nlast one\nz", "$ d $ j x", "abc de\nx\nlast one\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "$ y $ j x", "abc def\nx\nlast one\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "y $ j j x", "abc def\nxy\nast one\nz", (2, 0)),
+            ("abc def\nxy\nlast one\nz", "2 $ j x", "abc def\nxy\nlast on\nz", (2, 6)),
+            ("abc def\nxy\nlast one\nz", "v 2 $ d", "last one\nz", (0, 0)),
+            ("abc def\nxy\nlast one\nz", "v $ j d", "last one\nz", (0, 0)),
+            ("abc def\nxy\nlast one\nz", "v $ j j d", "z", (0, 0)),
+            ("abc def\nxy\nlast one\nz", "V $ j j v d", "z", (0, 0)),
+            ("abc def\nxy\nlast one\nz", "$ V j j esc j x", "abc def\nxy\nlast one\n", (3, 0)),
+            ("abc def\nxy\nlast one\nz", "$ v j j esc k x", "abc def\nx\nlast one\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "$ v j j o d", "abc dez", (0, 6)),
+            ("abc def\nxy\nlast one\nz", "$ v j j o esc x", "abc de\nxy\nlast one\nz", (0, 5)),
+            ("abc def\nxy\nlast one\nz", "v $ y j p", "abc def\nxabc def\ny\nlast one\nz", (1, 1)),
+            ("abc def\nxy\nlast one\nz", "v $ y j P", "abc def\nabc def\nxy\nlast one\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "j v $ y G p", "abc def\nxy\nlast one\nzxy\n", (3, 1)),
+            ("abc def\nxy\nlast one\nz", "v $ d .", "last one\nz", (0, 0)),
+            ("abc def\nxy\nlast one\nz", "v j $ d .", "", (0, 0)),
+            ("abc def\nxy\nlast one\nz", "v l l l l l l l d", "xy\nlast one\nz", (0, 0)),
+            ("abc def\nxy\nlast one\nz", "v 9 l d", "xy\nlast one\nz", (0, 0)),
+            ("abc def\nxy\nlast one\nz", "9 l x", "abc de\nxy\nlast one\nz", (0, 5)),
+            ("abc def\nxy\nlast one\nz", "9 space x", "abc def\nxy\nast one\nz", (2, 0)),
+            ("abc def\nxy\nlast one\nz", "8 space x", "abc def\nx\nlast one\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "j 4 backspace x", "abcdef\nxy\nlast one\nz", (0, 3)),
+            ("abc def\nxy\nlast one\nz", "j backspace x", "abc de\nxy\nlast one\nz", (0, 5)),
+            ("abc def\nxy\nlast one\nz", "j v backspace d", "abc defy\nlast one\nz", (0, 7)),
+            ("abc def\nxy\nlast one\nz", "j d backspace", "abc defxy\nlast one\nz", (0, 7)),
+            ("abc def\nxy\nlast one\nz", "j l d backspace", "abc def\ny\nlast one\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "j l d 2 backspace", "abc defy\nlast one\nz", (0, 7)),
+            ("abc def\nxy\nlast one\nz", "$ d space", "abc de\nxy\nlast one\nz", (0, 5)),
+            ("abc def\nxy\nlast one\nz", "$ d 2 space", "abc de\nxy\nlast one\nz", (0, 5)),
+            ("abc def\nxy\nlast one\nz", "$ y 2 space P", "abc deff\nxy\nlast one\nz", (0, 6)),
+            ("abc def\nxy\nlast one\nz", "j d enter", "abc def\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "enter x", "abc def\ny\nlast one\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "2 enter x", "abc def\nxy\nast one\nz", (2, 0)),
+            ("abc def\nxy\nlast one\nz", "G enter x", "abc def\nxy\nlast one\n", (3, 0)),
+            ("abc def\nxy\nlast one\nz", "l l l ctrl+d x", "abc def\nxy\nlast one\n", (3, 0)),
+            ("abc def\nxy\nlast one\nz", "G l ctrl+u x", "bc def\nxy\nlast one\nz", (0, 0)),
+            ("abc def\nxy\nlast one\nz", "G l ctrl+u u", "abc def\nxy\nlast one\nz", (0, 0)),
+            ("abc def\nxy\nlast one\nz", "l l d ctrl+d u", "abc def\nxy\nlast one\nz", (0, 2)),
+            ("abc def\nxy\nlast one\nz", "G d g g u", "abc def\nxy\nlast one\nz", (0, 0)),
+            ("abc def\nxy\nlast one\nz", "l l l j j l d g g u", "abc def\nxy\nlast one\nz", (0, 0)),
+            ("abc def\nxy\nlast one\nz", "l l l j j l y g g x", "bc def\nxy\nlast one\nz", (0, 0)),
+            ("abc def\nxy\nlast one\nz", "l l l j j l > g g u", "abc def\nxy\nlast one\nz", (0, 0)),
+            ("abc def\nxy\nlast one\nz", "l l l j j l d G u", "abc def\nxy\nlast one\nz", (2, 4)),
+            ("abc def\nxy\nlast one\nz", "l l l d j u", "abc def\nxy\nlast one\nz", (0, 3)),
+            ("abc def\nxy\nlast one\nz", "j j l l l d k u", "abc def\nxy\nlast one\nz", (1, 1)),
+            ("abc def\nxy\nlast one\nz", "j j l l l 2 d d u", "abc def\nxy\nlast one\nz", (2, 3)),
+            ("abc def\nxy\nlast one\nz", "j j l l l c c Q esc u", "abc def\nxy\nlast one\nz", (2, 0)),
+            ("abc def\nxy\nlast one\nz", "j j l l l g U U u", "abc def\nxy\nlast one\nz", (2, 0)),
+            ("abc def\nxy\nlast one\nz", "j j l l l g U j u", "abc def\nxy\nlast one\nz", (2, 3)),
+            ("abc def\nxy\nlast one\nz", "j j l l l < < u", "abc def\nxy\nlast one\nz", (2, 0)),
+            ("abc def\nxy\nlast one\nz", "j j l l l y y u", "abc def\nxy\nlast one\nz", (2, 3)),
+            ("abc def\nxy\nlast one\nz", "j j l l l 2 y y x", "abc def\nxy\nlas one\nz", (2, 3)),
+            ("abc def\nxy\nlast one\nz", "j j l l l y k x", "abc def\nx\nlast one\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "j j l l l d + u", "abc def\nxy\nlast one\nz", (2, 3)),
+            ("abc def\nxy\nlast one\nz", "j j l l l d - u", "abc def\nxy\nlast one\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "j j l l l d ' ' u", "abc def\nxy\nlast one\nz", (0, 0)),
+            ("abc def\nxy\nlast one\nz", "j j l l l m a g g d ' a u", "abc def\nxy\nlast one\nz", (0, 0)),
+            ("abc def\nxy\nlast one\nz", "j j l l l m a g g d ` a u", "abc def\nxy\nlast one\nz", (0, 0)),
+            ("abc def\nxy\nlast one\nz", "j j l l l d } u", "abc def\nxy\nlast one\nz", (2, 3)),
+            ("abc def\nxy\nlast one\nz", "j j l l l J u", "abc def\nxy\nlast one\nz", (2, 3)),
+            ("abc def\nxy\nlast one\nz", "j j l l l J u ctrl+r", "abc def\nxy\nlast one z", (2, 3)),
+            ("abc def\nxy\nlast one\nz", "j j l l l d d j u ctrl+r", "abc def\nxy\nz", (2, 0)),
+            ("abc def\nxy\nlast one\nz", "j j l l l x j u", "abc def\nxy\nlast one\nz", (2, 3)),
+            ("abc def\nxy\nlast one\nz", "j j l l l x j u ctrl+r", "abc def\nxy\nlas one\nz", (2, 3)),
+            ("abc def\nxy\nlast one\nz", "$ x j j u", "abc def\nxy\nlast one\nz", (0, 6)),
+            ("abc def\nxy\nlast one\nz", "j j $ i Q esc G u", "abc def\nxy\nlast one\nz", (2, 7)),
+            ("abc def\nxy\nlast one\nz", "j j $ i Q esc g g u", "abc def\nxy\nlast one\nz", (2, 7)),
+            ("abc def\nxy\nlast one\nz", "j j $ i Q esc g g u ctrl+r", "abc def\nxy\nlast onQe\nz", (2, 7)),
+            ("abc def\nxy\nlast one\nz", "G $ k k k x", "abc de\nxy\nlast one\nz", (0, 5)),
+            ("abc def\nxy\nlast one\nz", "G $ k k k j x", "abc def\nx\nlast one\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "$ j h k x", "bc def\nxy\nlast one\nz", (0, 0)),
+            ("abc def\nxy\nlast one\nz", "$ j l k x", "abc de\nxy\nlast one\nz", (0, 5)),
+            ("abc def\nxy\nlast one\nz", "$ j 0 j x", "abc def\nxy\nast one\nz", (2, 0)),
+            ("abc def\nxy\nlast one\nz", "$ j ^ j x", "abc def\nxy\nast one\nz", (2, 0)),
+            ("abc def\nxy\nlast one\nz", "$ j w k x", "abc def\ny\nlast one\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "$ j f y k x", "abc de\nxy\nlast one\nz", (0, 5)),
+            ("abc def\nxy\nlast one\nz", "$ j % k x", "abc de\nxy\nlast one\nz", (0, 5)),
+            ("abc def\nxy\nlast one\nz", "$ / o enter j x", "abc def\nxy\nlast one\n", (3, 0)),
+            ("abc def\nxy\nlast one\nz", "$ * j x", "abc def\nx\nlast one\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "$ m a j ` a j x", "abc def\nx\nlast one\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "$ j j v k k d", "abc def\nz", (0, 6)),
+            ("abc def\nxy\nlast one\nz", "$ j j V k k d", "z", (0, 0)),
+            ("abc def\nxy\nlast one\nz", "v j j $ y P", "abc def\nxy\nlast one\nabc def\nxy\nlast one\nz", (0, 0)),
+            ("abc def\nxy\nlast one\nz", "$ j j v ~ k x", "abc def\nx\nlast onE\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "j j $ v k ~", "abc def\nxy\nLAST ONE\nz", (1, 1)),
+            ("abc def\nxy\nlast one\nz", "j j $ v k u", "abc def\nxy\nlast one\nz", (1, 1)),
+            ("abc def\nxy\nlast one\nz", "j j $ v k J", "abc def\nxy last one\nz", (1, 2)),
+            ("abc def\nxy\nlast one\nz", "j j $ v k >", "abc def\n\txy\n\tlast one\nz", (1, 1)),
+            ("abc def\nxy\nlast one\nz", "j j $ v k r Q", "abc def\nxy\nQQQQQQQQ\nz", (1, 1)),
+            ("abc def\nxy\nlast one\nz", "j j $ v k c Q esc", "abc def\nxyQ\nz", (1, 2)),
+            ("abc def\nxy\nlast one\nz", "j j $ v k s Q esc", "abc def\nxyQ\nz", (1, 2)),
+            ("abc def\nxy\nlast one\nz", "j j $ v k X", "abc def\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "j j $ v k Y P", "abc def\nxy\nlast one\nxy\nlast one\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "j j $ v k D", "abc def\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "j j $ v k C Q esc", "abc def\nQ\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "j j $ v k g v d", "abc def\nxy\nz", (1, 1)),
+            ("abc def\nxy\nlast one\nz", "j j $ v k esc g v d", "abc def\nxy\nz", (1, 1)),
+            ("abc def\nxy\nlast one\nz", "j j $ v k y ` > x", "abc def\nxy\nlast on\nz", (2, 6)),
+            ("abc def\nxy\nlast one\nz", "j j $ v k y ` < x", "abc def\nx\nlast one\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "j j $ v k y ' > x", "abc def\nxy\nast one\nz", (2, 0)),
+            ("abc def\nxy\nlast one\nz", "y y j j $ v k p", "abc def\nxy\nabc def\n\nz", (2, 0)),
+            ("abc def\nxy\nlast one\nz", "y w j j $ v k p", "abc def\nxyabc \nz", (1, 5)),
+            ("abc def\nxy\nlast one\nz", "j j $ v k i w d", "abc def\n\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "j j $ v i w d", "abc def\nxy\nlast \nz", (2, 4)),
+            ("abc def\nxy\nlast one\nz", "j j $ v a w d", "abc def\nxy\nlast\nz", (2, 3)),
+            ("abc def\nxy\nlast one\nz", "j j v $ i w d", "abc def\nxy\n", (2, 0)),
+            ("abc def\nxy\nlast one\nz", "j v $ h h d", "abc def\ny\nlast one\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "j v $ b d", "abc def\ny\nlast one\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "j v $ w d", "abc def\nast one\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "j v $ e d", "abc def\n one\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "j v $ space d", "abc def\nast one\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "j v $ backspace d", "abc def\n\nlast one\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "j v $ l d", "abc def\nlast one\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "j v $ ctrl+n d", "abc def\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "j v $ down d", "abc def\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "j v $ G d", "abc def\n", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "j v $ enter d", "abc def\nast one\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "G v $ d", "abc def\nxy\nlast one\n", (3, 0)),
+            ("abc def\nxy\nlast one\nz", "G v $ y P", "abc def\nxy\nlast one\nzz", (3, 0)),
+            ("abc def\nxy\nlast one\nz", "v $ v", "abc def\nxy\nlast one\nz", (0, 6)),
+            ("abc def\nxy\nlast one\nz", "v $ V esc", "abc def\nxy\nlast one\nz", (0, 6)),
+            ("abc def\nxy\nlast one\nz", "v $ esc", "abc def\nxy\nlast one\nz", (0, 6)),
+            ("abc def\nxy\nlast one\nz", "v l esc g v $ d", "xy\nlast one\nz", (0, 0)),
+            ("abc def\nxy\nlast one\nz", "v $ esc j x", "abc def\nx\nlast one\nz", (1, 0)),
+            ("abc def\nxy\nlast one\nz", "v $ esc j g v d", "xy\nlast one\nz", (0, 0)),
+            ("abc def\n\nlast one\nz", "j v d", "abc def\nlast one\nz", (1, 0)),
+            ("abc def\n\nlast one\nz", "j v j d", "abc def\nast one\nz", (1, 0)),
+            ("abc def\n\nlast one\nz", "j v k d", "last one\nz", (0, 0)),
+            ("abc def\n\nlast one\nz", "j v $ d", "abc def\nlast one\nz", (1, 0)),
+            ("abc def\n\nlast one\nz", "j v $ y P", "abc def\n\n\nlast one\nz", (1, 0)),
+            ("abc def\n\nlast one\nz", "v j d", "last one\nz", (0, 0)),
+            ("abc def\n\nlast one\nz", "l v j y P", "abc def\n\nbc def\n\nlast one\nz", (0, 1)),
+            ("abc def\n\nlast one\nz", "j v l d", "abc def\nlast one\nz", (1, 0)),
+            ("abc def\n\nlast one\nz", "j l x", "abc def\n\nlast one\nz", (1, 0)),
+            ("abc def\n\nlast one\nz", "j v r Q", "abc def\n\nlast one\nz", (1, 0)),
+            ("abc def\n\nlast one\nz", "j v ~", "abc def\n\nlast one\nz", (1, 0)),
+            ("abc def\n\nlast one\nz", "j v c Q esc", "abc def\nQlast one\nz", (1, 0)),
+            ("abc def\n\nlast one\nz", "j v J", "abc def\nlast one\nz", (1, 0)),
+            ("abc def\n\nlast one\nz", "j y l P", "abc def\n\nlast one\nz", (1, 0)),
+            ("abc def\n\nlast one\nz", "j v y P", "abc def\n\n\nlast one\nz", (1, 0)),
+            ("abc def\n\nlast one\nz", "j v p", "abc def\nlast one\nz", (1, 0)),
+            ("abc def\n\nlast one\nz", "y w j v p", "abc def\nabc last one\nz", (1, 3)),
+            ("abc def ghi\n\nxy, z\nend", "l v l i w d", "adef ghi\n\nxy, z\nend", (0, 1)),
+            ("abc def ghi\n\nxy, z\nend", "l v l i w i w d", "a ghi\n\nxy, z\nend", (0, 1)),
+            ("abc def ghi\n\nxy, z\nend", "l v l a w d", "a ghi\n\nxy, z\nend", (0, 1)),
+            ("abc def ghi\n\nxy, z\nend", "l v l a w a w d", "a\n\nxy, z\nend", (0, 0)),
+            ("abc def ghi\n\nxy, z\nend", "w l v l i w d", "abc dghi\n\nxy, z\nend", (0, 5)),
+            ("abc def ghi\n\nxy, z\nend", "w l l v h i w d", "abc  ghi\n\nxy, z\nend", (0, 4)),
+            ("abc def ghi\n\nxy, z\nend", "w l l v h i w i w d", "abc ghi\n\nxy, z\nend", (0, 3)),
+            ("abc def ghi\n\nxy, z\nend", "w l l v h a w d", "abc ghi\n\nxy, z\nend", (0, 3)),
+            ("abc def ghi\n\nxy, z\nend", "$ v h i w d", "abc def \n\nxy, z\nend", (0, 7)),
+            ("abc def ghi\n\nxy, z\nend", "$ v h a w d", "abc def\n\nxy, z\nend", (0, 6)),
+            ("abc def ghi\n\nxy, z\nend", "w e v h i w i w d", "abc ghi\n\nxy, z\nend", (0, 3)),
+            ("abc def ghi\n\nxy, z\nend", "w w l v l i w d", "abc def gy, z\nend", (0, 9)),
+            ("abc def ghi\n\nxy, z\nend", "w w l v l a w d", "abc def g, z\nend", (0, 9)),
+            ("abc def ghi\n\nxy, z\nend", "w w l v l a w a w d", "abc def gz\nend", (0, 9)),
+            ("abc def ghi\n\nxy, z\nend", "j j v l i w d", "abc def ghi\n\n z\nend", (2, 0)),
+            ("abc def ghi\n\nxy, z\nend", "j j v l i W d", "abc def ghi\n\n z\nend", (2, 0)),
+            ("abc def ghi\n\nxy, z\nend", "j j v l a W d", "abc def ghi\n\nz\nend", (2, 0)),
+            ("abc def ghi\n\nxy, z\nend", "j j l v h i w d", "abc def ghi\n, z\nend", (1, 0)),
+            ("abc def ghi\n\nxy, z\nend", "j j $ v h i w d", "abc def ghi\n\nxy\nend", (2, 1)),
+            ("abc def ghi\n\nxy, z\nend", "j j $ v h a w d", "abc def ghi\n\nxy\nend", (2, 1)),
+            ("abc def ghi\n\nxy, z\nend", "j j $ v h i W d", "abc def ghi\n\n\nend", (2, 0)),
+            ("abc def ghi\n\nxy, z\nend", "j j $ v h h h i w i w d", "abc def ghi\n\nend", (1, 0)),
+            ("abc def ghi\n\nxy, z\nend", "G v h i w d", "abc def ghi\n\nxy, z\n", (3, 0)),
+            ("abc def ghi\n\nxy, z\nend", "G $ v h i w d", "abc def ghi\n\nxy, z\n", (3, 0)),
+            ("abc def ghi\n\nxy, z\nend", "h x", "bc def ghi\n\nxy, z\nend", (0, 0)),
+            ("abc def ghi\n\nxy, z\nend", "d h", "abc def ghi\n\nxy, z\nend", (0, 0)),
+            ("abc def ghi\n\nxy, z\nend", "$ d l", "abc def gh\n\nxy, z\nend", (0, 9)),
+            ("abc def ghi\n\nxy, z\nend", "j c l Q esc", "abc def ghi\nQ\nxy, z\nend", (1, 0)),
+            ("abc def ghi\n\nxy, z\nend", "j s Q esc", "abc def ghi\nQ\nxy, z\nend", (1, 0)),
+            ("abc def ghi\n\nxy, z\nend", "j d l", "abc def ghi\n\nxy, z\nend", (1, 0)),
+            ("abc def ghi\n\nxy, z\nend", "j d h", "abc def ghi\n\nxy, z\nend", (1, 0)),
+            ("abc def ghi\n\nxy, z\nend", "j x", "abc def ghi\n\nxy, z\nend", (1, 0)),
+            ("abc def ghi\n\nxy, z\nend", "j X", "abc def ghi\n\nxy, z\nend", (1, 0)),
+            ("abc def ghi\n\nxy, z\nend", "5 h x", "bc def ghi\n\nxy, z\nend", (0, 0)),
+            ("abc def ghi\n\nxy, z\nend", "l l 5 h x", "bc def ghi\n\nxy, z\nend", (0, 0)),
+            ("abc def ghi\n\nxy, z\nend", "l l 5 l x", "abc defghi\n\nxy, z\nend", (0, 7)),
+            ("abc def ghi\n\nxy, z\nend", "l l 5 0 l x", "abc def gh\n\nxy, z\nend", (0, 9)),
+            ("abc def ghi\n\nxy, z\nend", "G $ d space", "abc def ghi\n\nxy, z\nen", (3, 1)),
+            ("abc def ghi\n\nxy, z\nend", "G $ space x", "abc def ghi\n\nxy, z\nen", (3, 1)),
+            ("abc def ghi\n\nxy, z\nend", "backspace x", "bc def ghi\n\nxy, z\nend", (0, 0)),
+            ("abc def ghi\n\nxy, z\nend", "d backspace", "abc def ghi\n\nxy, z\nend", (0, 0)),
+            ("abc def ghi\n\nxy, z\nend", "j j d backspace", "abc def ghi\nxy, z\nend", (1, 0)),
+            ("abc def ghi\n\nxy, z\nend", "j j c backspace Q esc", "abc def ghi\nQ\nxy, z\nend", (1, 0)),
+            ("abc def ghi\n\nxy, z\nend", "j j y backspace P", "abc def ghi\n\n\nxy, z\nend", (1, 0)),
+            ("abc def ghi\n\nxy, z\nend", "j j 3 backspace x", "abc def gi\n\nxy, z\nend", (0, 9)),
+            ("abc def ghi\n\nxy, z\nend", "j j d 3 backspace", "abc def ghxy, z\nend", (0, 10)),
+            ("abc def ghi\n\nxy, z\nend", "j j g U j", "abc def ghi\n\nXY, Z\nEND", (2, 0)),
+            ("abc def ghi\n\nxy, z\nend", "j j l g U k", "abc def ghi\n\nXY, Z\nend", (1, 0)),
+            ("abc def ghi\n\nxy, z\nend", "j j l g U U", "abc def ghi\n\nXY, Z\nend", (2, 0)),
+            ("abc def ghi\n\nxy, z\nend", "j j l g ~ j", "abc def ghi\n\nXY, Z\nEND", (2, 1)),
+            ("abc def ghi\n\nxy, z\nend", "j j l l l g u u u", "abc def ghi\n\nxy, z\nend", (2, 0)),
+            ("abc def ghi\n\nxy, z\nend", "j j g j x", "abc def ghi\n\nxy, z\nnd", (3, 0)),
+            ("abc def ghi\n\nxy, z\nend", "j j $ g k x", "abc def ghi\n\nxy, z\nend", (1, 0)),
+            ("abc def ghi\n\nxy, z\nend", "j j $ g k g j x", "abc def ghi\n\nxy, \nend", (2, 3)),
+            ("abc def ghi\n\nxy, z\nend", "G g j x", "abc def ghi\n\nxy, z\nnd", (3, 0)),
+            ("abc def ghi\n\nxy, z\nend", "d g j", "\nxy, z\nend", (0, 0)),
+            ("abc def ghi\n\nxy, z\nend", "w d g j", "abc \n\nxy, z\nend", (0, 3)),
+            ("abc def ghi\n\nxy, z\nend", "j j $ v g k d", "abc def ghi\n\nend", (1, 0)),
+        ]);
+    }
+
+    #[test]
+    fn gj_and_gk_move_by_rows_on_the_screen() {
+        let (mut v, mut d) = setup("aaaa bbbb cccc\nnext", (0, 1));
+        v.wrap = 5; // the rows: "aaaa " "bbbb " "cccc"
+        for (ks, cur) in [
+            ("g j", (0, 6)),
+            ("2 g j", (1, 1)),
+            ("g k", (0, 11)),
+            ("$ g k", (0, 9)),     // after `$`, the end of each row
+            ("g g 0 g k", (0, 0)), // (it can't go on: it fails)
+            ("d g j", (0, 0)),     // with an operator, up to where it goes
+        ] {
+            keys(&mut v, &mut d, ks);
+            assert_eq!(d.cur, cur, "{ks}");
+        }
+        assert_eq!(d.text(), "bbbb cccc\nnext");
+        v.wrap = 0; // (not known: no wrapping)
+        keys(&mut v, &mut d, "l g j");
+        assert_eq!(d.cur, (1, 1));
     }
 }

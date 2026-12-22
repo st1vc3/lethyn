@@ -738,7 +738,9 @@ impl EditorPane {
             return vec![];
         }
         let page = self.text_rows();
+        let wrap = self.text_w();
         let v = self.vim.as_mut().unwrap();
+        v.wrap = wrap;
         let actions = v.key(&mut self.doc, key, page);
         let register = v.register.0.clone();
         let inserting = v.mode == Mode::Insert;
