@@ -1442,6 +1442,29 @@ mod tests {
     }
 
     #[test]
+    fn changed_since_names_the_lines_edits_changed() {
+        let mut rng = crate::pyrandom::PyRandom::new(11);
+        for _ in 0..300 {
+            let n = rng.randint(1, 8);
+            let text: Vec<&str> = (0..n).map(|_| *rng.choice(&["a", "b", ""])).collect();
+            let mut d = Document::new(&text.join("\n"));
+            let (before, since) = (d.lines.clone(), d.splices);
+            for _ in 0..rng.randint(0, 4) {
+                let r = rng.randbelow(d.lines.len());
+                let r2 = (r + rng.randint(0, 2)).min(d.lines.len() - 1);
+                let new: Vec<&str> = (0..rng.randint(0, 3)).map(|_| *rng.choice(&["x", "y"])).collect();
+                d.replace((r, 0), (r2, d.lines[r2].len()), &new.join("\n"), EditKind::Other);
+            }
+            let c = d.changed_since(since).unwrap();
+            // all but lines lo..hi are the old ones, the ones after hi moved by delta
+            assert_eq!(d.lines[..c.lo], before[..c.lo]);
+            assert_eq!(d.lines[c.hi..], before[(c.hi as isize - c.delta) as usize..]);
+            assert_eq!(d.lines.len() as isize, before.len() as isize + c.delta);
+        }
+        assert_eq!(Document::new("a").changed_since(5), None);
+    }
+
+    #[test]
     fn text_is_compares_the_whole_text() {
         for text in ["", "a", "a\nb", "\n", "a\n\nb\n"] {
             let doc = Document::new(text);
@@ -1449,6 +1472,13 @@ mod tests {
                 assert_eq!(doc.text_is(other), doc.text() == other, "{text:?} {other:?}");
             }
         }
+    }
+
+    #[test]
+    fn wrap_starts_a_row_for_a_cluster_that_does_not_fit_after_a_break() {
+        // the row after the break at the space holds " bcde": the 日 that follows does not fit in it
+        assert_eq!(wrap(" bcde日", 5), [0, 1, 5]);
+        assert_eq!(wrap("a\tb", 4), [0, 1, 2]);
     }
 
     #[test]
