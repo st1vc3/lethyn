@@ -518,14 +518,23 @@ mod tests {
     fn sheet_fits_wide_and_narrow_windows() {
         let t = Theme::default();
         let mut r = Renderer::new(Arc::new(t.clone()));
-        for (w, h, vim) in
-            [(1600, 1000, true), (900, 1400, false), (500, 400, true), (500, 400, false), (380, 620, true)]
-        {
+        // (w, h, vim, roomy): in a roomy window every key fits with any font; in a tight one that
+        // depends on the font (Linux draws wider glyphs than macOS), so either every key fits or
+        // the sheet says that some were left out
+        for (w, h, vim, roomy) in [
+            (1600, 1000, true, true),
+            (900, 1400, false, true),
+            (500, 400, false, true),
+            (500, 400, true, false),
+            (380, 620, true, false),
+        ] {
             let secs = sections(vim);
             let l = fit(&mut r, &secs, w as f64, h as f64, 1.0).unwrap();
             assert!(l.w <= w as f64 && l.h <= h as f64, "{w}x{h}: panel {}x{}", l.w, l.h);
             let placed: usize = l.columns.iter().map(Vec::len).sum();
-            assert_eq!((placed, l.note.len(), l.hint), (secs.len(), 0, true)); // every section is on the sheet
+            assert_eq!((placed, l.hint), (secs.len(), true), "{w}x{h}"); // every section is on the sheet
+            let all = l.secs.iter().map(|s| s.rows.len()).sum::<usize>() == secs.iter().map(|s| s.rows.len()).sum();
+            assert!(all == l.note.is_empty() && (all || !roomy), "{w}x{h} {vim}: {:?}", l.note);
         }
     }
 
