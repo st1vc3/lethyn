@@ -103,14 +103,16 @@ const GRAPH: Section = Section {
 const VIM: Section = Section {
     title: "Vim (normal mode)",
     rows: &[
-        ("i a o  I A O", "insert · esc back to normal"),
+        ("i a o  I A O  R", "insert · type over · esc back to normal"),
         ("h j k l  w b e", "move"),
         ("0 ^ $  gg G", "line start / end · first / last line"),
         ("d c y + motion", "delete · change · yank (dw ciw y$)"),
         ("dd yy p P x", "line · put · delete a character"),
         ("u  ctrl+r  .", "undo / redo · repeat"),
         ("v  V", "visual · visual line"),
-        ("/ ?  n N", "search"),
+        ("/ ?  n N  * #", "search · the word under the cursor"),
+        ("ma  'a  `a", "mark · back to its line / place"),
+        ("qa q  @a  @@", "record a macro · play it · again"),
         ("gf  ctrl+o ctrl+i", "follow link · back / forward"),
         ("ctrl+w h j k l", "switch panes"),
         ("ctrl+e ctrl+y  ctrl+d ctrl+u", "scroll · half a page"),

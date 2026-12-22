@@ -327,11 +327,15 @@ impl EditorPane {
         if let Some(v) = &self.vim {
             let bg = match v.mode {
                 Mode::Insert => t.link,
+                Mode::Replace => t.recording,
                 Mode::Visual | Mode::VisualLine => t.highlight_background,
                 Mode::Normal => t.accent,
             };
             let fg = if matches!(v.mode, Mode::Visual | Mode::VisualLine) { t.highlight } else { t.badge };
             x = s.put(x, y, &format!(" {} ", v.mode.label()), Style::new(fg, bg).bold(true), None) + 1;
+            if let Some(name) = vim::recording(v) {
+                x = s.put(x, y, &format!("recording @{name}"), status.fg(t.foreground), None) + 1;
+            }
             if let Some(line) = &v.cmdline {
                 let end = s.put(x, y, line, status.fg(t.foreground), Some(self.w - 1));
                 return Some((end, y));

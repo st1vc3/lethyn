@@ -6,6 +6,7 @@
 //! measure terminal cells (wide CJK/emoji take two, tabs take TAB). Nothing here touches the
 //! terminal.
 
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -255,6 +256,11 @@ pub struct Document {
     group: Option<(EditKind, f64, Pos)>,
     /// an explicit group (`begin_group`) is open; true once its undo step exists
     session: Option<bool>,
+    /// `hold` is on: the open group stays open whatever ends it (a vim macro undoes as one step)
+    pub held: bool,
+    /// vim's marks (`ma`, and `'` for where the last jump came from): they stay with their line as
+    /// edits add or remove lines above it, and go when it is deleted
+    pub marks: HashMap<char, Pos>,
 }
 
 impl Default for Document {
@@ -275,6 +281,8 @@ impl Document {
             redo: vec![],
             group: None,
             session: None,
+            held: false,
+            marks: HashMap::new(),
         }
     }
 
@@ -396,7 +404,34 @@ impl Document {
             }
         }
         step.len = step.len.map(|len| len - (b - a) + new.len());
+        self.follow_marks(a, b, &new);
         self.lines.splice(a..b, new);
+    }
+
+    /// Lines `a..b` become `new`: move the marks below, and those on the lines that changed. Lines
+    /// the same at both ends of the range keep their marks; of the lines between, a mark goes to
+    /// the new line in the same place (or the last one, as when J joins its line), and goes away
+    /// when no line is left there (`dd`).
+    fn follow_marks(&mut self, a: usize, b: usize, new: &[String]) {
+        if self.marks.is_empty() {
+            return;
+        }
+        let old = &self.lines[a..b];
+        let head = old.iter().zip(new).take_while(|(x, y)| x == y).count();
+        let room = old.len().min(new.len()) - head;
+        let tail = old.iter().rev().zip(new.iter().rev()).take_while(|(x, y)| x == y).count().min(room);
+        let changed = new.len() - head - tail;
+        self.marks.retain(|_, p| {
+            if p.0 >= b - tail {
+                p.0 = p.0 + new.len() - (b - a);
+            } else if p.0 >= a + head {
+                if changed == 0 {
+                    return false;
+                }
+                p.0 = a + head + (p.0 - a - head).min(changed - 1);
+            }
+            true
+        });
     }
 
     fn extend_group(&mut self, kind: EditKind) {
@@ -410,8 +445,20 @@ impl Document {
     }
 
     pub fn end_group(&mut self) {
-        self.session = None;
+        if !self.held {
+            self.session = None;
+        }
         self.group = None;
+    }
+
+    /// From now until `hold(false)`, edits undo as one step: groups that begin and end inside
+    /// don't end it (a vim macro, with the insert sessions it plays). After it, `end_group` ends
+    /// the step (unless typing goes on).
+    pub fn hold(&mut self, on: bool) {
+        if on {
+            self.begin_group();
+        }
+        self.held = on;
     }
 
     /// Replace the range [a, b) with `text` and put the cursor after it.
@@ -580,6 +627,7 @@ impl Document {
     /// Put back what a step remembers; returns the step that goes the other way.
     fn restore(&mut self, s: Step) -> Step {
         let (at, len) = (s.at, s.len.map(|_| s.lines.len()));
+        self.follow_marks(at, at + s.len.unwrap_or(0), &s.lines);
         let lines = self.lines.splice(at..at + s.len.unwrap_or(0), s.lines).collect();
         let back = Step { at, len, lines, cur: self.cur, anchor: self.anchor };
         (self.cur, self.anchor) = (s.cur, s.anchor);

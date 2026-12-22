@@ -114,6 +114,8 @@ pub struct EditorPane {
     /// time, cell and position of the last click, for double clicks
     last_click: (f64, (i32, i32), Pos),
     pub clipboard: String,
+    /// vim's marks of the notes opened before, for when they open again
+    marks: HashMap<String, HashMap<char, Pos>>,
 }
 
 static LIST_ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*([-*+]|\d+[.)])\s").unwrap());
@@ -165,13 +167,17 @@ impl EditorPane {
             dragging: false,
             last_click: NO_CLICK,
             clipboard: String::new(),
+            marks: HashMap::new(),
         }
     }
 
     // --- document ----------------------------------------------------------------------
     pub fn load(&mut self, note: &str, text: &str) {
-        self.note = Some(note.into());
+        if let Some(old) = self.note.replace(note.into()) {
+            self.marks.insert(old, std::mem::take(&mut self.doc.marks));
+        }
         self.doc = Document::new(text);
+        self.doc.marks = self.marks.remove(note).unwrap_or_default(); // (clamped to the text when used)
         self.doc_id += 1;
         self.saved_text = text.into();
         (self.top, self.follow) = ((0, 0), true);
@@ -182,8 +188,7 @@ impl EditorPane {
             self.doc.end(false, 1 << 30);
         }
         if let Some(v) = self.vim.as_mut() {
-            v.mode = Mode::Normal;
-            v.cmdline = None;
+            v.reset();
             v.settle(&mut self.doc);
         }
     }
@@ -193,9 +198,15 @@ impl EditorPane {
         self.vim.as_ref().is_some_and(|v| v.mode != Mode::Insert || v.cmdline.is_some())
     }
 
-    /// The terminal cursor shape: a block in vim's normal mode, a blinking bar when typing.
+    /// The terminal cursor shape: a block in vim's normal mode, a blinking bar when typing, a
+    /// blinking underline when typing over text (vim's replace mode).
     pub fn cursor_shape(&self) -> u8 {
-        if self.vim.as_ref().is_some_and(|v| v.mode != Mode::Insert && v.cmdline.is_none()) { 2 } else { 5 }
+        match self.vim.as_ref() {
+            Some(v) if v.cmdline.is_some() => 5,
+            Some(v) if v.mode == Mode::Replace => 3,
+            Some(v) if v.mode != Mode::Insert => 2,
+            _ => 5,
+        }
     }
 
     /// Put the cursor at `p` and scroll it into view.
@@ -477,6 +488,10 @@ impl EditorPane {
         self.follow = true;
         self.last_click = NO_CLICK; // a key between two clicks: not a double-click
         let key = match ev {
+            Event::Paste(text) if self.vim.as_ref().is_some_and(|v| v.mode == Mode::Replace) => {
+                self.vim.as_mut().unwrap().paste(&mut self.doc, text);
+                return vec![];
+            }
             Event::Paste(text) => {
                 // a link's name is one line: lines pasted into one keep the link whole
                 let text = if self.open_link().is_some() && text.contains(['\n', '\r']) {
@@ -1430,6 +1445,10 @@ mod tests {
         let status = s.row_text(19);
         assert!(status.contains(" NORMAL ") && status.trim_end().ends_with(":w"), "{status:?}");
         assert_eq!(p.draw(&mut Surface::new(0, 0, 60, 20, Style::default()), &v).map(|c| c.1), Some(19));
+        keys(&mut p, &v, &["esc", "q", "a", "R"]);
+        let status = draw(&mut p, &v).row_text(19);
+        assert!(status.contains(" REPLACE  recording @a "), "{status:?}");
+        assert_eq!(p.cursor_shape(), 3); // underline
     }
 
     #[test]

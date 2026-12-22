@@ -1,18 +1,20 @@
 //! Vim-style modal editing for the editor pane (opt-in with `editor: vim: true`).
 //!
-//! Normal, insert, visual and visual-line modes; counts, operators (d c y > < gu gU g~) with
-//! motions and text objects, registers, `.` repeat, search, and a few `:` commands. Insert mode
-//! is the pane's ordinary editing; everything else is handled here, on the pane's Document.
+//! Normal, insert, replace, visual and visual-line modes; counts, operators (d c y > < gu gU g~)
+//! with motions and text objects, registers, marks, macros, `.` repeat, search, and a few `:`
+//! commands. Insert mode is the pane's ordinary editing; everything else is handled here, on the
+//! pane's Document.
 
 use std::collections::HashMap;
 
-use crate::editor::{Document, EditKind, Pos, col_at_x, next_cluster, prev_cluster, text_width};
+use crate::editor::{Document, EditKind, Pos, cluster_start, col_at_x, next_cluster, prev_cluster, text_width};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Mode {
     #[default]
     Normal,
     Insert,
+    Replace,
     Visual,
     VisualLine,
 }
@@ -22,6 +24,7 @@ impl Mode {
         match self {
             Mode::Normal => "NORMAL",
             Mode::Insert => "INSERT",
+            Mode::Replace => "REPLACE",
             Mode::Visual => "VISUAL",
             Mode::VisualLine => "V-LINE",
         }
@@ -51,6 +54,8 @@ pub enum Action {
     Yanked,
     /// `zz` `zt` `zb`: scroll the cursor line to the middle, top or bottom
     Scroll(char),
+    /// `@a`: these keys, as if typed (a macro)
+    Play(Vec<String>),
     Message(String),
 }
 
@@ -58,18 +63,23 @@ pub enum Action {
 const COUNT_MAX: usize = 999_999_999;
 /// A put that would insert more text than this is refused.
 const PUT_MAX: usize = 10_000_000;
+/// A macro played with a count that makes more keys than this is refused (the app also stops a
+/// macro that calls itself here).
+pub const MACRO_MAX: usize = 100_000;
 
 const OPERATORS: [&str; 14] = ["d", "c", "y", ">", "<", "gu", "gU", "g~", "=", "!", "g?", "gq", "gw", "zf"];
 const CASE_OPS: [&str; 3] = ["gu", "gU", "g~"];
 const UNSUPPORTED_OPS: [&str; 6] = ["=", "!", "g?", "gq", "gw", "zf"];
-const REPEATABLE: [&str; 21] =
-    ["d", "c", "x", "X", "D", "C", "s", "S", "p", "P", "r", "J", "~", ">", "<", "i", "a", "I", "A", "o", "O"];
+const REPEATABLE: [&str; 22] =
+    ["d", "c", "x", "X", "D", "C", "s", "S", "p", "P", "r", "R", "J", "~", ">", "<", "i", "a", "I", "A", "o", "O"];
 const VISUAL_REPEATABLE: [&str; 18] =
     ["d", "c", "x", "X", "D", "C", "s", "S", "R", "p", "P", "r", "J", "~", "u", "U", ">", "<"];
 /// Vim commands lethyn doesn't have; they do nothing.
-const UNSUPPORTED: [&str; 14] = ["#", "&", "*", "(", ")", "\\", "|", "K", "H", "L", "M", "Q", "R", "U"];
+const UNSUPPORTED: [&str; 11] = ["&", "(", ")", "\\", "|", "K", "H", "L", "M", "Q", "U"];
 /// ... and those of them that take one more key.
-const TAKES_ARG: [&str; 6] = ["m", "'", "`", "@", "[", "]"];
+const TAKES_ARG: [&str; 2] = ["[", "]"];
+/// Motions that jump: the cursor's place before one is the `''` mark.
+const JUMPS: [&str; 10] = ["G", "%", "{", "}", "n", "N", "*", "#", "'", "`"];
 
 const SPACE: u32 = 0;
 const WORD: u32 = 1;
@@ -282,13 +292,33 @@ struct Change {
     text: Option<String>,
 }
 
+/// The last search, for `n` and `N`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Search {
+    pat: String,
+    back: bool,
+    /// only whole words (`*` and `#` on a word: vim's \<word\>)
+    whole: bool,
+    /// typed after `/` or `?`: smart case (else, from `*` `#` `g*` `g#`, case never matters)
+    typed: bool,
+}
+
+/// An `R` session: what each typed character took the place of (None: it was added), the text
+/// typed, and the count to type it again on Esc.
+#[derive(Default)]
+struct Replaced {
+    old: Vec<Option<String>>,
+    typed: String,
+    count: usize,
+}
+
 #[derive(Default)]
 pub struct Vim {
     pub mode: Mode,
     keys: Vec<String>,
     /// ":" "/" or "?" and what was typed after it
     pub cmdline: Option<String>,
-    search: Option<(String, bool)>,
+    search: Option<Search>,
     find: Option<(char, char)>,
     /// the unnamed register: text, and whether it holds whole lines
     pub register: (String, bool),
@@ -296,8 +326,18 @@ pub struct Vim {
     registers: HashMap<char, (String, bool)>,
     /// what `.` repeats
     last_change: Option<Change>,
-    /// `q{reg}` was typed: macros aren't recorded, but the next `q` ends it
-    recording: Option<String>,
+    /// `q{a-z}`: the macro being recorded, and the keys typed so far
+    recording: Option<(char, Vec<String>)>,
+    /// a-z: the keys of each macro
+    macros: HashMap<char, Vec<String>>,
+    /// what `@@` plays
+    last_macro: Option<char>,
+    /// the last key failed (a motion that can't move, a search not found...): a macro stops there
+    failed: bool,
+    /// why a motion failed, to show
+    warning: Option<String>,
+    /// the `R` session in progress
+    replaced: Option<Replaced>,
     /// the register named for the command in progress (`"a`)
     reg: Option<char>,
     /// the command in progress was given a count (`1G` is line 1, `G` the last line)
@@ -356,6 +396,12 @@ fn register_name(key: &str) -> Option<char> {
     (chars.next().is_none() && (c.is_ascii_alphanumeric() || "\"-_+*".contains(c))).then_some(c)
 }
 
+/// A letter naming a macro or a mark.
+fn letter(key: &str) -> Option<char> {
+    let mut chars = key.chars();
+    chars.next().filter(|c| c.is_ascii_alphabetic() && chars.next().is_none())
+}
+
 fn unsupported(k: &str) -> Action {
     Action::Message(format!("{k} not supported"))
 }
@@ -370,7 +416,173 @@ pub fn pending(v: &Vim) -> String {
     v.keys.concat()
 }
 
+/// The macro being recorded (for the status bar: "recording @a").
+pub fn recording(v: &Vim) -> Option<char> {
+    v.recording.as_ref().map(|r| r.0)
+}
+
+/// A mark's place in the text as it is now: on its line, or the last one, on a whole character.
+fn mark_pos(doc: &Document, (r, c): Pos) -> Pos {
+    let r = r.min(doc.lines.len() - 1);
+    let line = &doc.lines[r];
+    let mut c = c.min(line.len());
+    while !line.is_char_boundary(c) {
+        c -= 1;
+    }
+    (r, cluster_start(line, c))
+}
+
+/// The word under or after the cursor on its line for `*` and `#`, as vim takes it: the first
+/// word there, else the first run of other non-blank characters. Its text, where it starts, and
+/// whether it is a word (searched as a whole word).
+fn word_under(doc: &Document) -> Option<(String, Pos, bool)> {
+    let (r, c) = doc.cur;
+    let chars: Vec<(usize, char)> = doc.lines[r].char_indices().collect();
+    let cls = |i: usize| class(chars[i].1, false);
+    let at = chars.partition_point(|&(i, _)| i < c);
+    let (i, whole) = match (at..chars.len()).find(|&i| !matches!(cls(i), SPACE | PUNCT)) {
+        Some(i) => (i, true),
+        None => ((at..chars.len()).find(|&i| cls(i) != SPACE)?, false),
+    };
+    let (mut a, mut b) = (i, i + 1);
+    while a > 0 && cls(a - 1) == cls(i) {
+        a -= 1;
+    }
+    while b < chars.len() && (if whole { cls(b) == cls(i) } else { cls(b) != SPACE }) {
+        b += 1;
+    }
+    let end = chars.get(b).map_or(doc.lines[r].len(), |&(j, _)| j);
+    Some((doc.lines[r][chars[a].0..end].to_string(), (r, chars[a].0), whole))
+}
+
+/// Whether text[i..i + len] is a whole word: the characters on either side of it are of
+/// another kind than those at its ends (vim's \<word\>).
+fn whole_word(text: &str, i: usize, len: usize) -> bool {
+    let (Some(before), Some(word), Some(after)) = (text.get(..i), text.get(i..i + len), text.get(i + len..)) else {
+        return false;
+    };
+    let cls = |c: Option<char>| c.map_or(SPACE, |c| class(c, false));
+    cls(before.chars().next_back()) != cls(word.chars().next())
+        && cls(after.chars().next()) != cls(word.chars().next_back())
+}
+
+/// Type `text` over the cursor's line, as `R` does: each character takes the place of one
+/// (a whole cluster), a line break and anything past the end of the line are added.
+fn overwrite(doc: &mut Document, text: &str) {
+    let (r, c) = doc.cur;
+    let line = doc.lines[r].clone();
+    let mut parts = text.split('\n');
+    let first = parts.next().unwrap_or_default();
+    let mut rest = &line[chars_fwd(&line, c, first.chars().count())..];
+    let mut new = first.to_string();
+    for part in parts {
+        new.push('\n');
+        new.push_str(part);
+        rest = &rest[chars_fwd(rest, 0, part.chars().count())..];
+    }
+    let keep = rest.len();
+    let end = (r, line.len());
+    doc.replace((r, c), end, &(new + rest), EditKind::Other);
+    let (r, c) = doc.cur;
+    doc.move_to((r, c - keep), false);
+}
+
 impl Vim {
+    /// A key the user typed (not one a macro plays), in any mode: it goes into the macro being
+    /// recorded.
+    pub fn typed(&mut self, key: &str) {
+        if let Some((_, keys)) = self.recording.as_mut() {
+            keys.push(key.to_string());
+        }
+    }
+
+    /// Whether a key failed since the last call (a macro stops at a failure, as in vim).
+    pub fn take_failed(&mut self) -> bool {
+        std::mem::take(&mut self.failed)
+    }
+
+    /// Back to normal mode with nothing pending (another note was opened).
+    pub fn reset(&mut self) {
+        self.mode = Mode::Normal;
+        self.cmdline = None;
+        self.keys.clear();
+        (self.op_search, self.change, self.insert_from, self.replaced) = (None, None, None, None);
+    }
+
+    /// Text pasted in replace mode is typed over the line.
+    pub fn paste(&mut self, doc: &mut Document, text: &str) {
+        for ch in text.replace("\r\n", "\n").replace('\r', "\n").chars() {
+            self.replace_char(doc, ch);
+        }
+    }
+
+    /// A key in replace mode (`R`): characters are typed over the line, backspace puts back what
+    /// they replaced, Esc goes back to normal mode.
+    fn replace_key(&mut self, doc: &mut Document, key: &str) -> Vec<Action> {
+        match key {
+            "esc" => return self.leave_replace(doc),
+            "backspace" => self.replace_back(doc),
+            "enter" => self.replace_char(doc, '\n'),
+            "tab" => self.replace_char(doc, '\t'),
+            "space" => self.replace_char(doc, ' '),
+            k => {
+                let mut chars = k.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next()) {
+                    self.replace_char(doc, ch);
+                }
+            }
+        }
+        vec![]
+    }
+
+    fn replace_char(&mut self, doc: &mut Document, ch: char) {
+        let Some(rep) = self.replaced.as_mut() else { return };
+        let (r, c) = doc.cur;
+        let line = &doc.lines[r];
+        let old = (ch != '\n' && c < line.len()).then(|| line[c..next_cluster(line, c)].to_string());
+        let end = c + old.as_ref().map_or(0, String::len);
+        doc.replace((r, c), (r, end), ch.encode_utf8(&mut [0; 4]), EditKind::Other);
+        rep.old.push(old);
+        rep.typed.push(ch);
+    }
+
+    /// Backspace in replace mode: the last character typed goes, and what it replaced comes back.
+    /// Before where typing began, it only moves back.
+    fn replace_back(&mut self, doc: &mut Document) {
+        let Some(rep) = self.replaced.as_mut() else { return };
+        let (r, c) = doc.cur;
+        let (Some(old), Some(ch)) = (rep.old.pop(), rep.typed.pop()) else {
+            let back = if c > 0 { (r, prev_cluster(&doc.lines[r], c)) } else { (r.saturating_sub(1), usize::MAX) };
+            doc.move_to(back, false);
+            return;
+        };
+        let start = if ch == '\n' { (r - 1, line_len(doc, r - 1)) } else { (r, c - ch.len_utf8()) };
+        doc.replace(start, (r, c), old.as_deref().unwrap_or(""), EditKind::Other);
+        doc.move_to(start, false);
+    }
+
+    /// Esc in replace mode: the text typed again for a count, then back to normal mode like
+    /// leaving insert mode.
+    fn leave_replace(&mut self, doc: &mut Document) -> Vec<Action> {
+        let rep = self.replaced.take().unwrap_or_default();
+        let mut out = vec![];
+        if rep.count > 1 && !rep.typed.is_empty() {
+            if rep.typed.len().saturating_mul(rep.count - 1) > PUT_MAX {
+                out.push(Action::Message("Too much text to put".into()));
+            } else {
+                overwrite(doc, &rep.typed.repeat(rep.count - 1));
+            }
+        }
+        if let Some(change) = self.change.take() {
+            self.last_change = Some(Change { text: Some(rep.typed), ..change });
+        }
+        self.mode = Mode::Normal;
+        doc.end_group();
+        let (r, c) = doc.cur;
+        doc.move_to((r, prev_cluster(&doc.lines[r], c)), false);
+        out
+    }
+
     /// Insert mode: what is typed until Esc (and the change that started it) undoes as one step.
     pub fn enter_insert(&mut self, doc: &mut Document) {
         self.mode = Mode::Insert;
@@ -414,6 +626,10 @@ impl Vim {
         if self.mode == Mode::Normal {
             doc.cur = clamp_normal(doc, doc.cur);
         }
+        if let Some(rep) = self.replaced.as_mut() {
+            // typing goes on somewhere else: backspace can't put back what was replaced before
+            (rep.old, rep.typed) = (vec![], String::new());
+        }
     }
 
     /// The selected range for drawing: visual mode includes the character under the cursor.
@@ -427,8 +643,18 @@ impl Vim {
         }
     }
 
-    /// Handle a key in normal, visual or command-line mode. `page` is the editor height in rows.
+    /// Handle a key in normal, visual, replace or command-line mode. `page` is the editor height in
+    /// rows.
     pub fn key(&mut self, doc: &mut Document, key: &str, page: usize) -> Vec<Action> {
+        let out =
+            if self.mode == Mode::Replace { self.replace_key(doc, key) } else { self.command_key(doc, key, page) };
+        if out.iter().any(|a| matches!(a, Action::Message(_))) {
+            self.failed = true;
+        }
+        out
+    }
+
+    fn command_key(&mut self, doc: &mut Document, key: &str, page: usize) -> Vec<Action> {
         if self.cmdline.is_some() {
             return self.cmdline_key(doc, key, page);
         }
@@ -479,7 +705,7 @@ impl Vim {
     /// Remember a change for `.`: its keys, and later the text typed in insert mode after them.
     fn record(&mut self, doc: &Document, mode: Mode, version: u64, search: Option<Vec<String>>, region: Vec<String>) {
         let Some((reg, count, mut keys)) = self.parsed.take() else { return };
-        let changed = doc.version != version || self.mode == Mode::Insert;
+        let changed = doc.version != version || matches!(self.mode, Mode::Insert | Mode::Replace);
         if self.replaying || !changed {
             return;
         }
@@ -508,6 +734,8 @@ impl Vim {
         if self.mode == Mode::Insert {
             self.insert_from = Some((doc.text(), offset(doc, doc.cur)));
             self.change = Some(change);
+        } else if self.mode == Mode::Replace {
+            self.change = Some(change); // the text comes when replace mode ends
         } else {
             self.last_change = Some(change);
         }
@@ -531,9 +759,16 @@ impl Vim {
                     return command(doc, text.trim());
                 }
                 if !text.is_empty() {
-                    self.search = Some((text.to_string(), kind == "?"));
+                    self.search = Some(Search { pat: text.to_string(), back: kind == "?", whole: false, typed: true });
                 }
-                let Some(op) = op else { return self.search_next(doc, false, 1) };
+                let Some(op) = op else {
+                    let from = doc.cur;
+                    let out = self.search_next(doc, false, 1);
+                    if out.is_empty() {
+                        doc.marks.insert('\'', from);
+                    }
+                    return out;
+                };
                 // an operator with a search for its motion: `d/foo` is `dn` with foo
                 self.keys = op;
                 self.keys.push("n".into());
@@ -550,17 +785,22 @@ impl Vim {
     }
 
     fn search_next(&mut self, doc: &mut Document, reverse: bool, count: usize) -> Vec<Action> {
-        let Some((pat, back)) = self.search.clone() else {
+        let Some(Search { pat, back, whole, typed }) = self.search.clone() else {
             return vec![Action::Message("No previous search".into())];
         };
         let backward = back != reverse;
-        let smart = |s: &str| if pat.chars().any(char::is_uppercase) { s.to_string() } else { s.to_lowercase() };
-        let needle = smart(&pat);
+        let exact = typed && pat.chars().any(char::is_uppercase); // smart case
+        let fold = |s: &str| if exact { s.to_string() } else { s.to_lowercase() };
+        let needle = fold(&pat);
         let text = doc.text();
-        let hay = smart(&text);
+        let hay = fold(&text);
         // Byte offsets in `hay` match `text` only when lowercasing kept lengths; fall back to text.
         let hay = if hay.len() == text.len() { hay } else { text.clone() };
-        let starts: Vec<usize> = hay.match_indices(&needle).map(|(i, _)| i).collect();
+        let starts: Vec<usize> = hay
+            .match_indices(&needle)
+            .map(|(i, _)| i)
+            .filter(|&i| !whole || whole_word(&text, i, needle.len()))
+            .collect();
         if starts.is_empty() {
             return vec![Action::Message(format!("Not found: {pat}"))];
         }
@@ -672,7 +912,10 @@ impl Vim {
             };
             return match got {
                 Motion::Pending => None,
-                Motion::Invalid => Some(vec![]),
+                Motion::Invalid => {
+                    self.failed = true;
+                    Some(self.warning.take().map(Action::Message).into_iter().collect())
+                }
                 Motion::To(mut end, mut reach) => {
                     // dw on the last word of a line stops at the line's end
                     if (m == "w" || m == "W") && reach == Reach::Exclusive && end.0 > r {
@@ -681,10 +924,18 @@ impl Vim {
                             reach = Reach::Inclusive;
                         }
                     }
+                    let (lo, mut hi) = if doc.cur <= end { (doc.cur, end) } else { (end, doc.cur) };
+                    if reach == Reach::Exclusive && hi.0 > lo.0 && hi.1 == 0 {
+                        // vim's rule for an exclusive motion that ends at the start of a line: it
+                        // ends with the line before instead, and takes whole lines when it starts
+                        // in the indent (`:h exclusive-linewise`)
+                        hi = (hi.0 - 1, line_len(doc, hi.0 - 1));
+                        reach = if lo.1 <= first_non_blank(doc, lo.0) { Reach::Lines } else { Reach::Inclusive };
+                    }
                     if UNSUPPORTED_OPS.contains(&op) {
                         return Some(vec![unsupported(op)]);
                     }
-                    Some(self.operate(doc, op, doc.cur, end, reach))
+                    Some(self.operate(doc, op, lo, hi, reach))
                 }
             };
         }
@@ -698,7 +949,7 @@ impl Vim {
             return Some(vec![]);
         }
 
-        if (matches!(k, "q" | "@" | "Z") || TAKES_ARG.contains(&k))
+        if (matches!(k, "q" | "@" | "m" | "Z") || TAKES_ARG.contains(&k))
             && rest.is_empty()
             && !(k == "q" && self.recording.is_some())
         {
@@ -718,12 +969,50 @@ impl Vim {
                 self.parsed = None;
             }
             "q" => {
-                if self.recording.is_some() {
-                    self.recording = None; // the end of the "recording"
-                } else if register_name(arg).is_some_and(|c| !"_-+*".contains(c)) {
-                    self.recording = Some(arg.to_string());
-                    out.push(Action::Message("Macros not supported".into()));
+                if let Some((name, mut keys)) = self.recording.take() {
+                    if keys.last().is_some_and(|k| k == "q") {
+                        keys.pop(); // the q that ended it
+                    }
+                    let name_lower = name.to_ascii_lowercase();
+                    if name.is_ascii_uppercase() {
+                        self.macros.entry(name_lower).or_default().extend(keys); // qA adds to a
+                    } else {
+                        self.macros.insert(name_lower, keys);
+                    }
+                } else if let Some(name) = letter(arg) {
+                    self.recording = Some((name, vec![]));
+                } else {
+                    out.push(unsupported(&format!("q{arg}")));
                 }
+            }
+            "@" => {
+                let name = if arg == "@" { self.last_macro } else { letter(arg).map(|c| c.to_ascii_lowercase()) };
+                match name {
+                    None if arg == "@" => out.push(Action::Message("No macro played yet".into())),
+                    None => out.push(unsupported(&format!("@{arg}"))),
+                    Some(name) => {
+                        self.last_macro = Some(name);
+                        let keys = self.macros.get(&name).map_or(&[][..], Vec::as_slice);
+                        if keys.len().saturating_mul(n) > MACRO_MAX {
+                            out.push(Action::Message("Too many keys to play".into()));
+                        } else if !keys.is_empty() {
+                            out.push(Action::Play(keys.iter().cycle().take(keys.len() * n).cloned().collect()));
+                        }
+                    }
+                }
+            }
+            "m" => match arg {
+                "'" | "`" => _ = doc.marks.insert('\'', doc.cur),
+                _ => match letter(arg).filter(char::is_ascii_lowercase) {
+                    Some(name) => _ = doc.marks.insert(name, doc.cur),
+                    None => out.push(unsupported(&format!("m{arg}"))),
+                },
+            },
+            "R" if !visual => {
+                self.mode = Mode::Replace;
+                doc.anchor = None;
+                doc.begin_group();
+                self.replaced = Some(Replaced { count: n, ..Replaced::default() });
             }
             "Z" => match arg {
                 "Z" => out.push(Action::SaveQuit),
@@ -853,7 +1142,13 @@ impl Vim {
                 doc.move_to((r, end), false);
             }
             ":" | "/" | "?" => self.cmdline = Some(k.to_string()),
-            "n" | "N" => out = self.search_next(doc, k == "N", n),
+            "n" | "N" => {
+                let from = doc.cur;
+                out = self.search_next(doc, k == "N", n);
+                if out.is_empty() {
+                    doc.marks.insert('\'', from);
+                }
+            }
             "g" if arg == "f" => out.push(Action::Follow),
             "enter" if crate::markdown::link_at(&doc.lines[r], c).is_some() => out.push(Action::Follow),
             "ctrl+o" => out.push(Action::Back),
@@ -880,8 +1175,14 @@ impl Vim {
                 motion_keys.extend(rest.iter().cloned());
                 match self.motion(doc, &motion_keys, n, page, false) {
                     Motion::Pending => return None,
-                    Motion::Invalid => {}
+                    Motion::Invalid => {
+                        self.failed = true;
+                        out.extend(self.warning.take().map(Action::Message));
+                    }
                     Motion::To(p, reach) => {
+                        if JUMPS.contains(&k) || k == "g" && matches!(arg, "g" | "*" | "#") {
+                            doc.marks.insert('\'', doc.cur); // `''` comes back here
+                        }
                         let keep_goal =
                             matches!(k, "j" | "k" | "down" | "up" | "ctrl+n" | "ctrl+p" | "ctrl+d" | "ctrl+u");
                         let p = if reach == Reach::Lines && !keep_goal { (p.0, first_non_blank(doc, p.0)) } else { p };
@@ -915,6 +1216,13 @@ impl Vim {
                 doc.insert(text);
             }
             self.leave_insert(doc);
+        } else if self.mode == Mode::Replace {
+            let text = change.text.clone().unwrap_or_default();
+            overwrite(doc, &text);
+            if let Some(rep) = self.replaced.as_mut() {
+                rep.typed = text;
+            }
+            out.extend(self.leave_replace(doc));
         }
         self.replaying = false;
         self.keys.clear();
@@ -994,6 +1302,7 @@ impl Vim {
                     let Some(i) = word_end_back(&f, f.index((r, c)), big) else { return Motion::Invalid };
                     to(at(&f, steps(|i| word_end_back(&f, i, big).unwrap_or(0), i, n - 1)), Reach::Inclusive)
                 }
+                Some(s @ ("*" | "#")) => self.star(doc, s == "#", false, n),
                 Some("_") => {
                     let t = (r + n - 1).min(last);
                     let line = &doc.lines[t];
@@ -1052,15 +1361,55 @@ impl Vim {
                     find_in_line(doc, kind, ch, n)
                 }
             },
-            "n" | "N" => {
-                let before = doc.cur;
-                let missed = !self.search_next(doc, k == "N", n).is_empty();
-                let p = doc.cur;
-                doc.cur = before;
-                if missed { Motion::Invalid } else { to(p, Reach::Exclusive) }
+            "n" | "N" => self.search_motion(doc, k == "N", n),
+            "*" | "#" => self.star(doc, k == "#", true, n),
+            "'" | "`" => {
+                let Some(name) = keys.get(1) else { return Motion::Pending };
+                let mark = if name == "'" || name == "`" { Some('\'') } else { letter(name) };
+                let Some(mark) = mark.filter(|&m| m == '\'' || m.is_ascii_lowercase()) else {
+                    self.warning = Some(format!("{k}{name} not supported"));
+                    return Motion::Invalid;
+                };
+                // (before any jump, `''` goes to the top, as in vim)
+                let Some(&p) = doc.marks.get(&mark).or((mark == '\'').then_some(&(0, 0))) else {
+                    self.warning = Some("Mark not set".into());
+                    return Motion::Invalid;
+                };
+                let p = mark_pos(doc, p);
+                if k == "'" { to((p.0, first_non_blank(doc, p.0)), Reach::Lines) } else { to(p, Reach::Exclusive) }
             }
             _ => Motion::Invalid,
         }
+    }
+
+    /// Where the search goes next, without going there.
+    fn search_motion(&mut self, doc: &mut Document, reverse: bool, n: usize) -> Motion {
+        let before = doc.cur;
+        let missed = self.search_next(doc, reverse, n);
+        let p = doc.cur;
+        doc.cur = before;
+        match missed.into_iter().next() {
+            Some(Action::Message(m)) => {
+                self.warning = Some(m);
+                Motion::Invalid
+            }
+            _ => Motion::To(p, Reach::Exclusive),
+        }
+    }
+
+    /// `*` `#` (`whole`: the whole word) and `g*` `g#`: search for the word under the cursor, as
+    /// the last search, so `n` goes on with it. From the word's start, so it finds the next one.
+    fn star(&mut self, doc: &mut Document, back: bool, whole: bool, n: usize) -> Motion {
+        let Some((pat, start, word)) = word_under(doc) else {
+            self.warning = Some("No word under the cursor".into());
+            return Motion::Invalid;
+        };
+        self.search = Some(Search { pat, back, whole: whole && word, typed: false });
+        let before = doc.cur;
+        doc.cur = start;
+        let got = self.search_motion(doc, false, n);
+        doc.cur = before;
+        got
     }
 
     /// Put yanked or deleted text in the register named for the command, or the unnamed one.
@@ -1541,6 +1890,7 @@ fn command(doc: &mut Document, cmd: &str) -> Vec<Action> {
         "view" => vec![Action::View(arg.into())],
         "noh" | "nohlsearch" => vec![],
         n if n.chars().all(|c| c.is_ascii_digit()) => {
+            doc.marks.insert('\'', doc.cur);
             let r = n.parse::<usize>().unwrap_or(1).clamp(1, doc.lines.len()) - 1;
             doc.move_to((r, first_non_blank(doc, r)), false);
             vec![]
@@ -1560,19 +1910,45 @@ mod tests {
     }
 
     fn keys(v: &mut Vim, d: &mut Document, ks: &str) -> Vec<Action> {
-        // space-separated tokens; a token like <ctrl+r> stands for a named key
+        // space-separated tokens; a token like <ctrl+r> stands for a named key. As in the app, a
+        // key goes into the macro being recorded, and a macro plays its keys in its place, as one
+        // undo step.
         let mut out = vec![];
         for k in ks.split(' ').filter(|k| !k.is_empty()) {
             let k = if k.len() > 2 && k.starts_with('<') { &k[1..k.len() - 1] } else { k };
-            if v.mode == Mode::Insert {
-                if k == "esc" {
-                    v.leave_insert(d);
-                } else {
-                    d.insert(k);
+            v.typed(k);
+            let mut queue = std::collections::VecDeque::from([k.to_string()]);
+            let mut played = false;
+            while let Some(k) = queue.pop_front() {
+                if played && !d.held {
+                    d.hold(true);
                 }
-                continue;
+                let got = if v.mode != Mode::Insert {
+                    v.key(d, &k, 20)
+                } else if k == "esc" {
+                    v.leave_insert(d);
+                    vec![]
+                } else {
+                    d.insert(&k);
+                    vec![]
+                };
+                for a in got {
+                    match a {
+                        Action::Play(keys) => keys.into_iter().rev().for_each(|k| queue.push_front(k)),
+                        a => out.push(a),
+                    }
+                }
+                if v.take_failed() && played {
+                    queue.clear();
+                }
+                played = true;
             }
-            out.extend(v.key(d, k, 20));
+            if d.held {
+                d.hold(false);
+                if !matches!(v.mode, Mode::Insert | Mode::Replace) {
+                    d.end_group();
+                }
+            }
         }
         out
     }
@@ -1818,11 +2194,11 @@ mod tests {
     fn huge_counts_are_instant_and_safe() {
         let many = ["9"; 23].join(" "); // past any machine integer
         for ks in [
-            "x", "X", "~", "s X esc", "r x", "h", "l", "w", "e", "b", "g e", "}", "{", "j", "n", "p", "J", "u", ".",
-            "d d", "> >", "y y",
+            "x", "X", "~", "s X esc", "r x", "R x esc", "h", "l", "w", "e", "b", "g e", "}", "{", "j", "n", "p", "J",
+            "u", ".", "d d", "> >", "y y",
         ] {
             let (mut v, mut d) = setup(&"abc def ghi\n\nfoo bar\n".repeat(50), (1, 0));
-            v.search = Some(("foo".into(), false));
+            v.search = Some(Search { pat: "foo".into(), back: false, whole: false, typed: true });
             v.register = ("ab".into(), false);
             let start = std::time::Instant::now();
             keys(&mut v, &mut d, &format!("{many} {ks}"));
@@ -1887,12 +2263,11 @@ mod tests {
             ("abc def", "\" ? x", "bc def", (0, 0)),
         ]);
         let (mut v, mut d) = setup("abc", (0, 0));
-        assert_eq!(keys(&mut v, &mut d, "q a"), [Action::Message("Macros not supported".into())]);
         assert_eq!(keys(&mut v, &mut d, "K"), [Action::Message("K not supported".into())]);
         assert_eq!(keys(&mut v, &mut d, "Z Z"), [Action::SaveQuit]);
         assert_eq!(keys(&mut v, &mut d, "Z Q"), [Action::Quit]);
-        for ks in ["g ? ? x", "R x"] {
-            // rot13 and replace mode aren't there: they do nothing, then x deletes
+        for ks in ["g ? ? x", "Q x"] {
+            // rot13 and ex mode aren't there: they do nothing, then x deletes
             let (mut v, mut d) = setup("abc def", (0, 0));
             assert!(matches!(keys(&mut v, &mut d, ks)[0], Action::Message(_)), "{ks}");
             assert_eq!(d.text(), "bc def", "{ks}");
@@ -2060,5 +2435,165 @@ mod tests {
             ("", "d i w", "", (0, 0)),
             ("a\n\nb", "j c i w X esc", "a\nX\nb", (1, 0)),
         ]);
+    }
+
+    #[test]
+    fn star_and_hash_search_for_the_word_under_the_cursor() {
+        check(&[
+            ("foo bar foo baz foo", "* x", "foo bar oo baz foo", (0, 8)),
+            ("foo bar foo baz foo", "2 * x", "foo bar foo baz oo", (0, 16)),
+            ("foo bar foo baz foo", "$ # x", "foo bar oo baz foo", (0, 8)),
+            ("foo bar foo baz foo", "* n x", "foo bar foo baz oo", (0, 16)),
+            ("foo bar foo baz foo", "# N x", "oo bar foo baz foo", (0, 0)),
+            ("foo foobar foo", "* x", "foo foobar oo", (0, 11)),
+            ("Foo bar foo", "* x", "Foo bar oo", (0, 8)),
+            ("x --> b --> b", "l l * x", "x --> b --> ", (0, 11)),
+            ("x --\ny --", "l l * x", "x --\ny -", (1, 2)),
+            ("   \nfoo", "* x", "  \nfoo", (0, 0)),
+            ("foo bar\nfoo", "d *", "foo", (0, 0)),
+            ("foo foobar foo", "g * x", "foo oobar foo", (0, 4)),
+            ("日本語 abc 日本語", "* x", "日本語 abc 本語", (0, 8)),
+            ("foo.bar foo", "l l l * x", "foo.ar foo", (0, 4)),
+            ("foo bar foo", "* * x", "oo bar foo", (0, 0)),
+            ("foo bar foo", "* # x", "oo bar foo", (0, 0)),
+            ("ab foo\nfoo", "w # x", "ab foo\noo", (1, 0)),
+            ("foo\nbar foo", "* ` ` x", "oo\nbar foo", (0, 0)),
+            ("foo x foo", "3 * x", "foo x oo", (0, 6)),
+            ("foo foo", "$ # # x", "foo oo", (0, 4)),
+            ("FOO foo", "* x", "FOO oo", (0, 4)),
+            ("FOO foo FOO", "* n x", "FOO foo OO", (0, 8)),
+            ("foo_bar foo", "* x", "oo_bar foo", (0, 0)),
+            ("foo bar foo", "$ d #", "o", (0, 0)),
+            ("foo bar", "w * x", "foo ar", (0, 4)),
+            ("foo\nbar", "j # x", "foo\nar", (1, 0)),
+            ("aaaa", "/ a a enter x", "aaa", (0, 2)),
+        ]);
+        let (mut v, mut d) = setup("   \nfoo", (0, 0));
+        assert_eq!(keys(&mut v, &mut d, "*"), [Action::Message("No word under the cursor".into())]);
+        let (mut v, mut d) = setup("foo bar foo", (0, 0));
+        keys(&mut v, &mut d, "* : 1 enter n"); // * is the last search
+        assert_eq!(d.cur, (0, 8));
+    }
+
+    #[test]
+    fn marks_jump_and_stay_with_their_lines() {
+        check(&[
+            ("a\nb\nc\nd", "m a G ' a x", "\nb\nc\nd", (0, 0)),
+            ("abc def\nxyz", "w m a j ` a x", "abc ef\nxyz", (0, 4)),
+            ("a\nb\nc\nd", "j m a G d ' a", "a", (0, 0)),
+            ("abc def\nxyz", "w m a j $ d ` a", "abc z", (0, 4)),
+            ("abc def\nxyz", "w m a 0 y ` a P", "abc abc def\nxyz", (0, 3)),
+            ("a\nb\nc", "j j m a g g O X esc ' a x", "X\na\nb\n", (3, 0)),
+            ("a\nb\nc", "j j m a g g d d ' a x", "b\n", (1, 0)),
+            ("a\nb\nc", "j m a d d ' a x", "a\n", (1, 0)),
+            ("a\nb\nc", "G ` ` x", "\nb\nc", (0, 0)),
+            ("a\nb\nc", "G ' ' ' ' x", "a\nb\n", (2, 0)),
+            ("a\nb\nc", "/ c enter ' ' x", "\nb\nc", (0, 0)),
+            ("a\nb\nc", "j m a k J ' a x", " b\nc", (0, 0)),
+            ("abc\ndef", "j m a k d ` a", "def", (0, 0)),
+            ("abc\ndef", "l j m a k d ` a", "aef", (0, 1)),
+            ("  abc\ndef", "j m a k $ d ` a", "  ab\ndef", (0, 3)),
+            ("abc def", "w m a 0 v ` a d", "ef", (0, 0)),
+            ("a\nb", "j ' ' x", "\nb", (0, 0)),
+            ("  a\nb", "l l m a j ' a x", "  \nb", (0, 1)),
+            ("a\nb\nc\nd", "j m a G V ' a d", "a", (0, 0)),
+            ("a\nb\nc", "G m a g g y ' a p", "a\na\nb\nc\nb\nc", (1, 0)),
+            ("abc\n  def", "j m a k d ' a", "", (0, 0)),
+            ("abc\ndef\nghi", "j j m a g g c ' a X esc", "X", (0, 0)),
+            ("Foo foo Foo", "/ F o o enter x", "Foo foo oo", (0, 8)),
+            ("abcdef", "l l l m a 0 x x ` a x", "cde", (0, 2)),
+            ("a\nb\nc", "j j m a k d d u ' a x", "a\nb\n", (2, 0)),
+            ("abc def", "w m a b ` a x", "abc ef", (0, 4)),
+            ("a\nb\nc", "m a j m b G ' a ' ' x", "a\nb\n", (2, 0)),
+            ("abc", "m a l l ` a x", "bc", (0, 0)),
+            ("abc", "m 1 x", "bc", (0, 0)),
+            ("abc", "' 1 x", "bc", (0, 0)),
+        ]);
+        let (mut v, mut d) = setup("a\nb\nc", (0, 0));
+        assert_eq!(keys(&mut v, &mut d, "' a"), [Action::Message("Mark not set".into())]);
+        assert_eq!(keys(&mut v, &mut d, "m A"), [Action::Message("mA not supported".into())]);
+        // a mark on a line that is no longer there (the text reloaded) goes to the last line
+        keys(&mut v, &mut d, "G m a");
+        d.set_text("one");
+        keys(&mut v, &mut d, "` a");
+        assert_eq!(d.cur, (0, 0));
+    }
+
+    #[test]
+    fn macros_record_and_play_keys_in_every_mode() {
+        check(&[
+            ("a1\na2\na3", "q a 0 x j q 2 @ a", "1\n2\n3", (2, 0)),
+            ("foo\nbar", "q a I - esc j q @ a", "-foo\n-bar", (1, 0)),
+            ("a\nb\nc\nd", "q a x j q @ a @ @", "\n\n\nd", (3, 0)),
+            ("a\nb\nc\nd\ne", "q a x j q 3 @ a", "\n\n\n\ne", (4, 0)),
+            ("a\nb\nc\nd", "q a q q a x j @ a q @ a", "\n\n\n", (3, 0)),
+            ("abcdef", "q a x q q A x q @ a", "ef", (0, 0)),
+            ("foo\nbar\nfoo", "q a / f o o enter x q @ a @ a", "oo\nbar\noo", (0, 0)),
+            ("a b c", "q a c w X esc w q @ a", "X X c", (0, 4)),
+            ("x", "q a i q esc q @ a", "qqx", (0, 0)),
+            ("abcd\nefgh", "q a R X Y esc j 0 q @ a", "XYcd\nXYgh", (1, 1)),
+            ("a\nb", "q a x j q 5 @ a", "\n", (1, 0)),
+            ("abc abc abc", "q a d w q @ a .", "", (0, 0)),
+            ("a\nb\nc", "q a j q u @ a x", "a\nb\n", (2, 0)),
+            ("a\nb\nc", "q a m b j q @ a ' b x", "a\n\nc", (1, 0)),
+            ("abc", "q a x q @ A", "c", (0, 0)),
+            ("abc def", "q a d w q @ a", "", (0, 0)),
+            ("abcd", "q a x q q b @ a @ a q @ b", "", (0, 0)),
+            ("ab", "@ @ x", "b", (0, 0)),
+            ("abc", "q 1 x", "bc", (0, 0)),
+        ]);
+        let (mut v, mut d) = setup("abc", (0, 0));
+        keys(&mut v, &mut d, "q a");
+        assert_eq!(recording(&v), Some('a'));
+        keys(&mut v, &mut d, "x q");
+        assert_eq!((recording(&v), d.text().as_str()), (None, "bc"));
+        assert_eq!(keys(&mut v, &mut d, "@ a @ @"), []);
+        assert_eq!(d.text(), "");
+        let (mut v, mut d) = setup("abc", (0, 0));
+        assert_eq!(keys(&mut v, &mut d, "@ @"), [Action::Message("No macro played yet".into())]);
+        // a count that makes too many keys is refused
+        keys(&mut v, &mut d, "q a x x q");
+        assert_eq!(keys(&mut v, &mut d, "5 0 0 0 1 @ a"), [Action::Message("Too many keys to play".into())]);
+        // what a macro does undoes as one step
+        let (mut v, mut d) = setup("a\nb\nc\nd\ne", (0, 0));
+        keys(&mut v, &mut d, "q a d d q 2 @ a u");
+        assert_eq!(d.text(), "b\nc\nd\ne");
+    }
+
+    #[test]
+    fn replace_mode_types_over_the_text() {
+        check(&[
+            ("abcdef", "R X Y esc", "XYcdef", (0, 1)),
+            ("abc", "l R X Y Z W esc", "aXYZW", (0, 4)),
+            ("abcdef", "R X Y backspace esc", "Xbcdef", (0, 0)),
+            ("abc", "l l R X Y backspace backspace backspace esc", "abc", (0, 0)),
+            ("abcdef", "2 R X Y esc", "XYXYef", (0, 3)),
+            ("abcdef", "R X esc l .", "XXcdef", (0, 1)),
+            ("abc\ndef", "R X enter Y esc", "X\nYc\ndef", (1, 0)),
+            ("abc", "R X enter backspace Y esc", "XYc", (0, 1)),
+            ("abcdef", "R X Y Z esc u", "abcdef", (0, 0)),
+            ("éàü", "R X esc", "Xàü", (0, 0)),
+            ("ab\ncd", "R X Y Z esc j .", "XYZ\ncXYZ", (1, 3)),
+            ("abcdefgh", "R X esc l 3 .", "XXXXefgh", (0, 3)),
+            ("abc", "$ R X Y esc", "abXY", (0, 3)),
+            ("a\tb", "R X Y Z esc", "XYZ", (0, 2)),
+            ("abc", "R esc", "abc", (0, 0)),
+            ("abc\ndef", "j R X Y backspace backspace backspace esc", "abc\ndef", (0, 2)),
+            ("abcdef\nxyz", "2 R X enter Y esc", "X\nYX\nYef\nxyz", (2, 0)),
+            ("abcdef\nxyz", "R X enter Y esc j 0 .", "X\nYcdef\nX\nYz", (3, 0)),
+            ("abc", "l R esc", "abc", (0, 0)),
+            ("abcd", "l l l R backspace X esc", "abXd", (0, 2)),
+        ]);
+        let (mut v, mut d) = setup("abcdef", (0, 0));
+        keys(&mut v, &mut d, "R X Y");
+        assert_eq!((v.mode, v.mode.label()), (Mode::Replace, "REPLACE"));
+        keys(&mut v, &mut d, "esc u");
+        assert_eq!((d.text().as_str(), d.cur), ("abcdef", (0, 0))); // the session undoes as one step
+        // pasted text is typed over the line too
+        let (mut v, mut d) = setup("abcdef", (0, 0));
+        keys(&mut v, &mut d, "R");
+        v.paste(&mut d, "XY\nZ");
+        keys(&mut v, &mut d, "esc");
+        assert_eq!((d.text().as_str(), d.cur), ("XY\nZdef", (1, 0)));
     }
 }

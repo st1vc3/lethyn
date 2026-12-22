@@ -155,8 +155,49 @@ impl App {
         }
     }
 
-    /// Returns false to quit.
+    /// A key or paste from the user. With vim, a key goes into the macro being recorded, and a
+    /// macro it plays (`@a`) runs here, its keys taking the same way as typed ones. Returns false
+    /// to quit.
     pub fn on_key(&mut self, ev: &Event) -> bool {
+        if let (Event::Key(k), Some(v)) = (ev, self.pane.vim.as_mut()) {
+            v.typed(k);
+        }
+        if !self.key(ev) {
+            return false;
+        }
+        if let Some(v) = self.pane.vim.as_mut() {
+            v.take_failed();
+        }
+        // A macro that plays one plays it in its place (vim's typeahead); one that never fails
+        // and plays itself stops after MACRO_MAX keys.
+        // The whole macro undoes as one step.
+        if self.macro_keys.is_empty() {
+            return true;
+        }
+        self.pane.doc.hold(true);
+        let mut played = 0;
+        while let Some(k) = self.macro_keys.pop_front() {
+            played += 1;
+            if played > vim::MACRO_MAX {
+                self.macro_keys.clear();
+                self.pane.flash("Macro stopped: too many keys");
+                break;
+            }
+            if !self.key(&Event::Key(k)) {
+                return false;
+            }
+            if self.pane.vim.as_mut().is_some_and(|v| v.take_failed()) {
+                self.macro_keys.clear(); // a key failed: the macro stops, as in vim
+            }
+        }
+        self.pane.doc.hold(false);
+        if !self.pane.vim.as_ref().is_some_and(|v| matches!(v.mode, vim::Mode::Insert | vim::Mode::Replace)) {
+            self.pane.doc.end_group();
+        }
+        true
+    }
+
+    fn key(&mut self, ev: &Event) -> bool {
         let key = match ev {
             Event::Key(k) => k.as_str(),
             _ => "",
@@ -306,6 +347,11 @@ impl App {
                 Some(view) => self.set_view(view),
                 None => self.pane.flash(&format!("No view “{name}”: {}", ViewMode::names())),
             },
+            vim::Action::Play(keys) => {
+                for k in keys.into_iter().rev() {
+                    self.macro_keys.push_front(k);
+                }
+            }
             vim::Action::Scroll(_) | vim::Action::Message(_) => {}
         }
         true
