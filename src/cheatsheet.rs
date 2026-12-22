@@ -55,6 +55,7 @@ const EDITING_VIM: Section = Section {
     title: "Insert mode",
     rows: &[
         ("[[", "link to a note"),
+        ("ctrl+f", "find in this note"),
         ("ctrl+z  ctrl+shift+z", "undo / redo"),
         ("ctrl+x  c  v", "cut / copy / paste"),
         ("tab  shift+tab", "indent / outdent"),
@@ -81,6 +82,7 @@ const EDITING: Section = Section {
     title: "Editing",
     rows: &[
         ("[[", "link to a note"),
+        ("ctrl+f", "find in this note"),
         ("ctrl+z  ctrl+shift+z", "undo / redo"),
         ("ctrl+x  c  v", "cut / copy / paste"),
         ("ctrl+a", "select all"),

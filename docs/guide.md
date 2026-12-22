@@ -4,9 +4,13 @@ How to use lethyn. The [README](../README.md) has the pictures.
 
 ## Keys
 
+The editor is in vim mode unless the settings say `editor: vim: false` (see Vim mode below). The
+keys here are those of the plain editor; with vim, the app's ctrl keys move to cmd.
+
 | Key | Action |
 |---|---|
 | `ctrl+p` / `ctrl+o` | quick switcher: open or create a note |
+| `ctrl+f` | find in this note (see Finding text) |
 | `[[` | link autocomplete (`enter`/`tab` accept, `esc` dismiss) |
 | `ctrl+enter`, `ctrl+click` | follow the link under the cursor (creates missing notes) |
 | `ctrl+alt+←/→`, `ctrl+-`, header `‹ ›` | back / forward |
@@ -79,6 +83,31 @@ and following one (`ctrl+enter`, `ctrl+click`, `gf`) puts that heading at the to
 them is a table of contents. Following a footnote jumps to where it is written out, and back.
 The demo vault has a `test.md` with every kind of Markdown to try all of this on.
 
+## Finding text
+
+`ctrl+f` opens the find bar in the status bar, below the text, so nothing covers what it finds.
+As you type, the cursor goes to the first match after where it was, every match on screen is
+marked and the one the cursor is on stands out, and the bar counts them: "3 of 12", or "No
+match". The search ignores case unless what you type has a capital, and goes on from the top
+after the last match (the count says "from the top").
+
+- `enter` closes the bar with the cursor on the match; `shift+enter` goes to the match before it
+  and closes.
+- `down` or `ctrl+f` goes on to the next match, `up` back to the one before, without closing.
+- `esc` closes the bar and puts the cursor back where the find began.
+- `ctrl+f` again starts with the last search, selected: type to replace it, or `enter` for its
+  next match.
+
+With vim, `/` and `?` work the same way as you type (the cursor goes there on `enter`), and the
+find bar's search is vim's last search: `n` and `N` go on with it, and `ctrl+f` starts with the
+last `/`, `?`, `*` or `#`. A search's matches stay marked, and the status bar says which of them
+the cursor is on, until you edit the text, press `esc` in normal mode, type `:noh` or open
+another note. Without vim, the marks go when the bar closes.
+
+In a long note the count stops at 1000 ("1000+"), so finding stays quick in a note of any size.
+The theme's `search_match` colours the matches, and `highlight` on `highlight_background` the
+current one.
+
 ## What animates
 
 - **Typing a `[[link]]`**: the edge grows out of the current note toward its target with a glow.
@@ -104,20 +133,21 @@ path ("Archive/Old idea") to move a note or folder. `d` moves a note or folder i
 
 ## Vim mode
 
-`editor: vim: true` in the settings turns the editor modal: normal, insert, replace, visual and
-visual-line modes, counts, operators with motions and text objects (`dw`, `ciw`, `da"`, `y$`,
-`3dd`, `gUiw`, `d/word`), `p` `P` `u` `ctrl+r`, `.` to repeat the last change, `%` to the matching
-bracket, registers (`"ayy` `"ap`, `"Ayy` appends, `"0` the last yank, `"_` discards), `/` `?` `n`
-`N` search, `*` `#` for the word under the cursor, `gf` to follow a link, `ctrl+o` `ctrl+i` back
-and forward, `ctrl+w h j k l` between panes, and `:w` `:q` `ZZ` `:e name` `:rename name`
-`:view [raw|live|split]` `:set fenc=utf-8` (saves the note as UTF-8, like `F4`). `@:` runs the
-last `:` command again, and `@@` after it too. In visual mode `p` replaces the selection, `r` every
-selected character, and `u` `U` `~` change case; `gv` selects the last selection again. There the
-cursor can also go just past the end of a line (`$`, `l`), so the selection takes the line break.
-After `$`, `j` and `k` keep to the ends of lines. Space and backspace go on to the next or previous
-line, and `gj` `gk` move by rows on the screen where a long line wraps. Yanks go to the system
-clipboard too. Searches ignore case unless what you type has a capital; `*` and `#` always ignore
-it. After `u` or `ctrl+r` the cursor is where vim puts it: at the start of what changed.
+The editor is modal, like vim, unless the settings say `editor: vim: false`: normal, insert,
+replace, visual and visual-line modes, counts, operators with motions and text objects (`dw`,
+`ciw`, `da"`, `y$`, `3dd`, `gUiw`, `d/word`), `p` `P` `u` `ctrl+r`, `.` to repeat the last change,
+`%` to the matching bracket, registers (`"ayy` `"ap`, `"Ayy` appends, `"0` the last yank, `"_`
+discards), `/` `?` `n` `N` search (shown as you type, see Finding text), `*` `#` for the word under
+the cursor, `gf` to follow a link, `ctrl+o` `ctrl+i` back and forward, `ctrl+w h j k l` between
+panes, and `:w` `:q` `ZZ` `:e name` `:rename name` `:view [raw|live|split]` `:set fenc=utf-8`
+(saves the note as UTF-8, like `F4`). `@:` runs the last `:` command again, and `@@` after it too.
+In visual mode `p` replaces the selection, `r` every selected character, and `u` `U` `~` change
+case; `gv` selects the last selection again. There the cursor can also go just past the end of a
+line (`$`, `l`), so the selection takes the line break. After `$`, `j` and `k` keep to the ends of
+lines. Space and backspace go on to the next or previous line, and `gj` `gk` move by rows on the
+screen where a long line wraps. Yanks go to the system clipboard too. Searches ignore case unless
+what you type has a capital; `*` and `#` always ignore it. After `u` or `ctrl+r` the cursor is
+where vim puts it: at the start of what changed.
 
 - **Marks**: `ma` (`a` to `z`) marks the cursor's place in the note, `'a` goes back to its line and
   `` `a `` to the very place; both work after an operator (`d'a`, `` y`a ``). A mark stays with its
@@ -146,7 +176,8 @@ the status bar shows the mode. Hold `esc` for the full list.
 With vim on, every ctrl key is vim's (`ctrl+o`, `ctrl+r`, `ctrl+d`, `ctrl+e`, `ctrl+w`...), so the
 app's own shortcuts move to cmd, like a Mac app: `cmd+p` open, `cmd+g` graph, `cmd+e` files,
 `cmd+s` save, `cmd+[` / `cmd+]` back / forward, `cmd+shift+n` new note (kitty keeps `cmd+n`),
-`cmd+/` keys. The function keys and `ctrl+q` stay as they are.
+`cmd+/` keys. The function keys, `ctrl+q` and `ctrl+f` (find; lethyn has no vim page down) stay
+as they are.
 
 ## Settings
 
@@ -162,7 +193,7 @@ colors:
 editor:
   max_width: 92            # text column, in cells
   autosave: 1.5            # seconds
-  vim: false               # modal editing (see Vim mode)
+  vim: true                # vim's modal editing (see Vim mode); false: a plain editor
   view: raw                # raw, live (renders as you type) or split (side by side); see Views
 graph:
   labels: true

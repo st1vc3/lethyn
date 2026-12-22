@@ -118,6 +118,9 @@ const KEYS: &[&str] = &[
     "j",
     "k",
     "l",
+    "ctrl+f",
+    "shift+enter",
+    "N",
 ];
 
 fn run(seed: u32, vim: bool, events: usize) {
@@ -284,7 +287,7 @@ fn print_long_line_costs() {
             let d = tempfile::tempdir().unwrap();
             std::fs::write(d.path().join("Long.md"), text).unwrap();
             std::fs::write(d.path().join("Link.md"), "# Link\n").unwrap();
-            let cfg = Config { view, ..Config::default() };
+            let cfg = Config { vim: false, view, ..Config::default() };
             let mut app = App::new(Vault::new(d.path()), Some("Long"), None, cfg);
             app.layout(120, 40);
             for k in keys {

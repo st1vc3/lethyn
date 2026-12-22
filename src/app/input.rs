@@ -56,11 +56,13 @@ enum Command {
     Follow,
     View,
     Utf8,
+    Find,
 }
 
 /// The app shortcut for `key`. With vim on they use cmd, like a Mac app, and every ctrl key
-/// belongs to vim (ctrl+o jumps back, ctrl+e scrolls, ctrl+w switches panes...). kitty keeps
-/// cmd+n, cmd+w, cmd+t, cmd+q and cmd+enter for itself, so new note is cmd+shift+n.
+/// belongs to vim (ctrl+o jumps back, ctrl+e scrolls, ctrl+w switches panes...), but ctrl+f,
+/// which finds in the note either way (lethyn has no vim page down). kitty keeps cmd+n, cmd+w,
+/// cmd+t, cmd+q and cmd+enter for itself, so new note is cmd+shift+n.
 fn command(key: &str, vim: bool) -> Option<Command> {
     use Command::*;
     let both = match key {
@@ -71,6 +73,7 @@ fn command(key: &str, vim: bool) -> Option<Command> {
         "f5" => Some(Picture),
         "f6" => Some(Record),
         "f12" | "alt+enter" => Some(Follow),
+        "ctrl+f" => Some(Find),
         _ => None,
     };
     both.or(if vim {
@@ -222,6 +225,10 @@ impl App {
             }
             return true;
         }
+        if self.pane.find.is_some() {
+            self.pane.find_key(ev);
+            return true;
+        }
         if self.pane.switcher.is_some() {
             match self.pane.switcher_key(&self.vault, ev) {
                 Some(Choice::Open(nid)) => self.open(&nid, true),
@@ -283,6 +290,11 @@ impl App {
             }
             Some(Command::Utf8) => {
                 self.ask_utf8("");
+                return true;
+            }
+            Some(Command::Find) => {
+                self.set_focus(Focus::Editor);
+                self.pane.open_find(&self.vault);
                 return true;
             }
             Some(Command::Back) => {
@@ -496,6 +508,9 @@ impl App {
                 self.sheet = Sheet::Closed; // a click closes the sheet, and does nothing else
             }
             return;
+        }
+        if m.press && !m.motion && m.wheel == 0 {
+            self.pane.close_find(); // a click leaves the cursor where the find took it
         }
         if m.press && !m.motion && (m.button == 8 || m.button == 9) {
             // mouse back / forward buttons

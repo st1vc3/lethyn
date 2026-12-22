@@ -176,6 +176,17 @@ impl Surface {
         }
     }
 
+    /// Change the colours of existing cells (e.g. the match a search is on).
+    pub fn restyle(&mut self, x: i32, y: i32, width: i32, fg: Rgb, bg: Rgb) {
+        if !(0..self.h).contains(&y) {
+            return;
+        }
+        let row = &mut self.rows[y as usize];
+        for i in x.max(0)..(x + width).min(self.w) {
+            (row[i as usize].1.fg, row[i as usize].1.bg) = (Some(fg), Some(bg));
+        }
+    }
+
     /// Change the background of existing cells (e.g. selection).
     pub fn restyle_bg(&mut self, x: i32, y: i32, width: i32, bg: Option<Rgb>) {
         if !(0..self.h).contains(&y) {

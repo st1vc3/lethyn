@@ -7,6 +7,7 @@ mod config;
 mod editor;
 mod export;
 mod files;
+mod find;
 mod graph;
 mod kitty;
 mod line_ends;

@@ -34,21 +34,32 @@ lethyn                      # a generated demo vault to try it on
 
 ## Use
 
-Write as in any editor; type `[[` to link to another note. These keys get you around:
+The editor works like vim: `i` to write, `esc` back to normal mode, and the keys you know from
+vim. Type `[[` to link to another note. These keys get you around:
 
-| Key | |
-|---|---|
-| `ctrl+p` | open or create a note |
-| `ctrl+enter` | follow the link under the cursor |
-| `F3` | the view: raw, live preview, or side by side |
-| `ctrl+g` / `ctrl+e` | the graph / the file browser (`esc` back) |
-| `ctrl+q` | quit (notes save as you type) |
+| Key | | Without vim |
+|---|---|---|
+| `cmd+p` | open or create a note | `ctrl+p` |
+| `ctrl+f` | find in this note (`/` too, with vim) | `ctrl+f` |
+| `gf` | follow the link under the cursor | `ctrl+enter` |
+| `F3` | the view: raw, live preview, or side by side | `F3` |
+| `cmd+g` / `cmd+e` | the graph / the file browser (`esc` back) | `ctrl+g` / `ctrl+e` |
+| `ctrl+q` | quit (notes save as you type) | `ctrl+q` |
+
+**Vim mode is on by default now.** For the plain editor (as before), put this in
+`~/.config/lethyn/lethyn.yml`:
+
+```yaml
+editor:
+  vim: false
+```
 
 **Hold `esc` to see every key**, and let go to close it (`F1` keeps it open):
 
 ![The cheatsheet, over the app](docs/media/cheatsheet.png)
 
-The [guide](docs/guide.md) has the rest: views, the graph, notes and folders, vim mode, settings.
+The [guide](docs/guide.md) has the rest: views, finding text, the graph, notes and folders, vim
+mode, settings.
 
 ## In pictures
 
@@ -70,7 +81,7 @@ The graph growing again, like Obsidian's time-lapse (`a` in the graph; `F6` reco
 
 ## More
 
-- [Guide](docs/guide.md): every key, the views, the graph, vim mode, settings
+- [Guide](docs/guide.md): every key, the views, finding text, the graph, vim mode, settings
 - [Development](docs/development.md): how it works, tests, releases
 - [Benchmark](benchmark.md): the Rust and Python versions side by side
 - [Navigation review](navigation.md): how getting around was designed and tested

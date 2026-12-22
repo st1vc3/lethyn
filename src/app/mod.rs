@@ -598,7 +598,11 @@ impl App {
     pub fn toggle_recording(&mut self) {
         let Some(rec) = self.recorder.take() else {
             if !self.left_on {
-                self.pane.flash("The graph is folded away: ctrl+g shows it, then F6 records it");
+                self.pane.flash(if self.pane.vim.is_some() {
+                    "The graph is folded away: cmd+g shows it, then F6 records it"
+                } else {
+                    "The graph is folded away: ctrl+g shows it, then F6 records it"
+                });
                 return;
             }
             let c = &self.config;
@@ -825,13 +829,18 @@ mod tests {
     use super::*;
     use crate::kitty::{Event, Mouse};
 
+    /// The settings of a test of the plain editor (vim mode is the default).
+    fn plain() -> Config {
+        Config { vim: false, ..Config::default() }
+    }
+
     fn make_app(dir: &Path, files: &[(&str, &str)]) -> App {
         for (name, text) in files {
             let p = dir.join(format!("{name}.md"));
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, text).unwrap();
         }
-        let mut app = App::new(Vault::new(dir), Some("Home"), None, Config::default());
+        let mut app = App::new(Vault::new(dir), Some("Home"), None, plain());
         app.layout(140, 40);
         app
     }
@@ -1184,6 +1193,39 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_f_finds_in_both_modes_and_in_macros() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("Home.md"), "a foo\nb foo\nc foo").unwrap();
+        let keys = |app: &mut App, ks: &str| ks.split(' ').for_each(|k| _ = app.on_key(&Event::Key(k.into())));
+        let mut app = App::new(Vault::new(d.path()), Some("Home"), None, Config { vim: true, ..Config::default() });
+        app.layout(140, 40);
+        // from the graph too; ctrl+t is not taken
+        keys(&mut app, "super+g ctrl+f f o o enter");
+        assert_eq!((app.focus, app.pane.doc.cur), (Focus::Editor, (0, 2)));
+        keys(&mut app, "n");
+        assert_eq!(app.pane.doc.cur, (1, 2));
+        keys(&mut app, "g g q a ctrl+f f o o enter x q @ a");
+        assert_eq!(app.pane.doc.text(), "a oo\nb oo\nc foo");
+        keys(&mut app, "q b ctrl+f f o o enter x q");
+        assert_eq!(app.pane.doc.text(), "a oo\nb oo\nc oo");
+        keys(&mut app, "g g @ b"); // nothing found: the macro stops there
+        assert_eq!((app.pane.doc.text().as_str(), app.pane.message.as_str()), ("a oo\nb oo\nc oo", "Not found: foo"));
+        keys(&mut app, ": 3 enter ctrl+t");
+        assert_eq!((app.pane.doc.cur.0, app.pane.find.is_none()), (2, true));
+
+        let mut app = App::new(Vault::new(d.path()), Some("Home"), None, plain());
+        app.layout(140, 40);
+        keys(&mut app, "ctrl+home ctrl+f o o enter");
+        assert_eq!(app.pane.doc.cur, (0, 3));
+        keys(&mut app, "ctrl+f enter"); // the last search again
+        assert_eq!(app.pane.doc.cur, (1, 3));
+        keys(&mut app, "ctrl+f o");
+        assert!(app.pane.find.is_some());
+        app.on_mouse(mouse(0, true, false), 130, 3, 0, 0); // a click closes the bar
+        assert!(app.pane.find.is_none());
+    }
+
+    #[test]
     fn with_vim_the_app_keys_are_on_cmd_and_ctrl_is_vims() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("Home.md"), "one\ntwo\nthree").unwrap();
@@ -1373,7 +1415,7 @@ mod tests {
         std::fs::create_dir(d.path().join("v")).unwrap();
         std::fs::write(d.path().join("v/Home.md"), "[[Other]]").unwrap();
         let out = d.path().join("out");
-        let mut app = App::new(Vault::new(&d.path().join("v")), Some("Home"), Some(&out), Config::default());
+        let mut app = App::new(Vault::new(&d.path().join("v")), Some("Home"), Some(&out), plain());
         app.layout(120, 40);
         app.graph.resize(300, 200, 1.0);
         key(&mut app, "f5");
@@ -1409,7 +1451,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20)); // some file systems keep coarse times
         std::fs::write(d.path().join("v/A.md"), "[[Home]]").unwrap();
         let out = d.path().join("out");
-        let mut app = App::new(Vault::new(&d.path().join("v")), Some("Home"), Some(&out), Config::default());
+        let mut app = App::new(Vault::new(&d.path().join("v")), Some("Home"), Some(&out), plain());
         app.layout(120, 40);
         app.graph.resize(300, 200, 1.0);
         while app.graph.sim.active() {
@@ -1459,7 +1501,7 @@ mod tests {
             std::fs::write(d.path().join(format!("{name}.md")), "").unwrap();
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let mut app = App::new(Vault::new(d.path()), Some("A"), None, Config::default());
+        let mut app = App::new(Vault::new(d.path()), Some("A"), None, plain());
         app.layout(120, 40);
         assert_eq!(app.vault.oldest_first(), ["B", "C", "A"]);
         keys(&mut app, &["ctrl+g", "a"]); // Obsidian's "animate"
@@ -1507,7 +1549,7 @@ mod tests {
             gif_fps: 10,
             gif_max_width: 100,
             gif_max_seconds: 5.0,
-            ..Config::default()
+            ..plain()
         };
         let mut app = App::new(Vault::new(d.path()), Some("a"), None, cfg);
         app.layout(200, 40);
@@ -1534,7 +1576,7 @@ mod tests {
         app.pane.message.clear();
         app.open("Home", true);
         assert_eq!(app.pane.message, "");
-        let app = App::new(Vault::new(d.path()), Some("Old"), None, Config::default());
+        let app = App::new(Vault::new(d.path()), Some("Old"), None, plain());
         assert_eq!(app.pane.message, "Opened as Windows-1252 · F4 saves it as UTF-8"); // in place of the startup hint
     }
 

@@ -27,7 +27,10 @@ fn ctx() -> Ctx {
     std::fs::write(vault.join("Other.md"), "# Other\n\nBack to [[Home]].\n").unwrap();
     std::fs::write(vault.join("Notes/Idea.md"), "# Idea\n").unwrap();
     let (config, out) = (dir.path().join("config"), dir.path().join("out"));
-    std::fs::create_dir_all(&config).unwrap();
+    // Vim mode is the default: a test of the plain editor says so (tests that write their own
+    // settings file say it there too).
+    std::fs::create_dir_all(config.join("lethyn")).unwrap();
+    std::fs::write(config.join("lethyn/lethyn.yml"), "editor: {vim: false}\n").unwrap();
     Ctx { vault, config, out, _dir: dir }
 }
 
@@ -187,7 +190,7 @@ fn live_preview_renders_markdown_off_the_cursor_line() {
     std::fs::write(&home, "# Home\n\nSee [[Other|the other]] and **bold**.\n  - [ ] task\n> quote\n\nlast").unwrap();
     let settings = c.config.join("lethyn/lethyn.yml");
     std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
-    std::fs::write(&settings, "editor: {view: live}\n").unwrap();
+    std::fs::write(&settings, "editor: {view: live, vim: false}\n").unwrap();
     let mut k = c.run();
     // The note opens below its title: that line shows its source, the others are rendered.
     k.wait_text("See [[Other|the other]] and **bold**.", 5.0);
@@ -255,7 +258,7 @@ fn side_by_side_shows_raw_and_rendered() {
     std::fs::write(&home, "# Home\n\nSee [[Other|the other]] and **bold**.\n- [ ] task\n").unwrap();
     let settings = c.config.join("lethyn/lethyn.yml");
     std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
-    std::fs::write(&settings, "editor: {view: split}\n").unwrap();
+    std::fs::write(&settings, "editor: {view: split, vim: false}\n").unwrap();
     let mut k = c.run();
 
     // 120 columns: raw on the left, rendered on the right, and no room for the graph.
@@ -551,7 +554,7 @@ fn export_picture_and_gif() {
     // busy CI machine draws full-size ones (and encodes them) slowly.
     let settings = c.config.join("lethyn/lethyn.yml");
     std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
-    std::fs::write(&settings, "export: {gif_fps: 10, gif_max_width: 200}\n").unwrap();
+    std::fs::write(&settings, "editor: {vim: false}\nexport: {gif_fps: 10, gif_max_width: 200}\n").unwrap();
     let mut k = c.run_with(Options { args: vec!["--scale".into(), "0.25".into()], ..Options::default() });
     k.key(&["f5"]);
     k.wait_for("the PNG", 3.0, |_| !c.files_in_out("png").is_empty());
@@ -617,7 +620,11 @@ fn transparent_setting_from_the_config_file() {
     let c = ctx();
     let settings = c.config.join("lethyn/lethyn.yml");
     std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
-    std::fs::write(&settings, "transparent: true\ncolors:\n  status_bar: none\n  accent: \"#ff8800\"\n").unwrap();
+    std::fs::write(
+        &settings,
+        "editor: {vim: false}\ntransparent: true\ncolors:\n  status_bar: none\n  accent: \"#ff8800\"\n",
+    )
+    .unwrap();
     let mut k = c.run();
     k.settle(0.6);
     let img = k.image();
@@ -760,7 +767,7 @@ fn live_preview_keeps_a_wide_table_on_its_grid_and_renders_nested_markdown() {
     std::fs::write(c.vault.join("Home.md"), note).unwrap();
     let settings = c.config.join("lethyn/lethyn.yml");
     std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
-    std::fs::write(&settings, "editor: {view: live}\n").unwrap();
+    std::fs::write(&settings, "editor: {view: live, vim: false}\n").unwrap();
     let mut k = c.run_with(Options { cols: 90, rows: 24, ..Options::default() });
     k.key(&["ctrl+g"]); // with the graph focused every line is rendered
     k.wait_text("GRAPH", 5.0);
@@ -851,7 +858,7 @@ fn a_long_message_keeps_the_note_name_readable() {
     let c = ctx();
     let settings = c.config.join("lethyn/lethyn.yml");
     std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
-    std::fs::write(&settings, "editor: {autosave: 60}\n").unwrap();
+    std::fs::write(&settings, "editor: {autosave: 60, vim: false}\n").unwrap();
     let mut k = c.run();
     k.wait_text("See [[Other]].", 5.0);
     k.key(&["ctrl+end"]);
@@ -936,7 +943,7 @@ fn bidi_and_other_format_characters_show_as_a_replacement_glyph() {
 fn a_byte_order_mark_is_invisible_and_kept_on_save() {
     let c = ctx();
     let home = with_home(&c, "\u{feff}# Home\n\nbody [[Other]]\n");
-    with_settings(&c, "editor: {view: live}\n");
+    with_settings(&c, "editor: {view: live, vim: false}\n");
     let mut k = c.run();
     k.wait_text("body [[Other]]", 5.0); // the cursor starts below the title, so its line is raw
     let (x, y) = find_right(&k, "Home");
@@ -1315,4 +1322,102 @@ fn vim_space_and_backspace_go_on_to_other_lines_and_gj_moves_by_screen_rows() {
     assert!(text.ends_with("\nnext\n"), "{text}");
     k.type_text("0wviwiwd"); // iw again on a selection: on over the white space after the word
     vim_save(&mut k, &home, &text.replacen("word word ", "word ", 1));
+}
+
+/// The background of the cell where `text` starts in the editor (and the cell's row).
+fn bg_at(k: &FakeKitty, text: &str) -> Option<[u8; 3]> {
+    let (x, y) = find_right(k, text);
+    k.cell(x as u16, y as u16).1
+}
+
+const MATCH: Option<[u8; 3]> = Some([92, 76, 34]);
+const CURRENT: Option<[u8; 3]> = Some([220, 190, 90]);
+
+#[test]
+fn vim_mode_is_the_default() {
+    let c = ctx();
+    std::fs::remove_file(c.config.join("lethyn/lethyn.yml")).unwrap();
+    let mut k = c.run();
+    k.wait_text("NORMAL", 5.0);
+    k.wait_text("cmd+p opens notes", 3.0);
+}
+
+#[test]
+fn ctrl_f_finds_in_the_note_without_vim() {
+    let c = ctx();
+    with_home(&c, "# Home\n\nfoo one\nbar Foo two\nlast foo\n");
+    let mut k = c.run();
+    k.wait_text("foo one", 5.0); // the cursor at the end of "foo one"
+    k.key(&["ctrl+f"]);
+    k.wait_for("the find bar", 3.0, |k| k.status().contains(" FIND "));
+    k.type_text("foo");
+    // the cursor goes to the next match as it is typed, case ignored; every match shows
+    k.wait_for("the count", 3.0, |k| k.status().contains("2 of 3"));
+    assert_eq!(bg_at(&k, "Foo two"), CURRENT);
+    assert_eq!(bg_at(&k, "foo one"), MATCH);
+    k.key(&["down"]);
+    k.wait_for("the next match", 3.0, |k| k.status().contains("3 of 3"));
+    k.key(&["ctrl+f"]);
+    k.wait_for("round to the top", 3.0, |k| k.status().contains("1 of 3 · from the top"));
+    k.key(&["up"]);
+    k.wait_for("back round", 3.0, |k| k.status().contains("3 of 3 · from the bottom"));
+    k.key(&["enter"]); // the bar closes on that match, and its matches go
+    k.wait_for("the cursor on it", 3.0, |k| k.status().contains("Ln 5, Col 6") && !k.status().contains("FIND"));
+    assert_eq!(bg_at(&k, "foo one"), Some([30, 30, 30]));
+    // again: the last search, selected (typing replaces it); enter goes to the next match
+    k.key(&["ctrl+f"]);
+    k.wait_for("the last search", 3.0, |k| k.status().contains(" FIND  foo") && k.status().contains("1 of 3"));
+    let status = k.status();
+    let x = status[..status.find(" FIND  foo").unwrap()].chars().count() + 7;
+    assert_eq!(k.cell(x as u16, k.lines().len() as u16 - 1).1, Some([60, 50, 98])); // selected
+    k.key(&["enter"]);
+    k.wait_for("the first match", 3.0, |k| k.status().contains("Ln 3, Col 1"));
+    // nothing found: the cursor stays; esc closes the bar where the find began
+    k.key(&["ctrl+f"]);
+    k.type_text("two");
+    k.wait_for("two", 3.0, |k| k.status().contains("1 of 1"));
+    k.type_text("x");
+    k.wait_for("no match", 3.0, |k| k.status().contains("No match"));
+    k.key(&["backspace", "esc"]);
+    k.wait_for("the cursor back", 3.0, |k| k.status().contains("Ln 3, Col 1") && !k.status().contains("FIND"));
+}
+
+#[test]
+fn vim_searches_show_their_matches_and_share_the_last_search() {
+    let c = ctx();
+    let (mut k, _) = vim_on(&c, "# Home\n\nfoo one\nbar Foo two\nlast foo\n");
+    k.key(&["ctrl+f"]); // ctrl+f is the find bar with vim too
+    k.wait_for("the find bar", 3.0, |k| k.status().contains(" FIND "));
+    k.type_text("foo");
+    k.key(&["enter"]);
+    // as after `/foo`: the matches stay lit, and the status says where the cursor is in them
+    k.wait_for("the search count", 3.0, |k| k.status().contains("/foo 2 of 3") && k.status().contains("Ln 4, Col 5"));
+    assert_eq!(bg_at(&k, "Foo two"), CURRENT);
+    assert_eq!(bg_at(&k, "foo one"), MATCH);
+    k.type_text("n");
+    k.wait_for("n", 3.0, |k| k.status().contains("/foo 3 of 3"));
+    k.type_text("n");
+    k.wait_for("n round", 3.0, |k| k.status().contains("/foo 1 of 3 · from the top"));
+    k.type_text("N");
+    k.wait_for("N round", 3.0, |k| k.status().contains("/foo 3 of 3 · from the bottom"));
+    k.key(&["esc"]); // Esc in normal mode puts the matches out
+    k.wait_for("no matches lit", 3.0, |k| !k.status().contains("/foo"));
+    assert_eq!(bg_at(&k, "foo one"), Some([30, 30, 30]));
+    // `/` shows where it would go as it is typed, and the count; Esc stays put
+    k.type_text("/two");
+    k.wait_for("the search typed", 3.0, |k| k.status().contains("/two") && k.status().contains("1 of 1"));
+    assert_eq!(bg_at(&k, "two"), CURRENT);
+    k.key(&["esc"]);
+    k.wait_for("the search dropped", 3.0, |k| !k.status().contains("two"));
+    k.type_text("iQ"); // the cursor is where it was
+    k.wait_text("last Qfoo", 3.0);
+    k.key(&["esc"]);
+    k.type_text("?bar");
+    k.key(&["enter"]);
+    k.wait_for("the search", 3.0, |k| k.status().contains("Ln 4, Col 1") && k.status().contains("?bar 1 of 1"));
+    // the find bar starts with vim's last search
+    k.key(&["ctrl+f"]);
+    k.wait_for("the last search", 3.0, |k| k.status().contains(" FIND  bar"));
+    k.key(&["esc"]);
+    k.wait_for("closed", 3.0, |k| !k.status().contains("FIND") && k.status().contains("Ln 4, Col 1"));
 }

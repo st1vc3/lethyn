@@ -19,6 +19,7 @@ use crate::vault::Vault;
 use crate::vim::{self, Mode, Vim};
 
 mod draw;
+mod find_bar;
 mod popups;
 
 use draw::styles;
@@ -117,6 +118,14 @@ pub struct EditorPane {
     pub clipboard: String,
     /// vim's marks of the notes opened before, for when they open again
     marks: HashMap<String, HashMap<char, Pos>>,
+    /// the find bar (ctrl+f), while it is open
+    pub find: Option<find_bar::Find>,
+    /// the find bar's last search, without vim (with vim, it is vim's)
+    last_find: String,
+    /// a search being typed after vim's `/` or `?`
+    typing: Option<find_bar::Typing>,
+    /// the matches of the last query looked for: (query, (document id, version), matches)
+    found: RefCell<Option<find_bar::Found>>,
 }
 
 static LIST_ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*([-*+]|\d+[.)])\s").unwrap());
@@ -166,6 +175,10 @@ impl EditorPane {
             last_click: NO_CLICK,
             clipboard: String::new(),
             marks: HashMap::new(),
+            find: None,
+            last_find: String::new(),
+            typing: None,
+            found: RefCell::new(None),
         }
     }
 
@@ -180,6 +193,7 @@ impl EditorPane {
         self.saved_text = text.into();
         (self.top, self.follow) = ((0, 0), true);
         (self.completion, self.dismissed) = (None, None);
+        (self.find, self.typing) = (None, None);
         if text.starts_with("# ") {
             // land below the title, like a fresh Obsidian tab
             self.doc.move_to((2.min(self.doc.lines.len() - 1), 0), false);
@@ -218,6 +232,7 @@ impl EditorPane {
     /// blinking underline when typing over text (vim's replace mode).
     pub fn cursor_shape(&self) -> u8 {
         match self.vim.as_ref() {
+            _ if self.find.is_some() => 5,
             Some(v) if v.cmdline.is_some() => 5,
             Some(v) if v.mode == Mode::Replace => 3,
             Some(v) if v.mode != Mode::Insert => 2,
@@ -489,17 +504,22 @@ impl EditorPane {
     }
 
     fn cursor_vrow(&self) -> (usize, usize) {
-        let (r, c) = self.doc.cur;
+        self.vrow_of(self.doc.cur)
+    }
+
+    /// The wrapped row a place in the text is on: (line, row in it).
+    fn vrow_of(&self, (r, c): Pos) -> (usize, usize) {
         let view = self.view(r);
         let c = view.to_text(c);
         let (starts, _) = wrap_until(&view.text, self.text_w(), &|s| s.last().is_some_and(|&l| l > c));
         (r, row_of(&starts, c))
     }
 
-    fn scroll_to_cursor(&mut self) {
+    /// Scroll to keep `p` in view, `SCROLLOFF` rows from the edges.
+    fn scroll_to(&mut self, p: Pos) {
         let h = self.text_rows();
         let margin = SCROLLOFF.min((h - 1) / 2);
-        let cur = self.cursor_vrow();
+        let cur = self.vrow_of(p);
         self.top = self.top.min(self.advance(cur, -(margin as isize)));
         self.top = self.top.max(self.advance(cur, -((h - 1 - margin) as isize)));
         self.clamp_top();
@@ -760,6 +780,7 @@ impl EditorPane {
         if inserting {
             self.update_completion(vault);
         }
+        self.after_vim_key(key);
         out
     }
 
@@ -1645,5 +1666,143 @@ mod tests {
         let s = draw(&mut p, &v);
         assert!(s.row_text(19).contains("Col 6"));
         assert_eq!(p.cursor_xy, Some((p.text_x() + 8, 2)));
+    }
+
+    fn find_keys(p: &mut EditorPane, v: &Vault, ks: &[&str]) {
+        for k in ks {
+            p.find_key(&key(k));
+            draw(p, v);
+        }
+    }
+
+    #[test]
+    fn find_bar_keys() {
+        let (_d, v) = vault();
+        let mut p = pane(&v, "foo one\nbar Foo\nlast foo", (1, 0));
+        p.open_find(&v);
+        assert!(draw(&mut p, &v).row_text(19).contains(" FIND "));
+        find_keys(&mut p, &v, &["f", "o", "o"]);
+        assert_eq!(p.doc.cur, (1, 4)); // the next match from where the find began
+        find_keys(&mut p, &v, &["down", "down"]);
+        let s = draw(&mut p, &v);
+        assert_eq!(p.doc.cur, (0, 0));
+        assert!(s.row_text(19).contains("1 of 3 · from the top"), "{}", s.row_text(19));
+        find_keys(&mut p, &v, &["up"]);
+        assert!(draw(&mut p, &v).row_text(19).contains("3 of 3 · from the bottom"));
+        find_keys(&mut p, &v, &["shift+enter"]); // the one before, and close
+        assert_eq!((p.doc.cur, p.find.is_none()), ((1, 4), true));
+        // again, with the last search selected: typing replaces it, backspace clears it
+        p.open_find(&v);
+        assert_eq!((p.find.as_ref().unwrap().query.as_str(), p.doc.cur), ("foo", (2, 5)));
+        find_keys(&mut p, &v, &["b"]);
+        assert_eq!((p.find.as_ref().unwrap().query.as_str(), p.doc.cur), ("b", (1, 0)));
+        find_keys(&mut p, &v, &["esc"]); // back where it began
+        assert_eq!((p.doc.cur, p.find.is_none()), ((1, 4), true));
+        p.open_find(&v);
+        find_keys(&mut p, &v, &["backspace"]);
+        assert_eq!(p.find.as_ref().unwrap().query, "");
+        find_keys(&mut p, &v, &["ctrl+f"]); // empty: the last search again
+        assert_eq!(p.find.as_ref().unwrap().query, "foo");
+        find_keys(&mut p, &v, &["z", "enter"]); // nothing found: the cursor stays
+        assert_eq!((p.doc.cur, p.message.as_str()), ((1, 4), "Not found: z"));
+        // a selection comes back with esc
+        p.doc.move_to((0, 0), false);
+        p.doc.move_to((0, 3), true);
+        p.open_find(&v);
+        find_keys(&mut p, &v, &["o", "n", "e", "esc"]);
+        assert_eq!(p.doc.selection(), Some(((0, 0), (0, 3))));
+        // a paste takes the place of the last search, its first line
+        p.open_find(&v);
+        p.find_key(&Event::Paste("bar\r\nmore".into()));
+        assert_eq!((p.find.as_ref().unwrap().query.as_str(), p.doc.cur), ("bar", (1, 0)));
+    }
+
+    /// The note can change on disk while a search is being typed: what it found was in the old text.
+    #[test]
+    fn a_search_open_while_the_text_changes_on_disk() {
+        let (_d, v) = vault();
+        let mut p = pane(&v, "日本 foo", (0, 0));
+        p.doc.move_to((0, 0), false);
+        p.doc.move_to((0, 3), true);
+        p.open_find(&v);
+        find_keys(&mut p, &v, &["f", "o", "o"]);
+        p.replace_text("日日日日");
+        draw(&mut p, &v);
+        find_keys(&mut p, &v, &["esc"]);
+        assert_eq!((p.doc.cur, p.doc.anchor), ((0, 3), Some((0, 0))));
+        let mut p = vim_pane("日本 foo");
+        for k in ["/", "f", "o", "o"] {
+            p.on_key(&v, &key(k));
+        }
+        draw(&mut p, &v);
+        p.replace_text("日日日日");
+        assert!(draw(&mut p, &v).row_text(19).contains("No match"));
+    }
+
+    #[test]
+    fn vim_slash_shows_where_it_goes_and_esc_scrolls_back() {
+        let (_d, v) = vault();
+        let text: String = (0..200).map(|i| format!("line {i}\n")).collect();
+        let mut p = vim_pane(&text);
+        draw(&mut p, &v);
+        for k in ["/", "1", "5", "0"] {
+            p.on_key(&v, &key(k));
+        }
+        let s = draw(&mut p, &v);
+        assert_eq!(p.doc.cur, (0, 0)); // the cursor waits for enter
+        assert!(p.top.0 > 100 && (2..19).any(|y| s.row_text(y).contains("line 150")));
+        assert!(s.row_text(19).contains("1 of 1"));
+        p.on_key(&v, &key("esc"));
+        draw(&mut p, &v);
+        assert_eq!((p.top, p.doc.cur), ((0, 0), (0, 0)));
+        for k in ["/", "1", "5", "0", "enter"] {
+            p.on_key(&v, &key(k));
+        }
+        let s = draw(&mut p, &v);
+        assert_eq!(p.doc.cur, (150, 5));
+        assert!(s.row_text(19).contains("/150 1 of 1"), "{}", s.row_text(19));
+        p.on_key(&v, &key("x")); // an edit puts the matches out
+        assert!(!draw(&mut p, &v).row_text(19).contains("/150"));
+    }
+
+    /// The find bar's work for a key has a limit: matches are counted up to find::MAX, a longer
+    /// query reads only the lines the one before it was found in, and the rows on screen are
+    /// looked at for theirs, not the whole line they are in.
+    #[test]
+    fn finding_reads_only_so_much_for_a_key() {
+        let (_d, v) = vault();
+        let text: String = (0..100_000).map(|i| format!("line {i} has some words\n")).collect();
+        let mut p = pane_sized(&v, &text, (50_000, 0), 80, 24);
+        p.open_find(&v);
+        for c in "line 99999".chars() {
+            crate::editor::READ.set(0);
+            find_keys(&mut p, &v, &[&c.to_string()]);
+            let read = crate::editor::READ.get();
+            assert!(read < text.len() + 50_000, "{c:?}: read {read} bytes");
+        }
+        assert!(draw(&mut p, &v).row_text(23).contains("1 of 1") && p.doc.cur == (99_999, 0));
+        crate::editor::READ.set(0);
+        find_keys(&mut p, &v, &[" ", "h"]); // only the line found is read again
+        let read = crate::editor::READ.get();
+        assert!(read < 20_000, "read {read}");
+        assert_eq!(p.doc.cur, (99_999, 0));
+
+        let line = "the quick brown fox jumps. ".repeat(40_000); // a megabyte
+        let mut p = pane_sized(&v, &format!("# Long\n\n{line}\n\nend fox"), (2, line.len() / 2), 80, 24);
+        p.open_find(&v);
+        for c in ["f", "o", "x"] {
+            crate::editor::READ.set(0);
+            find_keys(&mut p, &v, &[c]);
+            let read = crate::editor::READ.get();
+            assert!(read < line.len() / 2 + 100_000, "{c:?}: read {read} bytes");
+        }
+        let s = draw(&mut p, &v);
+        assert!(s.row_text(23).contains("1000+ matches"), "{}", s.row_text(23));
+        let t = Theme::default();
+        let lit = (2..23).filter(|&y| s.rows[y as usize].iter().any(|c| c.1.bg == t.search_match)).count();
+        assert!(lit > 15, "matches on {lit} rows");
+        crate::editor::READ.set(0);
+        draw(&mut p, &v); // drawing reads what shows
+        assert!(crate::editor::READ.get() < 50_000, "{}", crate::editor::READ.get());
     }
 }
