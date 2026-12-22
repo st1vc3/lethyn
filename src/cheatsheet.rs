@@ -107,7 +107,7 @@ const VIM: Section = Section {
         ("0 ^ $  gg G", "line start / end · first / last line"),
         ("d c y + motion", "delete · change · yank (dw ciw y$)"),
         ("dd yy p P x", "line · put · delete a character"),
-        ("u  ctrl+r", "undo / redo"),
+        ("u  ctrl+r  .", "undo / redo · repeat"),
         ("v  V", "visual · visual line"),
         ("/ ?  n N", "search"),
         ("gf  ctrl+o ctrl+i", "follow link · back / forward"),

@@ -1,13 +1,16 @@
 //! Vim-style modal editing for the editor pane (opt-in with `editor: vim: true`).
 //!
-//! Normal, insert, visual and visual-line modes; counts, operators (d c y > <) with motions
-//! and text objects, registers, search, and a few `:` commands. Insert mode is the pane's
-//! ordinary editing; everything else is handled here, on the pane's Document.
+//! Normal, insert, visual and visual-line modes; counts, operators (d c y > < gu gU g~) with
+//! motions and text objects, registers, `.` repeat, search, and a few `:` commands. Insert mode
+//! is the pane's ordinary editing; everything else is handled here, on the pane's Document.
+
+use std::collections::HashMap;
 
 use crate::editor::{Document, EditKind, Pos, col_at_x, next_boundary, prev_boundary, text_width};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Mode {
+    #[default]
     Normal,
     Insert,
     Visual,
@@ -51,21 +54,55 @@ pub enum Action {
     Message(String),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Class {
-    Space,
-    Word,
-    Punct,
-}
+/// Counts saturate here, as in vim.
+const COUNT_MAX: usize = 999_999_999;
+/// A put that would insert more text than this is refused.
+const PUT_MAX: usize = 10_000_000;
 
-fn class(c: char, big: bool) -> Class {
+const OPERATORS: [&str; 14] = ["d", "c", "y", ">", "<", "gu", "gU", "g~", "=", "!", "g?", "gq", "gw", "zf"];
+const CASE_OPS: [&str; 3] = ["gu", "gU", "g~"];
+const UNSUPPORTED_OPS: [&str; 6] = ["=", "!", "g?", "gq", "gw", "zf"];
+const REPEATABLE: [&str; 21] =
+    ["d", "c", "x", "X", "D", "C", "s", "S", "p", "P", "r", "J", "~", ">", "<", "i", "a", "I", "A", "o", "O"];
+const VISUAL_REPEATABLE: [&str; 18] =
+    ["d", "c", "x", "X", "D", "C", "s", "S", "R", "p", "P", "r", "J", "~", "u", "U", ">", "<"];
+/// Vim commands lethyn doesn't have; they do nothing.
+const UNSUPPORTED: [&str; 14] = ["#", "&", "*", "(", ")", "\\", "|", "K", "H", "L", "M", "Q", "R", "U"];
+/// ... and those of them that take one more key.
+const TAKES_ARG: [&str; 6] = ["m", "'", "`", "@", "[", "]"];
+
+const SPACE: u32 = 0;
+const WORD: u32 = 1;
+const PUNCT: u32 = 2;
+const EMOJI: u32 = 3;
+/// Scripts that vim keeps apart from other word characters, so `w` stops between 日本語 and abc:
+/// (first, last, class) with the class named after the block's first code point, as in vim.
+const SCRIPTS: [(u32, u32, u32); 6] = [
+    (0x3040, 0x309f, 0x3040),
+    (0x30a0, 0x30ff, 0x30a0),
+    (0x3300, 0x9fff, 0x4e00),
+    (0xac00, 0xd7a3, 0xac00),
+    (0xf900, 0xfaff, 0x4e00),
+    (0x20000, 0x3ffff, 0x4e00),
+];
+
+fn class(c: char, big: bool) -> u32 {
     if c.is_whitespace() {
-        Class::Space
-    } else if big || c.is_alphanumeric() || c == '_' {
-        Class::Word
-    } else {
-        Class::Punct
+        return SPACE;
     }
+    if big {
+        return WORD;
+    }
+    let o = c as u32;
+    if o >= 0x3000 {
+        if (0x1f000..=0x1faff).contains(&o) {
+            return EMOJI;
+        }
+        if let Some(&(_, _, cls)) = SCRIPTS.iter().find(|(lo, hi, _)| (*lo..=*hi).contains(&o)) {
+            return cls;
+        }
+    }
+    if c.is_alphanumeric() || c == '_' { WORD } else { PUNCT }
 }
 
 /// The document as one character sequence ('\n' between lines), with each character's position.
@@ -100,12 +137,12 @@ impl Flat {
         self.pos.partition_point(|&q| q < p)
     }
 
-    fn cls(&self, i: usize, big: bool) -> Class {
-        class(self.chars[i], big)
+    fn cls(&self, i: usize, big: bool) -> u32 {
+        self.chars.get(i).map_or(SPACE, |&c| class(c, big))
     }
 
     fn empty_line_at(&self, i: usize) -> bool {
-        self.chars[i] == '\n' && (i == 0 || self.chars[i - 1] == '\n')
+        self.chars.get(i) == Some(&'\n') && (i == 0 || self.chars[i - 1] == '\n')
     }
 }
 
@@ -115,12 +152,12 @@ fn word_forward(f: &Flat, mut i: usize, big: bool) -> usize {
         return n;
     }
     let c0 = f.cls(i, big);
-    if c0 != Class::Space {
+    if c0 != SPACE {
         while i < n && f.cls(i, big) == c0 {
             i += 1;
         }
     }
-    while i < n && f.cls(i, big) == Class::Space {
+    while i < n && f.cls(i, big) == SPACE {
         if f.chars[i] == '\n' && i + 1 < n && f.chars[i + 1] == '\n' {
             return i + 1; // an empty line counts as a word
         }
@@ -129,10 +166,14 @@ fn word_forward(f: &Flat, mut i: usize, big: bool) -> usize {
     i
 }
 
-fn word_end(f: &Flat, i: usize, big: bool) -> usize {
+/// `e`. With `stop` (cw on a word), the end of the word under the cursor may be where it is.
+fn word_end(f: &Flat, i: usize, big: bool, stop: bool) -> usize {
     let n = f.len();
+    if stop && i + 1 < n && f.cls(i, big) != SPACE && f.cls(i + 1, big) != f.cls(i, big) {
+        return i;
+    }
     let mut j = i + 1;
-    while j < n && f.cls(j, big) == Class::Space {
+    while j < n && f.cls(j, big) == SPACE {
         j += 1;
     }
     if j >= n {
@@ -150,7 +191,7 @@ fn word_back(f: &Flat, i: usize, big: bool) -> usize {
         return 0;
     }
     let mut j = i - 1;
-    while j > 0 && f.cls(j, big) == Class::Space {
+    while j > 0 && f.cls(j, big) == SPACE {
         if f.empty_line_at(j) {
             return j;
         }
@@ -163,6 +204,52 @@ fn word_back(f: &Flat, i: usize, big: bool) -> usize {
     j
 }
 
+/// `ge`: back to the end of the previous word (None at the start of the text).
+fn word_end_back(f: &Flat, mut i: usize, big: bool) -> Option<usize> {
+    if i == 0 {
+        return None;
+    }
+    let start = f.cls(i, big);
+    i -= 1;
+    if start != SPACE {
+        while f.cls(i, big) == start {
+            if i == 0 {
+                return Some(0);
+            }
+            i -= 1;
+        }
+    }
+    while f.cls(i, big) == SPACE && !f.empty_line_at(i) {
+        if i == 0 {
+            return Some(0);
+        }
+        i -= 1;
+    }
+    Some(i)
+}
+
+/// Apply a word motion `n` times, stopping early once it no longer moves.
+fn steps(step: impl Fn(usize) -> usize, mut i: usize, n: usize) -> usize {
+    for _ in 0..n {
+        let j = step(i);
+        if j == i {
+            break;
+        }
+        i = j;
+    }
+    i
+}
+
+/// The byte offset `n` characters after `c` (or the end of the line).
+fn chars_fwd(s: &str, c: usize, n: usize) -> usize {
+    s[c..].char_indices().nth(n).map_or(s.len(), |(i, _)| c + i)
+}
+
+/// The byte offset `n` characters before `c` (or 0).
+fn chars_back(s: &str, c: usize, n: usize) -> usize {
+    if n == 0 { c } else { s[..c].char_indices().rev().nth(n - 1).map_or(0, |(i, _)| i) }
+}
+
 /// A motion's reach: exclusive or inclusive of the end character, or whole lines.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Reach {
@@ -171,6 +258,16 @@ enum Reach {
     Lines,
 }
 
+/// The last change, for `.`: its register, count (0: none), keys and the text typed after it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Change {
+    reg: Option<char>,
+    count: usize,
+    keys: Vec<String>,
+    text: Option<String>,
+}
+
+#[derive(Default)]
 pub struct Vim {
     pub mode: Mode,
     keys: Vec<String>,
@@ -180,22 +277,25 @@ pub struct Vim {
     find: Option<(char, char)>,
     /// the unnamed register: text, and whether it holds whole lines
     pub register: (String, bool),
+    /// a-z, 0 (the last yank), 1-9 and - (deletes)
+    registers: HashMap<char, (String, bool)>,
+    /// what `.` repeats
+    last_change: Option<Change>,
+    /// `q{reg}` was typed: macros aren't recorded, but the next `q` ends it
+    recording: Option<String>,
+    /// the register named for the command in progress (`"a`)
+    reg: Option<char>,
     /// the command in progress was given a count (`1G` is line 1, `G` the last line)
     counted: bool,
-}
-
-impl Default for Vim {
-    fn default() -> Vim {
-        Vim {
-            mode: Mode::Normal,
-            keys: vec![],
-            cmdline: None,
-            search: None,
-            find: None,
-            register: (String::new(), false),
-            counted: false,
-        }
-    }
+    /// the command just run: register, count, keys
+    parsed: Option<(Option<char>, usize, Vec<String>)>,
+    /// an operator waiting for its `/` or `?` pattern
+    op_search: Option<Vec<String>>,
+    /// a change waiting for the text typed in insert mode
+    change: Option<Change>,
+    /// the text and cursor offset when that insert began
+    insert_from: Option<(String, usize)>,
+    replaying: bool,
 }
 
 fn line_len(doc: &Document, r: usize) -> usize {
@@ -216,6 +316,40 @@ fn clamp_normal(doc: &Document, (r, c): Pos) -> Pos {
     (r, c.min(last_char(doc, r)))
 }
 
+/// A position as a byte offset into doc.text().
+fn offset(doc: &Document, (r, c): Pos) -> usize {
+    doc.lines[..r].iter().map(|l| l.len() + 1).sum::<usize>() + c
+}
+
+/// A count at keys[i..] (0 when there is none) and the index after it.
+fn digits(keys: &[String], mut i: usize) -> (usize, usize) {
+    let mut count = 0usize;
+    while i < keys.len()
+        && keys[i].len() == 1
+        && keys[i].as_bytes()[0].is_ascii_digit()
+        && !(count == 0 && keys[i] == "0")
+    {
+        count = (count * 10 + (keys[i].as_bytes()[0] - b'0') as usize).min(COUNT_MAX);
+        i += 1;
+    }
+    (count, i)
+}
+
+fn register_name(key: &str) -> Option<char> {
+    let mut chars = key.chars();
+    let c = chars.next()?;
+    (chars.next().is_none() && (c.is_ascii_alphanumeric() || "\"-_+*".contains(c))).then_some(c)
+}
+
+fn unsupported(k: &str) -> Action {
+    Action::Message(format!("{k} not supported"))
+}
+
+/// `n` then the key `k`, as keys (nothing for 0).
+fn times(n: usize, k: &str) -> Vec<String> {
+    if n == 0 { vec![] } else { n.to_string().chars().map(String::from).chain([k.to_string()]).collect() }
+}
+
 /// Pending keys typed so far in normal or visual mode.
 pub fn pending(v: &Vim) -> String {
     v.keys.concat()
@@ -229,6 +363,21 @@ impl Vim {
 
     /// Esc in insert mode: back to normal, the cursor onto the last character typed.
     pub fn leave_insert(&mut self, doc: &mut Document) {
+        if let (Some(change), Some((before, start))) = (self.change.take(), self.insert_from.take()) {
+            // `.` types the same text again, when the text was simply typed at one place
+            let (after, end) = (doc.text(), offset(doc, doc.cur));
+            let (a, b) = (after.as_bytes(), before.as_bytes());
+            let typed = (start <= end
+                && start <= b.len()
+                && end <= a.len()
+                && a.len() - end == b.len() - start
+                && a[..start] == b[..start]
+                && a[end..] == b[start..])
+                .then(|| after.get(start..end))
+                .flatten();
+            self.last_change = typed.map(|t| Change { text: Some(t.to_string()), ..change });
+        }
+        self.insert_from = None;
         self.mode = Mode::Normal;
         let (r, c) = doc.cur;
         doc.move_to((r, if c > 0 { prev_boundary(&doc.lines[r], c) } else { 0 }), false);
@@ -263,7 +412,7 @@ impl Vim {
     /// Handle a key in normal, visual or command-line mode. `page` is the editor height in rows.
     pub fn key(&mut self, doc: &mut Document, key: &str, page: usize) -> Vec<Action> {
         if self.cmdline.is_some() {
-            return self.cmdline_key(doc, key);
+            return self.cmdline_key(doc, key, page);
         }
         if key == "esc" {
             self.keys.clear();
@@ -275,43 +424,108 @@ impl Vim {
             return vec![];
         }
         self.keys.push(key.to_string());
-        match self.run(doc, page) {
-            Some(actions) => {
-                self.keys.clear();
-                if self.mode == Mode::Normal {
-                    doc.cur = clamp_normal(doc, doc.cur);
-                }
-                actions
+        self.finish(doc, page, None)
+    }
+
+    /// Run the pending keys and, when they make a whole command, remember it for `.`.
+    fn finish(&mut self, doc: &mut Document, page: usize, search: Option<Vec<String>>) -> Vec<Action> {
+        let (mode, version) = (self.mode, doc.version);
+        let region = if matches!(mode, Mode::Visual | Mode::VisualLine) { self.region(doc) } else { vec![] };
+        self.parsed = None;
+        let Some(actions) = self.run(doc, page) else { return vec![] }; // waiting for more keys
+        self.keys.clear();
+        self.record(doc, mode, version, search, region);
+        if self.mode == Mode::Normal {
+            doc.cur = clamp_normal(doc, doc.cur);
+        }
+        actions
+    }
+
+    /// Keys that select as much text from the cursor as the visual selection does (for `.`).
+    fn region(&self, doc: &Document) -> Vec<String> {
+        let a = doc.anchor.unwrap_or(doc.cur);
+        let (a, b) = if a <= doc.cur { (a, doc.cur) } else { (doc.cur, a) };
+        let mut keys = vec![if self.mode == Mode::VisualLine { "V" } else { "v" }.to_string()];
+        if self.mode == Mode::VisualLine {
+            keys.extend(times(b.0 - a.0, "j"));
+        } else if a.0 == b.0 {
+            keys.extend(times(doc.lines[a.0][a.1..b.1].chars().count(), "l"));
+        } else {
+            keys.extend(times(b.0 - a.0, "j"));
+            keys.push("0".into());
+            keys.extend(times(doc.lines[b.0][..b.1].chars().count(), "l"));
+        }
+        keys
+    }
+
+    /// Remember a change for `.`: its keys, and later the text typed in insert mode after them.
+    fn record(&mut self, doc: &Document, mode: Mode, version: u64, search: Option<Vec<String>>, region: Vec<String>) {
+        let Some((reg, count, mut keys)) = self.parsed.take() else { return };
+        let changed = doc.version != version || self.mode == Mode::Insert;
+        if self.replaying || !changed {
+            return;
+        }
+        if let Some(search) = search {
+            keys.pop(); // `d/foo` ran as `dn`; repeat it as typed
+            keys.extend(search);
+        }
+        let case = keys[0] == "g" && keys.get(1).is_some_and(|k| matches!(k.as_str(), "u" | "U" | "~"));
+        let change = if mode != Mode::Normal {
+            // a visual change: again on as much text, from the cursor
+            if !(case || VISUAL_REPEATABLE.contains(&keys[0].as_str())) {
+                self.last_change = None;
+                return;
             }
-            None => vec![], // waiting for more keys
+            let mut all = region;
+            if let Some(r) = reg {
+                all.extend(["\"".to_string(), r.to_string()]);
+            }
+            all.extend(keys);
+            Change { reg: None, count: 0, keys: all, text: None }
+        } else if case || REPEATABLE.contains(&keys[0].as_str()) {
+            Change { reg, count, keys, text: None }
+        } else {
+            return;
+        };
+        if self.mode == Mode::Insert {
+            self.insert_from = Some((doc.text(), offset(doc, doc.cur)));
+            self.change = Some(change);
+        } else {
+            self.last_change = Some(change);
         }
     }
 
-    fn cmdline_key(&mut self, doc: &mut Document, key: &str) -> Vec<Action> {
+    fn cmdline_key(&mut self, doc: &mut Document, key: &str, page: usize) -> Vec<Action> {
         let line = self.cmdline.as_mut().unwrap();
         match key {
-            "esc" => self.cmdline = None,
+            "esc" => (self.cmdline, self.op_search) = (None, None),
             "backspace" => {
                 line.pop();
                 if line.is_empty() {
-                    self.cmdline = None;
+                    (self.cmdline, self.op_search) = (None, None);
                 }
             }
             "enter" => {
                 let line = self.cmdline.take().unwrap();
                 let (kind, text) = line.split_at(1);
-                return match kind {
-                    ":" => command(doc, text.trim()),
-                    _ => {
-                        if !text.is_empty() {
-                            self.search = Some((text.to_string(), kind == "?"));
-                        }
-                        self.search_next(doc, false, 1)
-                    }
-                };
+                let op = self.op_search.take();
+                if kind == ":" {
+                    return command(doc, text.trim());
+                }
+                if !text.is_empty() {
+                    self.search = Some((text.to_string(), kind == "?"));
+                }
+                let Some(op) = op else { return self.search_next(doc, false, 1) };
+                // an operator with a search for its motion: `d/foo` is `dn` with foo
+                self.keys = op;
+                self.keys.push("n".into());
+                let mut typed = vec![kind.to_string()];
+                typed.extend(text.chars().map(String::from));
+                typed.push("enter".into());
+                return self.finish(doc, page, Some(typed));
             }
             k if k.chars().count() == 1 => line.push_str(k),
-            " " => line.push(' '),
+            "space" => line.push(' '),
             _ => {}
         }
         vec![]
@@ -336,7 +550,8 @@ impl Vim {
             doc.lines.iter().scan(0, |acc, l| Some(std::mem::replace(acc, *acc + l.len() + 1))).collect();
         let at = line_starts[doc.cur.0] + doc.cur.1;
         let mut target = at;
-        for _ in 0..count {
+        for _ in 0..(count.max(1) - 1) % starts.len() + 1 {
+            // past one round, the matches repeat
             target = if backward {
                 *starts.iter().rev().find(|&&s| s < target).unwrap_or(starts.last().unwrap())
             } else {
@@ -351,74 +566,107 @@ impl Vim {
     /// Interpret the pending keys. None: incomplete, wait for more.
     fn run(&mut self, doc: &mut Document, page: usize) -> Option<Vec<Action>> {
         let keys = self.keys.clone();
-        let mut i = 0;
-        let mut count = 0usize;
-        while i < keys.len()
-            && keys[i].len() == 1
-            && keys[i].as_bytes()[0].is_ascii_digit()
-            && !(count == 0 && keys[i] == "0")
-        {
-            count = count * 10 + (keys[i].as_bytes()[0] - b'0') as usize;
-            i += 1;
+        let (mut count, mut i) = digits(&keys, 0);
+        let mut reg = None;
+        if keys.get(i).is_some_and(|k| k == "\"") {
+            // a register: "a "A (append) "0 "1 "- "_ (none) "+
+            let name = keys.get(i + 1)?;
+            let Some(name) = register_name(name) else {
+                return Some(vec![Action::Message(format!("Not a register: {name}"))]);
+            };
+            reg = Some(name);
+            let (count2, j) = digits(&keys, i + 2);
+            if count > 0 || count2 > 0 {
+                count = count.max(1).saturating_mul(count2.max(1)).min(COUNT_MAX);
+            }
+            i = j;
         }
-        let k = keys.get(i)?;
-        self.counted = count > 0;
+        let k = keys.get(i)?.as_str();
+        let mut rest = &keys[i + 1..];
         let visual = matches!(self.mode, Mode::Visual | Mode::VisualLine);
         let n = count.max(1);
-        let rest = &keys[i + 1..];
+        (self.reg, self.counted, self.parsed) = (reg, count > 0, Some((reg, count, keys[i..].to_vec())));
 
-        // Operators: d c y > <, followed by a motion, a text object, or themselves (whole lines).
-        if matches!(k.as_str(), "d" | "c" | "y" | ">" | "<") {
+        // Operators (d c y > < gu gU g~), followed by a motion, a text object, or themselves (whole lines).
+        let mut op = k.to_string();
+        if let Some(second) = rest.first()
+            && (k == "g" && OPERATORS.contains(&format!("g{second}").as_str()) || k == "z" && second == "f")
+        {
+            op.push_str(second);
+            rest = &rest[1..];
+        }
+        if OPERATORS.contains(&op.as_str()) {
+            let op = op.as_str();
             if visual {
-                return Some(self.operate_visual(doc, k));
+                if UNSUPPORTED_OPS.contains(&op) {
+                    self.mode = Mode::Normal;
+                    doc.anchor = None;
+                    return Some(vec![unsupported(op)]);
+                }
+                return Some(self.operate_visual(doc, op, None));
             }
-            let mut j = 0;
-            let mut count2 = 0usize;
-            while j < rest.len()
-                && rest[j].len() == 1
-                && rest[j].as_bytes()[0].is_ascii_digit()
-                && !(count2 == 0 && rest[j] == "0")
-            {
-                count2 = count2 * 10 + (rest[j].as_bytes()[0] - b'0') as usize;
-                j += 1;
-            }
-            let total = count.max(1) * count2.max(1);
+            let (count2, j) = digits(rest, 0);
+            let total = n.saturating_mul(count2.max(1)).min(COUNT_MAX);
             self.counted = count > 0 || count2 > 0;
-            let m = rest.get(j)?;
-            if m == k {
+            let mut core = keys[i..keys.len() - rest.len()].to_vec(); // the operator's own keys
+            core.extend(rest[j..].iter().cloned());
+            self.parsed = Some((reg, if self.counted { total } else { 0 }, core));
+            let m = rest.get(j)?.as_str();
+            let two = op.len() == 2;
+            if two && m == "g" && rest.len() == j + 1 {
+                return None; // gUgU or a g motion
+            }
+            if m == &op[op.len() - 1..] || two && rest.len() > j + 1 && m == &op[..1] && rest[j + 1] == op[1..] {
+                if UNSUPPORTED_OPS.contains(&op) {
+                    return Some(vec![unsupported(op)]);
+                }
                 let r = doc.cur.0;
                 let end = (r + total - 1).min(doc.lines.len() - 1);
-                return Some(self.operate(doc, k, (r, 0), (end, 0), Reach::Lines));
-            }
-            if (m == "i" || m == "a") && rest.len() > j + 1 {
-                let Some((a, b)) = text_object(doc, m == "a", &rest[j + 1]) else { return Some(vec![]) };
-                return Some(self.operate(doc, k, a, b, Reach::Exclusive));
+                return Some(self.operate(doc, op, (r, 0), (end, 0), Reach::Lines));
             }
             if m == "i" || m == "a" {
-                return None;
+                let obj = rest.get(j + 1)?;
+                // no such object here: the whole command does nothing
+                let Some((a, b)) = text_object(doc, m == "a", obj) else { return Some(vec![]) };
+                if UNSUPPORTED_OPS.contains(&op) {
+                    return Some(vec![unsupported(op)]);
+                }
+                return Some(self.operate(doc, op, a, b, Reach::Exclusive));
             }
-            // cw / cW act like ce / cE, as in vim
-            let motion = match (k.as_str(), m.as_str()) {
-                ("c", "w") => "e",
-                ("c", "W") => "E",
-                (_, other) => other,
+            if m == "/" || m == "?" {
+                self.op_search = Some(keys[..keys.len() - rest.len() + j].to_vec());
+                self.cmdline = Some(m.to_string());
+                self.parsed = None;
+                return Some(vec![]);
+            }
+            let (r, c) = doc.cur;
+            let on_word = doc.lines[r][c..].chars().next().is_some_and(|ch| !ch.is_whitespace());
+            let got = if op == "c" && (m == "w" || m == "W") && on_word {
+                // cw on a word changes to its end, like ce (but stays on a word's last character)
+                let (f, big) = (Flat::new(doc), m == "W");
+                let first = word_end(&f, f.index((r, c)), big, true);
+                let end = steps(|x| word_end(&f, x, big, false), first, total - 1);
+                Motion::To(f.pos[end.min(f.len())], Reach::Inclusive)
+            } else {
+                let mut motion_keys = vec![m.to_string()];
+                motion_keys.extend(rest[j + 1..].iter().cloned());
+                self.motion(doc, &motion_keys, total, page, true)
             };
-            let mut motion_keys = vec![motion.to_string()];
-            motion_keys.extend(rest[j + 1..].iter().cloned());
-            return match self.motion(doc, &motion_keys, total, page, true) {
+            return match got {
                 Motion::Pending => None,
                 Motion::Invalid => Some(vec![]),
-                Motion::To(p, reach) => {
-                    let mut reach = reach;
-                    let mut end = p;
+                Motion::To(mut end, mut reach) => {
                     // dw on the last word of a line stops at the line's end
-                    if motion == "w" && end.0 > doc.cur.0 && reach == Reach::Exclusive {
-                        end = (doc.cur.0, line_len(doc, doc.cur.0));
+                    if (m == "w" || m == "W") && reach == Reach::Exclusive && end.0 > r {
+                        end = (r, line_len(doc, r));
                         if end <= doc.cur {
                             reach = Reach::Inclusive;
                         }
                     }
-                    Some(self.operate(doc, k, doc.cur, end, reach))
+                    if UNSUPPORTED_OPS.contains(&op) {
+                        return Some(vec![unsupported(op)]);
+                    }
+                    Some(self.operate(doc, op, doc.cur, end, reach))
                 }
             };
         }
@@ -432,12 +680,73 @@ impl Vim {
             return Some(vec![]);
         }
 
+        if (matches!(k, "q" | "@" | "Z") || TAKES_ARG.contains(&k))
+            && rest.is_empty()
+            && !(k == "q" && self.recording.is_some())
+        {
+            return None;
+        }
+        let arg = rest.first().map_or("", String::as_str);
         let mut out = vec![];
         let (r, c) = doc.cur;
-        match k.as_str() {
+        match k {
             "o" if visual => {
                 let a = doc.anchor.unwrap_or(doc.cur);
                 (doc.anchor, doc.cur) = (Some(doc.cur), a);
+            }
+            "." if !visual => {
+                self.keys.clear();
+                out = self.repeat(doc, page, count);
+                self.parsed = None;
+            }
+            "q" => {
+                if self.recording.is_some() {
+                    self.recording = None; // the end of the "recording"
+                } else if register_name(arg).is_some_and(|c| !"_-+*".contains(c)) {
+                    self.recording = Some(arg.to_string());
+                    out.push(Action::Message("Macros not supported".into()));
+                }
+            }
+            "Z" => match arg {
+                "Z" => out.push(Action::SaveQuit),
+                "Q" => out.push(Action::Quit),
+                _ => {}
+            },
+            "p" | "P" if visual => out = self.put_visual(doc, k == "p", n),
+            "r" if visual => {
+                let ch = rest.first()?;
+                let ch = if ch == "space" { " " } else { ch.as_str() };
+                let (lo, hi) = self.selection(doc).unwrap_or((doc.cur, doc.cur));
+                self.mode = Mode::Normal;
+                doc.anchor = None;
+                if ch.chars().count() == 1 {
+                    let old = doc.get_text(lo, hi);
+                    let new: String = old.chars().map(|x| if x == '\n' { "\n" } else { ch }).collect();
+                    if new != old {
+                        doc.replace(lo, hi, &new, EditKind::Other);
+                    }
+                }
+                doc.move_to(lo, false);
+            }
+            "x" | "X" | "s" | "S" | "R" | "C" | "D" | "Y" if visual => {
+                let op = match k {
+                    "x" | "X" | "D" => "d",
+                    "Y" => "y",
+                    _ => "c",
+                };
+                out = self.operate_visual(doc, op, (k != "x" && k != "s").then_some(true));
+            }
+            "J" | "~" | "u" | "U" if visual => {
+                let (a, b) = self.selection(doc).unwrap_or((doc.cur, doc.cur));
+                let start = doc.anchor.unwrap_or(doc.cur).min(doc.cur);
+                if k == "J" {
+                    join(doc, a.0, (b.0 - a.0).max(1));
+                } else {
+                    change_case(doc, a, b, k);
+                    doc.move_to(start, false);
+                }
+                self.mode = Mode::Normal;
+                doc.anchor = None;
             }
             "i" => self.enter_insert(doc),
             "a" => {
@@ -475,54 +784,34 @@ impl Vim {
                     self.mode = mode;
                 }
             }
-            "x" | "X" if visual => out = self.operate_visual(doc, "d"),
-            "J" if visual => {
-                let (a, b) = self.selection(doc).unwrap_or((doc.cur, doc.cur));
-                join(doc, a.0, (b.0 - a.0).max(1));
-                self.mode = Mode::Normal;
-                doc.anchor = None;
-            }
-            "~" if visual => {
-                let (a, b) = self.selection(doc).unwrap_or((doc.cur, doc.cur));
-                toggle_case(doc, a, b);
-                self.mode = Mode::Normal;
-                doc.anchor = None;
-            }
             "x" => {
-                let end = (0..n).fold(c, |e, _| if e < line_len(doc, r) { next_boundary(&doc.lines[r], e) } else { e });
+                let end = chars_fwd(&doc.lines[r], c, n);
                 if end > c {
-                    self.register = (doc.lines[r][c..end].to_string(), false);
+                    self.store(doc.lines[r][c..end].to_string(), false, false); // (only yanks and d go to the clipboard)
                     doc.replace((r, c), (r, end), "", EditKind::Other);
                 }
             }
             "X" => {
-                let start = (0..n).fold(c, |s, _| prev_boundary(&doc.lines[r], s));
+                let start = chars_back(&doc.lines[r], c, n);
                 if start < c {
-                    self.register = (doc.lines[r][start..c].to_string(), false);
+                    self.store(doc.lines[r][start..c].to_string(), false, false);
                     doc.replace((r, start), (r, c), "", EditKind::Other);
                 }
             }
             "D" => out = self.operate(doc, "d", doc.cur, (r, line_len(doc, r)), Reach::Exclusive),
             "C" => out = self.operate(doc, "c", doc.cur, (r, line_len(doc, r)), Reach::Exclusive),
             "s" => {
-                let end = (0..n).fold(c, |e, _| next_boundary(&doc.lines[r], e));
+                let end = chars_fwd(&doc.lines[r], c, n);
                 out = self.operate(doc, "c", doc.cur, (r, end), Reach::Exclusive);
             }
             "S" => out = self.operate(doc, "c", (r, 0), ((r + n - 1).min(doc.lines.len() - 1), 0), Reach::Lines),
             "Y" => out = self.operate(doc, "y", (r, 0), ((r + n - 1).min(doc.lines.len() - 1), 0), Reach::Lines),
-            "p" | "P" => self.put(doc, k == "p", n),
-            "u" => {
+            "p" | "P" => out = self.put(doc, k == "p", n),
+            "u" | "ctrl+r" => {
                 for _ in 0..n {
-                    if !doc.undo() {
-                        out.push(Action::Message("Already at oldest change".into()));
-                        break;
-                    }
-                }
-            }
-            "ctrl+r" => {
-                for _ in 0..n {
-                    if !doc.redo() {
-                        out.push(Action::Message("Already at newest change".into()));
+                    if !(if k == "u" { doc.undo() } else { doc.redo() }) {
+                        let which = if k == "u" { "oldest" } else { "newest" };
+                        out.push(Action::Message(format!("Already at {which} change")));
                         break;
                     }
                 }
@@ -531,11 +820,8 @@ impl Vim {
                 let ch = rest.first()?;
                 if ch.chars().count() == 1 || ch == "space" {
                     let ch = if ch == "space" { " " } else { ch.as_str() };
-                    let mut end = c;
-                    for _ in 0..n {
-                        end = next_boundary(&doc.lines[r], end);
-                    }
-                    if end > c && doc.lines[r][c..end].chars().count() == n {
+                    let end = chars_fwd(&doc.lines[r], c, n);
+                    if doc.lines[r][c..end].chars().count() == n {
                         doc.replace((r, c), (r, end), &ch.repeat(n), EditKind::Other);
                         doc.move_to((r, prev_boundary(&doc.lines[r], c + ch.len() * n)), false);
                     }
@@ -543,21 +829,20 @@ impl Vim {
             }
             "J" => join(doc, r, n.max(2) - 1),
             "~" => {
-                let end = (0..n).fold(c, |e, _| next_boundary(&doc.lines[r], e));
-                toggle_case(doc, (r, c), (r, end));
+                let end = chars_fwd(&doc.lines[r], c, n);
+                change_case(doc, (r, c), (r, end), "~");
                 doc.move_to((r, end), false);
             }
-            ":" | "/" | "?" => self.cmdline = Some(k.clone()),
+            ":" | "/" | "?" => self.cmdline = Some(k.to_string()),
             "n" | "N" => out = self.search_next(doc, k == "N", n),
-            "g" if rest.first().is_some_and(|s| s == "f") => out.push(Action::Follow),
+            "g" if arg == "f" => out.push(Action::Follow),
             "enter" if crate::markdown::link_at(&doc.lines[r], c).is_some() => out.push(Action::Follow),
             "ctrl+o" => out.push(Action::Back),
             "ctrl+i" => out.push(Action::Forward),
             "ctrl+w" => {
                 let dir = rest.first()?;
-                match dir.as_str() {
-                    "h" | "j" | "k" | "l" | "w" => out.push(Action::Pane(dir.chars().next().unwrap())),
-                    _ => {}
+                if matches!(dir.as_str(), "h" | "j" | "k" | "l" | "w") {
+                    out.push(Action::Pane(dir.chars().next().unwrap()));
                 }
             }
             "z" => {
@@ -570,15 +855,16 @@ impl Vim {
                 };
                 out.push(Action::Scroll(kind));
             }
+            _ if TAKES_ARG.contains(&k) || UNSUPPORTED.contains(&k) || k == "." => out.push(unsupported(k)),
             _ => {
-                let mut motion_keys = vec![k.clone()];
+                let mut motion_keys = vec![k.to_string()];
                 motion_keys.extend(rest.iter().cloned());
                 match self.motion(doc, &motion_keys, n, page, false) {
                     Motion::Pending => return None,
                     Motion::Invalid => {}
                     Motion::To(p, reach) => {
                         let keep_goal =
-                            matches!(k.as_str(), "j" | "k" | "down" | "up" | "ctrl+n" | "ctrl+p" | "ctrl+d" | "ctrl+u");
+                            matches!(k, "j" | "k" | "down" | "up" | "ctrl+n" | "ctrl+p" | "ctrl+d" | "ctrl+u");
                         let p = if reach == Reach::Lines && !keep_goal { (p.0, first_non_blank(doc, p.0)) } else { p };
                         doc.move_to_keep(p, visual, keep_goal);
                     }
@@ -588,6 +874,35 @@ impl Vim {
         Some(out)
     }
 
+    /// `.`: the last change again, with a new count if one is given.
+    fn repeat(&mut self, doc: &mut Document, page: usize, count: usize) -> Vec<Action> {
+        let Some(change) = self.last_change.clone() else { return vec![] };
+        let n = if count > 0 { count } else { change.count };
+        let mut keys = vec![];
+        if let Some(r) = change.reg {
+            keys.extend(["\"".to_string(), r.to_string()]);
+        }
+        if n > 0 {
+            keys.extend(n.to_string().chars().map(String::from));
+        }
+        keys.extend(change.keys.iter().cloned());
+        let mut out = vec![];
+        self.replaying = true;
+        for k in &keys {
+            out.extend(self.key(doc, k, page));
+        }
+        if self.mode == Mode::Insert {
+            if let Some(text) = change.text.as_deref().filter(|t| !t.is_empty()) {
+                doc.insert(text);
+            }
+            self.leave_insert(doc);
+        }
+        self.replaying = false;
+        self.keys.clear();
+        self.last_change = Some(Change { count: n, ..change });
+        out
+    }
+
     /// Where a motion lands. `operator`: an operator is waiting for this motion.
     fn motion(&mut self, doc: &mut Document, keys: &[String], n: usize, page: usize, operator: bool) -> Motion {
         let Some(k) = keys.first() else { return Motion::Pending };
@@ -595,23 +910,12 @@ impl Vim {
         let last = doc.lines.len() - 1;
         let f = || Flat::new(doc);
         let at = |f: &Flat, i: usize| f.pos[i.min(f.len())];
-        let step = |p: Pos, fwd: bool| {
-            if fwd { (p.0, next_boundary(&doc.lines[p.0], p.1)) } else { (p.0, prev_boundary(&doc.lines[p.0], p.1)) }
-        };
         let to = |p: Pos, reach| Motion::To(p, reach);
         match k.as_str() {
-            "h" | "left" | "backspace" => to((0..n).fold((r, c), |p, _| step(p, false)), Reach::Exclusive),
+            "h" | "left" | "backspace" => to((r, chars_back(&doc.lines[r], c, n)), Reach::Exclusive),
             "l" | "right" | "space" | " " => {
                 let limit = if operator { line_len(doc, r) } else { last_char(doc, r) };
-                let mut p = (r, c);
-                for _ in 0..n {
-                    let q = step(p, true);
-                    if q.1 > limit {
-                        break;
-                    }
-                    p = q;
-                }
-                to(p, Reach::Exclusive)
+                to((r, chars_fwd(&doc.lines[r], c, n).min(limit).max(c)), Reach::Exclusive)
             }
             "j" | "k" | "down" | "up" | "ctrl+n" | "ctrl+p" | "ctrl+d" | "ctrl+u" => {
                 let down = matches!(k.as_str(), "j" | "down" | "ctrl+n" | "ctrl+d");
@@ -624,17 +928,26 @@ impl Vim {
                 let line = &doc.lines[target];
                 to((target, col_at_x(line, 0, line.len(), goal as i64)), Reach::Lines)
             }
-            "w" | "W" => {
-                let f = f();
-                to(at(&f, (0..n).fold(f.index((r, c)), |i, _| word_forward(&f, i, k == "W"))), Reach::Exclusive)
+            "+" | "-" | "_" => {
+                if k == "+" && r == last || k == "-" && r == 0 {
+                    return Motion::Invalid;
+                }
+                let target = match k.as_str() {
+                    "+" => r + n,
+                    "-" => r.saturating_sub(n),
+                    _ => r + n - 1,
+                };
+                to((target.min(last), 0), Reach::Lines)
             }
-            "e" | "E" => {
-                let f = f();
-                to(at(&f, (0..n).fold(f.index((r, c)), |i, _| word_end(&f, i, k == "E"))), Reach::Inclusive)
-            }
-            "b" | "B" => {
-                let f = f();
-                to(at(&f, (0..n).fold(f.index((r, c)), |i, _| word_back(&f, i, k == "B"))), Reach::Exclusive)
+            "w" | "W" | "e" | "E" | "b" | "B" => {
+                let (f, big) = (f(), k.chars().next().unwrap().is_uppercase());
+                let i = f.index((r, c));
+                let (i, reach) = match k.as_str() {
+                    "w" | "W" => (steps(|i| word_forward(&f, i, big), i, n), Reach::Exclusive),
+                    "e" | "E" => (steps(|i| word_end(&f, i, big, false), i, n), Reach::Inclusive),
+                    _ => (steps(|i| word_back(&f, i, big), i, n), Reach::Exclusive),
+                };
+                to(at(&f, i), reach)
             }
             "0" | "home" => to((r, 0), Reach::Exclusive),
             "^" => to((r, first_non_blank(doc, r)), Reach::Exclusive),
@@ -646,25 +959,36 @@ impl Vim {
                 )
             }
             "G" => to(((if self.counted { n } else { last + 1 }).clamp(1, last + 1) - 1, 0), Reach::Lines),
+            "%" if self.counted => {
+                // N%: N percent down the note
+                if n > 100 {
+                    return Motion::Invalid;
+                }
+                to((((n * (last + 1)).div_ceil(100)).clamp(1, last + 1) - 1, 0), Reach::Lines)
+            }
+            "%" => match_bracket(doc),
             "g" => match keys.get(1).map(String::as_str) {
                 None => Motion::Pending,
                 Some("g") => to(((n.max(1)).min(last + 1) - 1, 0), Reach::Lines),
-                Some("e") => {
-                    let f = f();
-                    let mut i = f.index((r, c));
-                    for _ in 0..n {
-                        i = word_back(&f, i, false);
-                    }
-                    to(at(&f, i), Reach::Inclusive)
+                Some(e @ ("e" | "E")) => {
+                    let (f, big) = (f(), e == "E");
+                    let Some(i) = word_end_back(&f, f.index((r, c)), big) else { return Motion::Invalid };
+                    to(at(&f, steps(|i| word_end_back(&f, i, big).unwrap_or(0), i, n - 1)), Reach::Inclusive)
+                }
+                Some("_") => {
+                    let t = (r + n - 1).min(last);
+                    let line = &doc.lines[t];
+                    to((t, prev_boundary(line, line.trim_end().len())), Reach::Inclusive)
                 }
                 _ => Motion::Invalid,
             },
             "}" | "{" => {
                 let fwd = k == "}";
+                let blank = |i: usize| doc.lines[i].trim().is_empty();
                 let mut t = r;
                 for _ in 0..n {
                     // skip blank lines, then the paragraph, landing on the next blank line
-                    let blank = |i: usize| doc.lines[i].trim().is_empty();
+                    let before = t;
                     if fwd {
                         while t < last && blank(t) {
                             t += 1;
@@ -680,8 +1004,11 @@ impl Vim {
                             t -= 1;
                         }
                     }
+                    if t == before {
+                        break;
+                    }
                 }
-                let col = if fwd && t == last && !doc.lines[t].trim().is_empty() { line_len(doc, t) } else { 0 };
+                let col = if fwd && t == last && !blank(t) { line_len(doc, t) } else { 0 };
                 to((t, col), Reach::Exclusive)
             }
             "f" | "t" | "F" | "T" => {
@@ -708,12 +1035,62 @@ impl Vim {
             },
             "n" | "N" => {
                 let before = doc.cur;
-                self.search_next(doc, k == "N", n);
+                let missed = !self.search_next(doc, k == "N", n).is_empty();
                 let p = doc.cur;
                 doc.cur = before;
-                to(p, Reach::Exclusive)
+                if missed { Motion::Invalid } else { to(p, Reach::Exclusive) }
             }
             _ => Motion::Invalid,
+        }
+    }
+
+    /// Put yanked or deleted text in the register named for the command, or the unnamed one.
+    fn store(&mut self, mut text: String, mut lines: bool, yank: bool) -> Vec<Action> {
+        let regs = &mut self.registers;
+        match self.reg {
+            Some('_') => return vec![], // the black hole
+            Some(name) if name.is_ascii_alphabetic() => {
+                let lower = name.to_ascii_lowercase();
+                if let Some((old, old_lines)) = regs.get(&lower).filter(|_| name.is_ascii_uppercase()) {
+                    // "A appends to "a
+                    let mut old = old.clone();
+                    if lines && !old_lines {
+                        old.push('\n');
+                    } else if *old_lines && !lines {
+                        text.push('\n');
+                    }
+                    lines |= *old_lines;
+                    text = old + &text;
+                }
+                regs.insert(lower, (text.clone(), lines));
+            }
+            Some(name) if name.is_ascii_digit() => {
+                regs.insert(name, (text.clone(), lines));
+            }
+            _ if yank => {
+                regs.insert('0', (text.clone(), lines));
+            }
+            _ if lines || text.contains('\n') => {
+                for d in (2..=9u8).rev() {
+                    if let Some(prev) = regs.get(&((b'0' + d - 1) as char)).cloned() {
+                        regs.insert((b'0' + d) as char, prev);
+                    }
+                }
+                regs.insert('1', (text.clone(), lines));
+            }
+            _ => {
+                regs.insert('-', (text.clone(), lines));
+            }
+        }
+        self.register = (text, lines);
+        vec![Action::Yanked]
+    }
+
+    /// The register named for the command (or the unnamed one), for a put.
+    fn fetch(&self) -> (String, bool) {
+        match self.reg {
+            None | Some('"' | '+' | '*') => self.register.clone(),
+            Some(name) => self.registers.get(&name.to_ascii_lowercase()).cloned().unwrap_or_default(),
         }
     }
 
@@ -724,29 +1101,30 @@ impl Vim {
             let (r0, r1) = (lo.0, hi.0);
             let text: String = doc.lines[r0..=r1].iter().map(|l| format!("{l}\n")).collect();
             match op {
+                _ if CASE_OPS.contains(&op) => {
+                    change_case(doc, (r0, 0), (r1, line_len(doc, r1)), op);
+                    doc.move_to(lo, false);
+                    return vec![];
+                }
                 "y" => {
-                    self.register = (text, true);
                     doc.move_to((r0, doc.cur.1.min(last_char(doc, r0))), false);
-                    return vec![Action::Yanked];
+                    return self.store(text, true, true);
                 }
                 ">" | "<" => {
-                    let (cur, anchor) = (doc.cur, doc.anchor);
                     doc.anchor = Some((r0, 0));
                     doc.cur = (r1, line_len(doc, r1));
                     doc.indent(op == "<");
-                    doc.anchor = anchor.filter(|_| false);
-                    doc.move_to((cur.0, first_non_blank(doc, cur.0)), false);
+                    doc.anchor = None;
+                    doc.move_to((r0, first_non_blank(doc, r0)), false); // onto the first shifted line
                     return vec![];
                 }
                 "c" => {
-                    self.register = (text, true);
                     let indent = doc.lines[r0][..first_non_blank(doc, r0)].to_string();
                     doc.replace((r0, 0), (r1, line_len(doc, r1)), &indent, EditKind::Other);
                     self.enter_insert(doc);
-                    return vec![Action::Yanked];
+                    return self.store(text, true, false);
                 }
                 _ => {
-                    self.register = (text, true);
                     let last = doc.lines.len() - 1;
                     if r1 < last {
                         doc.replace((r0, 0), (r1 + 1, 0), "", EditKind::Other);
@@ -757,7 +1135,7 @@ impl Vim {
                     }
                     let r = r0.min(doc.lines.len() - 1);
                     doc.move_to((r, first_non_blank(doc, r)), false);
-                    return vec![Action::Yanked];
+                    return self.store(text, true, false);
                 }
             }
         }
@@ -769,45 +1147,44 @@ impl Vim {
         if lo == hi && op != "c" {
             return vec![];
         }
+        if CASE_OPS.contains(&op) {
+            change_case(doc, lo, hi, op);
+            return vec![];
+        }
         let text = doc.get_text(lo, hi);
         match op {
             "y" => {
-                self.register = (text, false);
                 doc.move_to(lo, false);
-                vec![Action::Yanked]
+                self.store(text, false, true)
             }
             ">" | "<" => self.operate(doc, op, lo, hi, Reach::Lines),
-            "c" => {
-                self.register = (text, false);
-                doc.replace(lo, hi, "", EditKind::Other);
-                self.enter_insert(doc);
-                vec![Action::Yanked]
-            }
             _ => {
-                self.register = (text, false);
                 doc.replace(lo, hi, "", EditKind::Other);
-                vec![Action::Yanked]
+                if op == "c" {
+                    self.enter_insert(doc);
+                }
+                self.store(text, false, false)
             }
         }
     }
 
-    fn operate_visual(&mut self, doc: &mut Document, op: &str) -> Vec<Action> {
-        let line_mode = self.mode == Mode::VisualLine;
+    /// An operator on the visual selection (`lines`: on its whole lines, whatever the mode).
+    fn operate_visual(&mut self, doc: &mut Document, op: &str, lines: Option<bool>) -> Vec<Action> {
+        let lines = lines.unwrap_or(self.mode == Mode::VisualLine);
         let anchor = doc.anchor.unwrap_or(doc.cur);
         let cur = doc.cur;
         self.mode = Mode::Normal;
         doc.anchor = None;
-        if line_mode {
-            self.operate(doc, op, anchor, cur, Reach::Lines)
-        } else {
-            self.operate(doc, op, anchor, cur, Reach::Inclusive)
-        }
+        self.operate(doc, op, anchor, cur, if lines { Reach::Lines } else { Reach::Inclusive })
     }
 
-    fn put(&mut self, doc: &mut Document, after: bool, n: usize) {
-        let (text, lines) = self.register.clone();
+    fn put(&mut self, doc: &mut Document, after: bool, n: usize) -> Vec<Action> {
+        let (text, lines) = self.fetch();
         if text.is_empty() {
-            return;
+            return vec![];
+        }
+        if text.len().saturating_mul(n) > PUT_MAX {
+            return vec![Action::Message("Too much text to put".into())];
         }
         let (r, c) = doc.cur;
         if lines {
@@ -826,6 +1203,52 @@ impl Vim {
             let end = doc.cur;
             doc.move_to((end.0, prev_boundary(&doc.lines[end.0], end.1)), false);
         }
+        vec![]
+    }
+
+    /// p / P in visual mode: the register replaces the selection. With p, the replaced text then
+    /// goes to the unnamed register.
+    fn put_visual(&mut self, doc: &mut Document, after: bool, n: usize) -> Vec<Action> {
+        let (text, lines) = self.fetch();
+        if text.is_empty() {
+            // an empty register: p just deletes
+            if after {
+                return self.operate_visual(doc, "d", None);
+            }
+            self.mode = Mode::Normal;
+            doc.anchor = None;
+            return vec![];
+        }
+        if text.len().saturating_mul(n) > PUT_MAX {
+            return vec![Action::Message("Too much text to put".into())];
+        }
+        let line_mode = self.mode == Mode::VisualLine;
+        let (lo, hi) = self.selection(doc).unwrap_or((doc.cur, doc.cur));
+        self.mode = Mode::Normal;
+        doc.anchor = None;
+        let mut old = doc.get_text(lo, hi);
+        if line_mode {
+            old.push('\n');
+        }
+        let mut body = text.repeat(n);
+        if lines && line_mode {
+            body.pop();
+        } else if lines {
+            body.insert(0, '\n');
+        }
+        doc.replace(lo, hi, &body, EditKind::Other);
+        if lines || line_mode {
+            let r = lo.0 + usize::from(lines && !line_mode);
+            doc.move_to((r, first_non_blank(doc, r)), false);
+        } else {
+            let end = doc.cur;
+            doc.move_to((end.0, prev_boundary(&doc.lines[end.0], end.1)), false);
+        }
+        if !after {
+            return vec![];
+        }
+        self.reg = None;
+        self.store(old, line_mode, false)
     }
 }
 
@@ -833,6 +1256,38 @@ enum Motion {
     Pending,
     Invalid,
     To(Pos, Reach),
+}
+
+/// `%`: from the first bracket at or after the cursor on its line to the one it pairs with.
+fn match_bracket(doc: &Document) -> Motion {
+    let (r, c) = doc.cur;
+    let line = &doc.lines[r];
+    let Some(k) = line[c..].find(['(', ')', '[', ']', '{', '}']).map(|i| c + i) else { return Motion::Invalid };
+    let ch = line.as_bytes()[k] as char;
+    let (other, fwd) = match ch {
+        '(' => (')', true),
+        '[' => (']', true),
+        '{' => ('}', true),
+        ')' => ('(', false),
+        ']' => ('[', false),
+        _ => ('{', false),
+    };
+    let f = Flat::new(doc);
+    let i = f.index((r, k));
+    let mut depth = 0;
+    let mut check = |j: usize| {
+        if f.chars[j] == ch {
+            depth += 1;
+        } else if f.chars[j] == other {
+            if depth == 0 {
+                return true;
+            }
+            depth -= 1;
+        }
+        false
+    };
+    let found = if fwd { (i + 1..f.len()).find(|&j| check(j)) } else { (0..i).rev().find(|&j| check(j)) };
+    found.map_or(Motion::Invalid, |j| Motion::To(f.pos[j], Reach::Inclusive))
 }
 
 fn find_in_line(doc: &Document, kind: char, ch: char, n: usize) -> Motion {
@@ -871,12 +1326,13 @@ fn text_object(doc: &Document, around: bool, obj: &str) -> Option<(Pos, Pos)> {
     let line = &doc.lines[r];
     match obj {
         "w" | "W" => {
+            if line.is_empty() {
+                // iw on an empty line is the empty text there
+                return if around { None } else { Some(((r, 0), (r, 0))) };
+            }
             let big = obj == "W";
             let f = Flat::new(doc);
             let i = f.index((r, c));
-            if i >= f.len() {
-                return None;
-            }
             let cls = f.cls(i, big);
             let (mut a, mut b) = (i, i);
             while a > 0 && f.cls(a - 1, big) == cls && f.chars[a - 1] != '\n' {
@@ -887,26 +1343,18 @@ fn text_object(doc: &Document, around: bool, obj: &str) -> Option<(Pos, Pos)> {
             }
             if around {
                 let b0 = b;
-                while b < f.len() && f.chars[b] != '\n' && f.cls(b, big) == Class::Space {
+                while b < f.len() && f.chars[b] != '\n' && f.cls(b, big) == SPACE {
                     b += 1;
                 }
                 if b == b0 {
-                    while a > 0 && f.chars[a - 1] != '\n' && f.cls(a - 1, big) == Class::Space {
+                    while a > 0 && f.chars[a - 1] != '\n' && f.cls(a - 1, big) == SPACE {
                         a -= 1;
                     }
                 }
             }
             Some((f.pos[a], f.pos[b]))
         }
-        "\"" | "'" | "`" => {
-            let q = obj.chars().next()?;
-            // up to and including the character under the cursor
-            let c = c.min(line.len());
-            let upto = line[c..].chars().next().map_or(line.len(), |ch| c + ch.len_utf8());
-            let before = line[..upto].rfind(q)?;
-            let after = line[before + 1..].find(q).map(|i| before + 1 + i)?;
-            if around { Some(((r, before), (r, after + 1))) } else { Some(((r, before + 1), (r, after))) }
-        }
+        "\"" | "'" | "`" => quoted(line, c, obj.as_bytes()[0], around).map(|(a, b)| ((r, a), (r, b))),
         "(" | ")" | "b" | "[" | "]" | "{" | "}" | "B" | "<" | ">" => {
             let (open, close) = match obj {
                 "(" | ")" | "b" => ('(', ')'),
@@ -956,6 +1404,71 @@ fn text_object(doc: &Document, around: bool, obj: &str) -> Option<(Pos, Pos)> {
     }
 }
 
+/// The byte columns of a quoted string on the line for i" / a" (and ' `), by vim's rules: on a
+/// quote, the quotes pair up from the start of the line; elsewhere, the quotes around the cursor,
+/// or the first quoted string after it. A backslash escapes a quote. `around` takes the quotes and
+/// the white space after them (or else before them).
+fn quoted(line: &str, c: usize, q: u8, around: bool) -> Option<(usize, usize)> {
+    let s = line.as_bytes();
+    let next_quote = |mut i: usize, escapes: bool| {
+        while i < s.len() {
+            if escapes && s[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if s[i] == q {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    };
+    let (mut start, end);
+    if s.get(c) == Some(&q) {
+        start = 0;
+        loop {
+            start = next_quote(start, false).filter(|&i| i <= c)?;
+            let e = next_quote(start + 1, true)?;
+            if c <= e {
+                end = e;
+                break;
+            }
+            start = e + 1;
+        }
+    } else {
+        start = c;
+        while start > 0 {
+            // back to a quote that isn't escaped
+            start -= 1;
+            let escapes = s[..start].iter().rev().take_while(|&&b| b == b'\\').count();
+            if escapes % 2 == 1 {
+                start -= escapes;
+            } else if s[start] == q {
+                break;
+            }
+        }
+        if s.get(start) != Some(&q) {
+            start = next_quote(start, false)?; // none before the cursor: the first one after it
+        }
+        end = next_quote(start + 1, true)?;
+    }
+    if !around {
+        return Some((start + 1, end));
+    }
+    let blank = |i: usize| s.get(i).is_some_and(|&b| b == b' ' || b == b'\t');
+    let mut end = end + 1;
+    if blank(end) {
+        while blank(end) {
+            end += 1;
+        }
+    } else {
+        while start > 0 && blank(start - 1) {
+            start -= 1;
+        }
+    }
+    Some((start, end))
+}
+
 /// Join `n` lines below `r` onto it, with single spaces (vim's J).
 fn join(doc: &mut Document, r: usize, n: usize) {
     for _ in 0..n {
@@ -971,14 +1484,23 @@ fn join(doc: &mut Document, r: usize, n: usize) {
     }
 }
 
-fn toggle_case(doc: &mut Document, a: Pos, b: Pos) {
+/// Toggle (~ g~), lower (u gu) or upper (U gU) the case of [a, b); the cursor to `a`.
+fn change_case(doc: &mut Document, a: Pos, b: Pos, how: &str) {
     let text = doc.get_text(a, b);
-    let flipped: String = text
-        .chars()
-        .map(|ch| if ch.is_lowercase() { ch.to_uppercase().collect::<String>() } else { ch.to_lowercase().collect() })
-        .collect();
-    if flipped != text {
-        doc.replace(a, b, &flipped, EditKind::Other);
+    let new: String =
+        if how.ends_with('U') {
+            text.to_uppercase()
+        } else if how.ends_with('u') {
+            text.to_lowercase()
+        } else {
+            text.chars()
+                .map(|ch| {
+                    if ch.is_lowercase() { ch.to_uppercase().collect::<String>() } else { ch.to_lowercase().collect() }
+                })
+                .collect()
+        };
+    if new != text {
+        doc.replace(a, b, &new, EditKind::Other);
     }
     doc.move_to(a, false);
 }
@@ -1215,5 +1737,274 @@ mod tests {
         assert_eq!(d.text(), "Xb cd");
         keys(&mut v, &mut d, "<ctrl+r>");
         assert_eq!(d.text(), "X");
+    }
+
+    /// (text, keys, text after, cursor after as (row, characters before it)) from the start of
+    /// the text; checked against nvim.
+    fn check(cases: &[(&str, &str, &str, (usize, usize))]) {
+        for &(text, ks, want, cur) in cases {
+            let (mut v, mut d) = setup(text, (0, 0));
+            keys(&mut v, &mut d, ks);
+            let at = (d.cur.0, d.lines[d.cur.0][..d.cur.1].chars().count());
+            assert_eq!((d.text().as_str(), at, v.mode), (want, cur, Mode::Normal), "{text:?} {ks}");
+        }
+    }
+
+    #[test]
+    fn non_ascii_digits_are_not_counts() {
+        let (mut v, mut d) = setup("abc", (0, 0));
+        for k in ["²", "x", ":", "²", "enter"] {
+            // ² is a key on some keyboards; it isn't a count or a line
+            v.key(&mut d, k, 20);
+        }
+        assert_eq!((d.text().as_str(), d.cur), ("bc", (0, 0)));
+    }
+
+    #[test]
+    fn huge_counts_are_instant_and_safe() {
+        let many = ["9"; 23].join(" "); // past any machine integer
+        for ks in [
+            "x", "X", "~", "s X esc", "r x", "h", "l", "w", "e", "b", "g e", "}", "{", "j", "n", "p", "J", "u", ".",
+            "d d", "> >", "y y",
+        ] {
+            let (mut v, mut d) = setup(&"abc def ghi\n\nfoo bar\n".repeat(50), (1, 0));
+            v.search = Some(("foo".into(), false));
+            v.register = ("ab".into(), false);
+            let start = std::time::Instant::now();
+            keys(&mut v, &mut d, &format!("{many} {ks}"));
+            assert!(start.elapsed().as_secs_f64() < 0.5, "{ks}");
+            assert!(v.mode == Mode::Normal && v.keys.is_empty(), "{ks}");
+        }
+        let ks = |k: &str| format!("{many} {k}");
+        let (x, tilde, r, w, b) = (ks("x"), ks("~"), ks("r x"), ks("w x"), format!("$ {}", ks("b x")));
+        check(&[
+            ("abc", &x, "", (0, 0)),
+            ("abc", &tilde, "ABC", (0, 2)),
+            ("abc", &r, "abc", (0, 0)),
+            ("abc def", &w, "abc de", (0, 5)),
+            ("abc def", &b, "bc def", (0, 0)),
+        ]);
+        let (mut v, mut d) = setup("ab", (0, 0));
+        keys(&mut v, &mut d, "y l");
+        assert!(matches!(keys(&mut v, &mut d, &ks("p"))[0], Action::Message(_))); // far too much text: refused
+        assert_eq!(d.text(), "ab");
+    }
+
+    #[test]
+    fn cw_on_blanks_and_word_ends() {
+        check(&[
+            ("foo  bar", "w h c w X esc", "foo Xbar", (0, 4)),
+            ("foo  bar", "l l l c w X esc", "fooXbar", (0, 3)),
+            ("foo  bar", "l l l c W X esc", "fooXbar", (0, 3)),
+            ("foo   \nbar", "l l l l c w X esc", "foo X\nbar", (0, 4)),
+            ("abc  def ghi", "l l l c 2 w X esc", "abcXghi", (0, 3)),
+            ("abc def", "l l c w X esc", "abX def", (0, 2)),
+            ("abc def ghi", "l l c 2 w X esc", "abX ghi", (0, 2)),
+            ("abc. def", "l l c w X esc", "abX. def", (0, 2)),
+            ("a b c", "c 3 w X esc", "X", (0, 0)),
+            ("abc def", "c w X esc", "X def", (0, 0)),
+        ]);
+    }
+
+    #[test]
+    fn registers_and_unsupported_keys_never_run_the_next_key() {
+        check(&[
+            ("abc", "\" a y y \" a p", "abc\nabc", (1, 0)),
+            ("abc", "\" a y y j d d \" a p", "\nabc", (1, 0)),
+            ("abc\ndef", "\" a y y j \" b y y \" a p \" b p", "abc\ndef\nabc\ndef", (3, 0)),
+            ("abc def", "\" a y w w \" A y w $ \" a p", "abc defabc def", (0, 13)),
+            ("abc def", "\" a y w \" A y y G \" a p", "abc def\nabc \nabc def", (1, 0)),
+            ("abc def", "\" _ d w p", "def", (0, 0)),
+            ("abc def", "d w \" _ x p", "eabc f", (0, 4)),
+            ("abc def", "\" a d w \" \" p", "dabc ef", (0, 4)),
+            ("abc def", "y w \" 0 p", "aabc bc def", (0, 4)),
+            ("abc def", "2 \" a y w $ \" a p", "abc defabc def", (0, 13)),
+            ("abc def", "\" a 2 y w $ \" a p", "abc defabc def", (0, 13)),
+            ("abc def", "q a x q", "bc def", (0, 0)),
+            ("abc def", "q a x q l", "bc def", (0, 1)),
+            ("abc def", "@ a", "abc def", (0, 0)),
+            ("abc def", "m a l", "abc def", (0, 1)),
+            ("abc def", "Q x", "bc def", (0, 0)),
+            ("abc def", "' a x", "bc def", (0, 0)),
+            ("abc def", "= i w x", "bc def", (0, 0)),
+            ("abc def", "z f i w x", "bc def", (0, 0)),
+            ("abc def", "d i x x", "bc def", (0, 0)),
+            ("abc def", "c i x X", "abc def", (0, 0)),
+            ("abc def", "\" ? x", "bc def", (0, 0)),
+        ]);
+        let (mut v, mut d) = setup("abc", (0, 0));
+        assert_eq!(keys(&mut v, &mut d, "q a"), [Action::Message("Macros not supported".into())]);
+        assert_eq!(keys(&mut v, &mut d, "K"), [Action::Message("K not supported".into())]);
+        assert_eq!(keys(&mut v, &mut d, "Z Z"), [Action::SaveQuit]);
+        assert_eq!(keys(&mut v, &mut d, "Z Q"), [Action::Quit]);
+        for ks in ["g ? ? x", "R x"] {
+            // rot13 and replace mode aren't there: they do nothing, then x deletes
+            let (mut v, mut d) = setup("abc def", (0, 0));
+            assert!(matches!(keys(&mut v, &mut d, ks)[0], Action::Message(_)), "{ks}");
+            assert_eq!(d.text(), "bc def", "{ks}");
+        }
+    }
+
+    #[test]
+    fn repeat_with_dot() {
+        check(&[
+            ("abc def", "d w .", "", (0, 0)),
+            ("abc def", "x .", "c def", (0, 0)),
+            ("abc def ghi", "x 3 .", "def ghi", (0, 0)),
+            ("abc def ghi", "d w 2 .", "", (0, 0)),
+            ("abc def ghi", "2 d w .", "", (0, 0)),
+            ("abc def ghi", "c w X esc w .", "X X ghi", (0, 2)),
+            ("abc def ghi", "i X esc w .", "Xabc Xdef ghi", (0, 5)),
+            ("abc def ghi", "A X esc 0 .", "abc def ghiXX", (0, 12)),
+            ("a\nb\nc\nd", "d d .", "c\nd", (0, 0)),
+            ("abc def ghi", "d w u .", "def ghi", (0, 0)),
+            ("abc", "~ .", "ABc", (0, 2)),
+            ("abc", "r x l .", "xxc", (0, 1)),
+            ("abc def", "o X esc .", "abc def\nX\nX", (2, 0)),
+            ("abc def", "y w .", "abc def", (0, 0)),
+            ("abc def", "d i w w .", " ", (0, 0)),
+            ("abc def abc", "c / a b c enter X esc w .", "XXc", (0, 1)),
+            ("abc def", "g U i w w .", "ABC DEF", (0, 4)),
+            ("abc def", "\" a d w . \" a p", "def", (0, 2)),
+            ("abc def", "v d .", "c def", (0, 0)),
+            ("abc def ghi", "v l d .", "def ghi", (0, 0)),
+            ("a\nb\nc\nd\ne", "V j d .", "e", (0, 0)),
+            ("abc def ghi", "v e c X esc w .", "X X ghi", (0, 2)),
+            ("abc def ghi", "v l r x w .", "xxc xxf ghi", (0, 4)),
+            ("abcd\nefgh\nijkl\nmnop", "l v j d .", "akl\nmnop", (0, 1)),
+            ("abc def", "v l \" a d . \" a p", "dc ef", (0, 2)),
+            ("abc def ghi", "v l U w .", "ABc DEf ghi", (0, 4)),
+        ]);
+        let (mut v, mut d) = setup("abc def", (0, 0));
+        keys(&mut v, &mut d, "c w X");
+        d.move_to((0, 0), false);
+        keys(&mut v, &mut d, "Y esc"); // the typed text isn't one run: . can't repeat it
+        assert_eq!(d.text(), "YX def");
+        assert_eq!(v.last_change, None);
+    }
+
+    #[test]
+    fn ge_goes_back_to_word_ends() {
+        check(&[
+            ("hello world", "$ g e x", "hell world", (0, 4)),
+            ("hello world", "$ 2 g e x", "ello world", (0, 0)),
+            ("hello  world", "f w g e x", "hell  world", (0, 4)),
+            ("hello world\nfoo", "j g e x", "hello worl\nfoo", (0, 9)),
+            ("foo.bar", "$ g e x", "foobar", (0, 3)),
+            ("foo bar", "$ g E x", "fo bar", (0, 2)),
+            ("a.b c.d", "$ g E x", "a. c.d", (0, 2)),
+            ("abc\n\ndef", "G g e x", "abc\n\ndef", (1, 0)),
+            ("abc", "g e x", "bc", (0, 0)),
+            ("hello world", "$ d g e", "hell", (0, 3)),
+        ]);
+    }
+
+    #[test]
+    fn quote_objects_follow_vims_rules() {
+        check(&[
+            ("say \"abc\" ok", "f c l c i \" X esc", "say \"X\" ok", (0, 5)),
+            ("say \"abc\" ok", "c i \" X esc", "say \"X\" ok", (0, 5)),
+            ("say \"abc\" ok", "f c l d a \"", "say ok", (0, 4)),
+            ("say \"abc\" ok", "f \" d a \"", "say ok", (0, 4)),
+            ("say \"abc\" ok", "f \" l d i \"", "say \"\" ok", (0, 5)),
+            ("say \"abc\" \"def\" x", "f d d i \"", "say \"abc\" \"\" x", (0, 11)),
+            ("say \"abc\" \"def\" x", "f d d a \"", "say \"abc\" x", (0, 10)),
+            ("say \"abc\" \"def\" x", "2 f \" d i \"", "say \"\" \"def\" x", (0, 5)),
+            ("say \"abc\" \"def\" x", "3 f \" d i \"", "say \"abc\" \"\" x", (0, 11)),
+            ("say \"abc\" \"def\" x", "$ d i \"", "say \"abc\" \"def\" x", (0, 16)),
+            ("say   \"abc\" ok", "f \" d a \"", "say   ok", (0, 6)),
+            ("a \"b\" c \"d\"", "f c d i \"", "a \"b\"\"d\"", (0, 5)),
+            ("x\"a\\\"b\"y", "f b d i \"", "x\"\"y", (0, 2)),
+            ("x 'a' y", "d i '", "x '' y", (0, 3)),
+            ("x `a` y", "d a `", "x y", (0, 2)),
+            ("\"abc\"  ", "d a \"", "", (0, 0)),
+            ("say \"abc", "f c d i \"", "say \"abc", (0, 7)),
+            ("say \"abc", "f c c i \" X", "say \"ac", (0, 6)),
+        ]);
+    }
+
+    #[test]
+    fn visual_put_replace_and_case() {
+        check(&[
+            ("abc def ghi", "y i w w v i w p", "abc abc ghi", (0, 6)),
+            ("abc def ghi", "y i w w v i w p $ p", "abc abc ghidef", (0, 13)),
+            ("abc def ghi", "w v i w p", "abc  ghi", (0, 4)),
+            ("abc\ndef", "v j p", "ef", (0, 0)),
+            ("abc def\nxyz", "y y w v e p", "abc \nabc def\n\nxyz", (1, 0)),
+            ("abc def\nxyz", "y i w j V p", "abc def\nabc", (1, 0)),
+            ("abc def ghi", "y w w v e P $ p", "abc abc  ghiabc ", (0, 15)),
+            ("abc def ghi", "y w w v e 2 p", "abc abc abc  ghi", (0, 11)),
+            ("abc def", "y w \" a y w w v e \" a p $ p", "abc abc def", (0, 10)),
+            ("a\nb\nc", "y y j V p", "a\na\nc", (1, 0)),
+            ("a\nb\nc", "y y j V P G p", "a\na\nc\na", (3, 0)),
+            ("abc def", "v e r x", "xxx def", (0, 0)),
+            ("abc def", "w v e r x", "abc xxx", (0, 4)),
+            ("abc\ndef", "v j r x", "xxx\nxef", (0, 0)),
+            ("abc def\nghi", "w V j r x", "xxxxxxx\nxxx", (0, 0)),
+            ("abc def", "v e U", "ABC def", (0, 0)),
+            ("ABC def", "v e u", "abc def", (0, 0)),
+            ("abc def", "w v b U", "ABC Def", (0, 0)),
+            ("abc\ndef", "j l V k U", "ABC\nDEF", (0, 1)),
+            ("abc def", "w v e ~", "abc DEF", (0, 4)),
+            ("abc def", "g U w", "ABC def", (0, 0)),
+            ("abc def", "l l g U w", "abC def", (0, 2)),
+            ("abc def", "w g U b", "ABC def", (0, 0)),
+            ("abc def", "g U i w", "ABC def", (0, 0)),
+            ("abc def", "l l g U U", "ABC DEF", (0, 0)),
+            ("abc def", "g U g U", "ABC DEF", (0, 0)),
+            ("aBc def", "g ~ ~", "AbC DEF", (0, 0)),
+            ("aBc def", "g ~ w", "AbC def", (0, 0)),
+            ("ab cd\nef", "g U j", "AB CD\nEF", (0, 0)),
+            ("abc def", "g u w", "abc def", (0, 0)),
+        ]);
+        let (mut v, mut d) = setup("abc\ndef\nghi", (0, 0));
+        keys(&mut v, &mut d, "V j >");
+        assert_eq!((d.text().as_str(), d.cur), ("\tabc\n\tdef\nghi", (0, 1))); // onto the first line (vim's 'startofline')
+    }
+
+    #[test]
+    fn percent_jumps_to_the_matching_bracket() {
+        check(&[
+            ("(a(b)c)", "%", "(a(b)c)", (0, 6)),
+            ("(a(b)c)", "l l %", "(a(b)c)", (0, 4)),
+            ("(a(b)c)", "l %", "(a(b)c)", (0, 4)),
+            ("(a(b)c)", "$ %", "(a(b)c)", (0, 0)),
+            ("x (a) y", "%", "x (a) y", (0, 4)),
+            ("x (a) y", "d %", " y", (0, 0)),
+            ("x (a) y", "$ %", "x (a) y", (0, 6)),
+            ("x [a\nb] y", "% x", "x [a\nb y", (1, 1)),
+            ("abc", "%", "abc", (0, 0)),
+            ("a(b", "%", "a(b", (0, 0)),
+            ("(a [b] c)", "f [ d %", "(a  c)", (0, 3)),
+            ("a\nb\nc\nd\ne\nf\ng\nh\ni\nj", "5 0 %", "a\nb\nc\nd\ne\nf\ng\nh\ni\nj", (4, 0)),
+        ]);
+    }
+
+    #[test]
+    fn operator_with_a_search() {
+        check(&[
+            ("abc def", "d / d e f enter", "def", (0, 0)),
+            ("abc def abc", "c / a b c enter X esc", "Xabc", (0, 0)),
+            ("abc def ghi", "$ d ? d e f enter", "abc i", (0, 4)),
+            ("abc", "d / z z enter", "abc", (0, 0)),
+        ]);
+    }
+
+    #[test]
+    fn words_split_at_script_changes_and_empty_objects() {
+        check(&[
+            ("日本語abc", "w x", "日本語bc", (0, 3)),
+            ("abc日本語", "w x", "abc本語", (0, 3)),
+            ("日本語abc def", "3 w x", "日本語abc de", (0, 8)),
+            ("日本語abc", "e x", "日本abc", (0, 2)),
+            ("日本語abc", "$ b x", "日本語bc", (0, 3)),
+            ("カタカナ漢字", "w x", "カタカナ字", (0, 4)),
+            ("한국어abc", "w x", "한국어bc", (0, 3)),
+            ("日本語abc", "d i w", "abc", (0, 0)),
+            ("", "c i w X esc", "X", (0, 0)),
+            ("", "c a w X esc", "", (0, 0)),
+            ("", "d i w", "", (0, 0)),
+            ("a\n\nb", "j c i w X esc", "a\nX\nb", (1, 0)),
+        ]);
     }
 }
