@@ -1,7 +1,7 @@
 //! The editor pane: the note being edited, its scrolling, and the keys and mouse that edit it.
 //! Drawing is in draw.rs, the switcher, link completion and prompts in popups.rs.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
@@ -10,9 +10,9 @@ use regex::Regex;
 
 use crate::clock;
 use crate::config::ViewMode;
-use crate::editor::{Document, EditKind, Pos, col_at_x, prev_boundary, row_of, text_width, wrap};
+use crate::editor::{Document, EditKind, Pos, col_at_x, prev_boundary, row_of, text_width, wrap, wrap_until};
 use crate::kitty::{Event, Mouse};
-use crate::markdown::{BlockState, Kind, TableRow, View, heading_text, highlight, line_states, link_at, tables};
+use crate::markdown::{BlockState, Blocks, Kind, TableRow, View, heading_text, line_view, link_at};
 use crate::screen::Style;
 use crate::theme::Theme;
 use crate::vault::Vault;
@@ -105,10 +105,11 @@ pub struct EditorPane {
     pub cursor_xy: Option<(i32, i32)>,
     /// how Markdown is shown
     pub view: ViewMode,
-    /// per-line block state cache: (document id, version, states, tables)
-    states: RefCell<Blocks>,
-    /// word count cache: (document id, version, words); a big note is not recounted every frame
-    words: Cell<(u64, u64, usize)>,
+    /// per-line block states and tables: (document id, splices caught up with, blocks)
+    states: RefCell<(u64, u64, Blocks)>,
+    /// word counts: (document id, splices caught up with, words per line, words); a big note is
+    /// not recounted every frame, only the lines edited
+    words: RefCell<(u64, u64, Vec<usize>, usize)>,
     doc_id: u64,
     pub dragging: bool,
     /// time, cell and position of the last click, for double clicks
@@ -117,9 +118,6 @@ pub struct EditorPane {
 }
 
 static LIST_ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*([-*+]|\d+[.)])\s").unwrap());
-
-/// Block state cache: (document id, version, each line's state, each line's table).
-type Blocks = (u64, u64, Vec<BlockState>, Vec<Option<TableRow>>);
 
 const NO_CLICK: (f64, (i32, i32), Pos) = (0.0, (-1, -1), (0, 0));
 
@@ -159,8 +157,8 @@ impl EditorPane {
             picker_rect: (0, 0, 0),
             cursor_xy: None,
             view,
-            states: RefCell::new((u64::MAX, 0, vec![], vec![])),
-            words: Cell::new((u64::MAX, 0, 0)),
+            states: RefCell::new((u64::MAX, 0, Blocks::new(&[]))),
+            words: RefCell::new((u64::MAX, 0, vec![], 0)),
             doc_id: 0,
             dragging: false,
             last_click: NO_CLICK,
@@ -249,7 +247,7 @@ impl EditorPane {
     }
 
     pub fn dirty(&self) -> bool {
-        self.doc.text() != self.saved_text
+        !self.doc.text_is(&self.saved_text)
     }
 
     /// Show Markdown another way (F3 goes to the next view).
@@ -313,27 +311,52 @@ impl EditorPane {
         (self.h - 3).max(1) as usize // header, spacer, status
     }
 
-    /// The block state (code, front matter...) of line `li`.
+    /// How many words the note has.
+    fn word_count(&self) -> usize {
+        let count = |l: &String| l.split_whitespace().count();
+        let mut w = self.words.borrow_mut();
+        let (id, splices, per_line, total) = &mut *w;
+        if (*id, *splices) != (self.doc_id, self.doc.splices) {
+            match self.doc.changed_since(*splices).filter(|_| *id == self.doc_id) {
+                Some(c) => {
+                    let old_hi = (c.hi as isize - c.delta) as usize;
+                    let new: Vec<usize> = self.doc.lines[c.lo..c.hi].iter().map(count).collect();
+                    *total = *total + new.iter().sum::<usize>() - per_line[c.lo..old_hi].iter().sum::<usize>();
+                    per_line.splice(c.lo..old_hi, new);
+                }
+                None => {
+                    *per_line = self.doc.lines.iter().map(count).collect();
+                    *total = per_line.iter().sum();
+                }
+            }
+            (*id, *splices) = (self.doc_id, self.doc.splices);
+        }
+        *total
+    }
+
     /// The block states (code, front matter, tables...) and tables of the lines, up to date.
     fn blocks(&self) -> std::cell::RefMut<'_, Blocks> {
         let mut b = self.states.borrow_mut();
-        // Keyed by the document too: every newly opened note starts again at version 0.
-        if (b.0, b.1) != (self.doc_id, self.doc.version) {
-            let states = line_states(&self.doc.lines);
-            let tables = tables(&self.doc.lines, &states);
-            *b = (self.doc_id, self.doc.version, states, tables);
+        // Keyed by the document too: every newly opened note starts again at no splices.
+        let (id, splices, blocks) = &mut *b;
+        if (*id, *splices) != (self.doc_id, self.doc.splices) {
+            match self.doc.changed_since(*splices).filter(|_| *id == self.doc_id) {
+                Some(c) => blocks.update(&self.doc.lines, c),
+                None => *blocks = Blocks::new(&self.doc.lines),
+            }
+            (*id, *splices) = (self.doc_id, self.doc.splices);
         }
-        b
+        std::cell::RefMut::map(b, |b| &mut b.2)
     }
 
     /// The block state (code, front matter, table...) of line `li`.
     fn state(&self, li: usize) -> BlockState {
-        self.blocks().2[li]
+        self.blocks().states[li]
     }
 
     /// The table line `li` is in, if any.
     fn table(&self, li: usize) -> Option<TableRow> {
-        self.blocks().3[li].clone()
+        self.blocks().tables[li].clone()
     }
 
     /// Whether line `li` shows its source: always in the raw view, in live preview only the
@@ -349,19 +372,23 @@ impl EditorPane {
 
     /// Line `li` as it is shown: in the text, or on the rendered side (`rendered`) where every
     /// line is rendered. `resolved(target)` says whether a link target exists.
-    fn view_with(&self, li: usize, rendered: bool, room: usize, resolved: &mut dyn FnMut(&str) -> bool) -> View {
+    /// `cells` (when given) is how much of a rendered line is needed: the rest is left out.
+    fn view_with(
+        &self,
+        li: usize,
+        rendered: bool,
+        room: usize,
+        cells: Option<usize>,
+        resolved: &mut dyn FnMut(&str) -> bool,
+    ) -> Rc<View> {
         let (line, state) = (&self.doc.lines[li], self.state(li));
-        let spans = highlight(line, state, resolved);
-        if rendered || !self.revealed(li) {
-            View::rendered(line, state, &spans, self.table(li).as_ref(), room)
-        } else {
-            View::source(line, &spans)
-        }
+        let rendered = rendered || !self.revealed(li);
+        line_view(line, state, rendered, self.table(li).as_ref(), room, cells.filter(|_| rendered), resolved)
     }
 
     /// Line `li` as it is shown, for layout.
-    fn view(&self, li: usize) -> View {
-        self.view_with(li, false, self.text_w(), &mut |_| true)
+    fn view(&self, li: usize) -> Rc<View> {
+        self.view_with(li, false, self.text_w(), None, &mut |_| true)
     }
 
     fn rows_of(&self, li: usize) -> usize {
@@ -372,46 +399,72 @@ impl EditorPane {
         wrap(&self.view(li).text, self.text_w()).len()
     }
 
-    fn advance(&self, (mut li, mut sub): (usize, usize), mut n: isize) -> (usize, usize) {
+    /// The first rows of line `li` as shown: until `enough(starts)` (all if it never is), and
+    /// whether they are all. A long line is wrapped only as far as it is looked at.
+    fn rows_until(&self, li: usize, enough: &dyn Fn(&[usize]) -> bool) -> (Vec<usize>, bool) {
+        if self.revealed(li) {
+            return wrap_until(&self.doc.lines[li], self.text_w(), enough);
+        }
+        wrap_until(&self.view(li).text, self.text_w(), enough)
+    }
+
+    /// Whether line `li` has a row `k`.
+    fn has_row(&self, li: usize, k: usize) -> bool {
+        self.rows_until(li, &|s| s.len() > k).0.len() > k
+    }
+
+    fn advance(&self, at: (usize, usize), n: isize) -> (usize, usize) {
+        self.advance_by(at, n).0
+    }
+
+    /// The row `n` rows down (up when negative) from `(li, sub)`, and how many it went.
+    fn advance_by(&self, (mut li, mut sub): (usize, usize), n: isize) -> ((usize, usize), isize) {
         let lines = self.doc.lines.len();
         // A position from before the text changed (e.g. reloaded shorter) starts at its line's top.
         if li >= lines {
             (li, sub) = (lines - 1, 0);
         }
-        let mut rows = self.rows_of(li);
-        if sub >= rows {
+        if !self.has_row(li, sub) {
             sub = 0;
         }
-        while n > 0 {
-            if sub + 1 < rows {
+        let mut went = 0;
+        // going down asks for the rows of a line only as far as it goes
+        let ahead = |li: usize, k: usize| self.rows_until(li, &|s| s.len() > k + n.unsigned_abs());
+        let (mut starts, mut done) = ahead(li, sub + 1);
+        while went < n {
+            if sub + 1 >= starts.len() && !done {
+                (starts, done) = ahead(li, sub + 1);
+            }
+            if sub + 1 < starts.len() {
                 sub += 1;
             } else if li + 1 < lines {
                 (li, sub) = (li + 1, 0);
-                rows = self.rows_of(li);
+                (starts, done) = ahead(li, 1);
             } else {
                 break;
             }
-            n -= 1;
+            went += 1;
         }
-        while n < 0 {
+        while went > n {
             if sub > 0 {
                 sub -= 1;
             } else if li > 0 {
                 li -= 1;
-                rows = self.rows_of(li);
-                sub = rows - 1;
+                sub = self.rows_of(li) - 1;
             } else {
                 break;
             }
-            n += 1;
+            went -= 1;
         }
-        (li, sub)
+        ((li, sub), went)
     }
 
     fn cursor_vrow(&self) -> (usize, usize) {
         let (r, c) = self.doc.cur;
         let view = self.view(r);
-        (r, row_of(&wrap(&view.text, self.text_w()), view.to_text(c)))
+        let c = view.to_text(c);
+        let (starts, _) = wrap_until(&view.text, self.text_w(), &|s| s.last().is_some_and(|&l| l > c));
+        (r, row_of(&starts, c))
     }
 
     fn scroll_to_cursor(&mut self) {
@@ -425,9 +478,14 @@ impl EditorPane {
 
     fn clamp_top(&mut self) {
         let r = self.doc.lines.len() - 1;
-        let last = (r, self.rows_of(r) - 1);
-        self.top = self.top.min(self.advance(last, -((self.text_rows() / 3) as isize)));
-        if self.top.0 >= self.doc.lines.len() || self.top.1 >= self.rows_of(self.top.0) {
+        let third = (self.text_rows() / 3) as isize;
+        // the end shows a third of the way down at most; going down from the top tells (and
+        // wraps a long line only as far as the screen shows it)
+        if self.top.0 > r || self.advance_by(self.top, third).1 < third {
+            let last = (r, self.rows_of(r) - 1);
+            self.top = self.top.min(self.advance(last, -third));
+        }
+        if self.top.0 >= self.doc.lines.len() || !self.has_row(self.top.0, self.top.1) {
             self.top = (self.top.0.min(r), 0);
         }
     }
@@ -1337,6 +1395,30 @@ mod tests {
         p.message.clear();
         let s = draw(&mut p, &v);
         assert!(s.row_text(19).contains("ctrl+enter"));
+    }
+
+    /// Typing in a very long line reads it again only around the edit, in every view: a key
+    /// costs the same in a line of a megabyte as in one of a few kilobytes.
+    #[test]
+    fn typing_in_a_long_line_reads_only_around_the_edit() {
+        let (_d, v) = vault();
+        let words = "lorem ipsum dolor sit amet, a [[Link]] with **bold** and `code` and *it* plus 日本語 text. ";
+        let line = words.repeat(300_000 / words.len());
+        for view in ViewMode::ALL {
+            for at in [0, line.len() / 2, line.len()] {
+                let mut p = pane_sized(&v, &format!("# Long\n\n{line}\n\n{line}"), (2, at), 80, 24);
+                p.set_view(view);
+                crate::editor::READ.set(0);
+                for _ in 0..10 {
+                    typed(&mut p, &v, "Q");
+                    draw(&mut p, &v);
+                }
+                let read = crate::editor::READ.get();
+                assert!(read < 10 * 20_000, "{view:?} at {at}: read {read} bytes for 10 keys");
+                let s = draw(&mut p, &v);
+                assert!((0..24).any(|y| s.row_text(y).contains("QQQQQQQQQQ")), "{view:?} at {at}");
+            }
+        }
     }
 
     #[test]

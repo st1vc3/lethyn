@@ -1,10 +1,9 @@
 //! Drawing the editor pane: header, soft-wrapped Markdown text, selection and status bar.
 
 use std::collections::HashMap;
-use std::rc::Rc;
 
 use crate::clock;
-use crate::editor::{Pos, Widths, text_width, wrap};
+use crate::editor::{Pos, Widths, text_width, wrap_until};
 use crate::markdown::{BlockState, Kind, View, fit_width};
 use crate::plural;
 use crate::screen::{Style, Surface};
@@ -230,9 +229,14 @@ impl EditorPane {
         let bottom = self.h - 1;
         while row < bottom && li < self.doc.lines.len() {
             let state = self.state(li);
-            let view = Rc::new(self.view_with(li, rendered, tw, &mut is_resolved));
+            // the rendered side shows each line from its first row: a long one is rendered only
+            // as far as the rows left take
+            let cells = rendered.then(|| (bottom - row + 2) as usize * tw);
+            let view = self.view_with(li, rendered, tw, cells, &mut is_resolved);
             let text = &view.text;
-            let starts = wrap(text, tw);
+            // a long line is wrapped only as far as the rows left show it
+            let need = sub + (bottom - row) as usize + 1;
+            let (starts, all) = wrap_until(text, tw, &|s| s.len() > need);
             // rendered text draws a horizontal rule across the text column
             let rule = view.pieces.first().is_some_and(|p| p.kind == Kind::Hr && !p.verbatim);
             for k in sub..starts.len() {
@@ -241,7 +245,7 @@ impl EditorPane {
                 }
                 let a = starts[k];
                 let b = starts.get(k + 1).copied().unwrap_or(text.len());
-                let last_row = k == starts.len() - 1;
+                let last_row = all && k == starts.len() - 1;
                 if state == BlockState::Code {
                     s.fill(tx - 1, row, tw as i32 + 2, self.styles[&Kind::CodeBlock], ' ');
                 }
@@ -249,12 +253,8 @@ impl EditorPane {
                     s.fill(tx, row, tw as i32, self.styles[&Kind::Hr], '─');
                 } else {
                     let mut x = tx;
-                    for (i, p) in view.pieces.iter().enumerate() {
-                        let end = view.pieces.get(i + 1).map_or(text.len(), |n| n.at);
-                        let (lo, hi) = (p.at.max(a), end.min(b));
-                        if lo < hi {
-                            x = s.put(x, row, &text[lo..hi], self.styles[&p.kind], right);
-                        }
+                    for (lo, hi, p) in view.pieces_in(a, b) {
+                        x = s.put(x, row, &text[lo..hi], self.styles[&p.kind], right);
                     }
                 }
                 if let Some(sel) = sel {
@@ -342,11 +342,7 @@ impl EditorPane {
             }
         }
         let (r, c) = self.doc.cur;
-        let (id, version, mut words) = self.words.get();
-        if (id, version) != (self.doc_id, self.doc.version) {
-            words = self.doc.lines.iter().map(|l| l.split_whitespace().count()).sum();
-            self.words.set((self.doc_id, self.doc.version, words));
-        }
+        let words = self.word_count();
         let links = self.note.as_ref().and_then(|n| vault.notes.get(n)).map_or(0, |n| n.links.len());
         let col = self.doc.lines[r][..c].chars().count();
         let mut parts = vec![

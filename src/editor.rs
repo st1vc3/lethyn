@@ -6,6 +6,8 @@
 //! measure terminal cells (wide CJK/emoji take two, tabs take TAB). Nothing here touches the
 //! terminal.
 
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -53,7 +55,7 @@ pub fn glyph(ch: char) -> char {
 /// cluster: an emoji sequence takes two cells however many characters it is made of (❤️ is ❤
 /// plus U+FE0F, 👍🏽 a hand plus a skin tone, 👩‍💻 two emoji joined by U+200D, 🇯🇵 two letters).
 /// Feed the characters of a text in order.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Widths {
     /// cells of the cluster so far (0: none open)
     cluster: usize,
@@ -152,41 +154,243 @@ pub fn cluster_start(s: &str, i: usize) -> usize {
     if i >= s.len() { s.len() } else { prev_cluster(s, next_boundary(s, i)) }
 }
 
+/// Lines this long (in bytes) or longer are wrapped through `WRAPPED`.
+const LONG_LINE: usize = 2048;
+
+/// A long line as last wrapped, as far as its rows were needed: wrapping it again after an edit
+/// only redoes the rows around the edit, and only the rows shown (or the cursor is in) are found,
+/// so typing in a line of a megabyte costs what typing in a short one does.
+struct Wrapped {
+    line: String,
+    width: usize,
+    starts: Vec<usize>,
+    /// where finding more rows goes on; None once all are found
+    resume: Option<Resume>,
+}
+
+/// Where finding the rows of a line stands: before the character at `at`.
+#[derive(Clone, Copy)]
+struct Resume {
+    at: usize,
+    row_start: usize,
+    col: usize,
+    /// where a row may start (the cluster after a space)
+    brk: Option<usize>,
+    /// where the character cluster being read starts
+    cluster: usize,
+    after_space: bool,
+    widths: Widths,
+}
+
+impl Resume {
+    /// At the start of a row.
+    fn row(at: usize) -> Resume {
+        Resume { at, row_start: at, col: 0, brk: None, cluster: at, after_space: false, widths: Widths::default() }
+    }
+
+    fn moved(self, delta: isize) -> Resume {
+        let m = |i: usize| (i as isize + delta) as usize;
+        Resume { at: m(self.at), row_start: m(self.row_start), brk: self.brk.map(m), cluster: m(self.cluster), ..self }
+    }
+}
+
+thread_local! {
+    /// The long lines wrapped most recently, the latest first.
+    static WRAPPED: RefCell<VecDeque<Wrapped>> = const { RefCell::new(VecDeque::new()) };
+    /// Bytes of lines wrapped and scanned for Markdown: tests check that an edit of a long line
+    /// reads it again only around the edit.
+    pub static READ: Cell<usize> = const { Cell::new(0) };
+}
+
+pub fn read(bytes: usize) {
+    if cfg!(test) {
+        READ.set(READ.get() + bytes);
+    }
+}
+
 /// Start offsets of the visual rows of `line` soft-wrapped at `width` cells.
 /// Breaks after spaces when possible; spaces that overflow hang off the row's end.
 pub fn wrap(line: &str, width: usize) -> Vec<usize> {
+    wrap_until(line, width, &|_| false).0
+}
+
+/// The first rows of `line` wrapped at `width`: at least until `enough(starts)` (all of them if
+/// it never is), and whether they are all.
+pub fn wrap_until(line: &str, width: usize, enough: &dyn Fn(&[usize]) -> bool) -> (Vec<usize>, bool) {
     let width = width.max(2);
     if line.len() <= width && line.is_ascii() && !line.contains('\t') {
-        return vec![0];
+        return (vec![0], true);
     }
-    let mut starts = vec![0];
-    let (mut row_start, mut col, mut brk) = (0usize, 0usize, None::<usize>);
-    let mut widths = Widths::default();
-    let mut cluster = 0; // where the character cluster being read starts
-    let mut after_space = false;
-    for (i, ch) in line.char_indices() {
-        let (w, joins) = widths.next(ch);
-        if !joins {
-            if after_space {
-                brk = Some(i); // a row may start at the cluster after a space
+    if line.len() < LONG_LINE {
+        let (mut starts, mut resume) = (vec![0], Some(Resume::row(0)));
+        wrap_more(line, width, &mut starts, &mut resume, &|_| false, None);
+        return (starts, true);
+    }
+    WRAPPED.with_borrow_mut(|cache| {
+        if let Some(i) = cache.iter().position(|w| w.width == width && w.line == line) {
+            let w = cache.remove(i).unwrap();
+            cache.push_front(w);
+        } else {
+            // an edit of a line wrapped before: start two rows before it (the row before may
+            // have ended at a character in its row) and stop where the rows meet the old ones
+            // again; the old line stays kept, another line may still be it (a copy, or one undo
+            // away)
+            let base = (cache.iter().enumerate())
+                .filter(|(_, w)| w.width == width)
+                .map(|(i, w)| (i, common_ends(&w.line, line)))
+                .max_by_key(|&(_, (head, tail))| head + tail)
+                .filter(|&(_, (head, tail))| head + tail >= line.len() / 2);
+            let (mut starts, mut resume) = (vec![0], Some(Resume::row(0)));
+            if let Some((i, (head, tail))) = base {
+                let old = &cache[i];
+                let k = row_of(&old.starts, head).saturating_sub(2);
+                (starts, resume) = (old.starts[..=k].to_vec(), Some(Resume::row(old.starts[k])));
+                let delta = line.len() as isize - old.line.len() as isize;
+                let old = Some((&old.starts[..], old.resume, line.len() - tail, delta));
+                wrap_more(line, width, &mut starts, &mut resume, enough, old);
             }
-            cluster = i;
-            after_space = ch == ' ';
+            cache.truncate(7);
+            cache.push_front(Wrapped { line: line.to_string(), width, starts, resume });
+        }
+        let w = &mut cache[0];
+        wrap_more(&w.line, width, &mut w.starts, &mut w.resume, enough, None);
+        (w.starts.clone(), w.resume.is_none())
+    })
+}
+
+/// Find more rows of `line`, from `resume` on, until `enough(starts)` or the end. With `old` (the
+/// rows found of the line before an edit, where they stopped, where the line's bytes from then on
+/// were as they are, and how far they moved), stop where a row starts where one did before past
+/// it: the rows after it are the old ones, moved.
+fn wrap_more(
+    line: &str,
+    width: usize,
+    starts: &mut Vec<usize>,
+    resume: &mut Option<Resume>,
+    enough: &dyn Fn(&[usize]) -> bool,
+    old: Option<(&[usize], Option<Resume>, usize, isize)>,
+) {
+    let Some(mut r) = *resume else { return };
+    if enough(starts) {
+        return;
+    }
+    let (from, mut pushed) = (r.at, false);
+    for (i, ch) in line[r.at..].char_indices() {
+        let i = from + i;
+        let (w, joins) = r.widths.next(ch);
+        if !joins {
+            if r.after_space {
+                r.brk = Some(i); // a row may start at the cluster after a space
+            }
+            r.cluster = i;
+            r.after_space = ch == ' ';
         }
         // a cluster that widens (❤ then U+FE0F) at the row's end moves to the next row whole
-        if col + w > width && cluster > row_start && ch != ' ' {
-            let cut = match brk {
-                Some(b) if b > row_start => b,
-                _ => cluster,
+        if r.col + w > width && r.cluster > r.row_start && ch != ' ' {
+            let mut cut = match r.brk {
+                Some(b) if b > r.row_start => b,
+                _ => r.cluster,
             };
-            starts.push(cut);
-            row_start = cut;
-            brk = None;
-            col = text_width(&line[cut..i]);
+            pushed = true;
+            loop {
+                starts.push(cut);
+                if let Some((old, old_resume, same, delta)) = old
+                    && cut >= same
+                    && let Ok(k) = old.binary_search(&((cut as isize - delta) as usize))
+                {
+                    starts.extend(old[k + 1..].iter().map(|&s| (s as isize + delta) as usize));
+                    *resume = old_resume.map(|o| o.moved(delta));
+                    read(cut - from);
+                    return;
+                }
+                (r.row_start, r.brk, r.col) = (cut, None, text_width(&line[cut..i]));
+                // after the break at a space, the row may still not take this cluster (a tab):
+                // then it starts the next one, as it would starting a row
+                if r.col + w > width && r.cluster > cut {
+                    cut = r.cluster;
+                } else {
+                    break;
+                }
+            }
         }
-        col += w;
+        r.col += w;
+        if std::mem::take(&mut pushed) && enough(starts) {
+            r.at = i + ch.len_utf8();
+            *resume = Some(r);
+            read(r.at - from);
+            return;
+        }
     }
-    starts
+    *resume = None;
+    read(line.len() - from);
+}
+
+/// The lengths in bytes of the longest start and end `a` and `b` share, which don't overlap in
+/// either and end on character boundaries.
+pub fn common_ends(a: &str, b: &str) -> (usize, usize) {
+    let (x, y) = (a.as_bytes(), b.as_bytes());
+    let n = x.len().min(y.len());
+    // whole blocks first: a block compare is a memcmp
+    let mut head =
+        (0..n / 64).find(|&k| x[k * 64..k * 64 + 64] != y[k * 64..k * 64 + 64]).map_or(n / 64 * 64, |k| k * 64);
+    head += x[head..n].iter().zip(&y[head..n]).take_while(|(p, q)| p == q).count();
+    while !a.is_char_boundary(head) {
+        head -= 1;
+    }
+    let room = n - head;
+    let (xe, ye) = (&x[x.len() - room..], &y[y.len() - room..]);
+    let blocks = (1..=room / 64)
+        .find(|&k| xe[room - k * 64..room - k * 64 + 64] != ye[room - k * 64..room - k * 64 + 64])
+        .map_or(room / 64, |k| k - 1);
+    let mut tail = blocks * 64;
+    tail += xe[..room - tail].iter().rev().zip(ye[..room - tail].iter().rev()).take_while(|(p, q)| p == q).count();
+    while !a.is_char_boundary(a.len() - tail) {
+        tail -= 1;
+    }
+    (head, tail)
+}
+
+/// How many rows past the ones asked for `Rows` finds.
+const ROWS_AHEAD: usize = 64;
+
+/// The rows of a line wrapped at a width, found only as far as they are asked for.
+pub struct Rows<'a> {
+    line: &'a str,
+    width: usize,
+    starts: Vec<usize>,
+    done: bool,
+}
+
+impl<'a> Rows<'a> {
+    pub fn new(line: &'a str, width: usize) -> Rows<'a> {
+        Rows { line, width, starts: vec![0], done: false }
+    }
+
+    /// Find rows until `enough`, and some more (so stepping row by row asks again seldom).
+    fn more(&mut self, enough: &dyn Fn(&[usize]) -> bool) {
+        if !self.done && !enough(&self.starts) {
+            let ahead = |s: &[usize]| s.len() > ROWS_AHEAD && enough(&s[..s.len() - ROWS_AHEAD]);
+            (self.starts, self.done) = wrap_until(self.line, self.width, &ahead);
+        }
+    }
+
+    /// Where row `k` starts, if there is one.
+    pub fn start(&mut self, k: usize) -> Option<usize> {
+        self.more(&|s| s.len() > k);
+        self.starts.get(k).copied()
+    }
+
+    /// The row that holds column `c`.
+    pub fn row_of(&mut self, c: usize) -> usize {
+        self.more(&|s| s.last().is_some_and(|&l| l > c));
+        row_of(&self.starts, c)
+    }
+
+    /// How many rows there are.
+    pub fn len(&mut self) -> usize {
+        self.more(&|_| false);
+        self.starts.len()
+    }
 }
 
 /// Index of the visual row (from `wrap`) that holds column `c`.
@@ -242,6 +446,18 @@ struct Step {
 /// The most undo steps kept.
 const UNDO_STEPS: usize = 500;
 
+/// The most recent line changes a document remembers for `changed_since`.
+const CHANGES: usize = 64;
+
+/// Lines lo..hi of the text stand where lines lo..(hi - delta) stood before some edits: all the
+/// others are as they were, the ones after hi moved by delta.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Changed {
+    pub lo: usize,
+    pub hi: usize,
+    pub delta: isize,
+}
+
 pub struct Document {
     pub lines: Vec<String>,
     pub cur: Pos,
@@ -250,6 +466,10 @@ pub struct Document {
     /// visual column kept across vertical moves
     pub goal_x: Option<usize>,
     pub version: u64,
+    /// how many times lines were replaced, and the latest of those changes: (first line, lines
+    /// before, lines after). Caches of per-line work (block states, word counts) catch up from them.
+    pub splices: u64,
+    changes: VecDeque<(usize, usize, usize)>,
     undo: Vec<Step>,
     redo: Vec<Step>,
     /// (kind, time, cursor) of the open undo group
@@ -272,6 +492,8 @@ impl Document {
             anchor: None,
             goal_x: None,
             version: 0,
+            splices: 0,
+            changes: Default::default(),
             undo: vec![],
             redo: vec![],
             group: None,
@@ -281,6 +503,20 @@ impl Document {
 
     pub fn text(&self) -> String {
         self.lines.join("\n")
+    }
+
+    /// Whether the text is `text` (without joining the lines: a big note is checked every frame).
+    pub fn text_is(&self, text: &str) -> bool {
+        let mut rest = text.as_bytes();
+        for (i, line) in self.lines.iter().enumerate() {
+            if i > 0 {
+                let Some(r) = rest.strip_prefix(b"\n") else { return false };
+                rest = r;
+            }
+            let Some(r) = rest.strip_prefix(line.as_bytes()) else { return false };
+            rest = r;
+        }
+        rest.is_empty()
     }
 
     /// Replace everything (e.g. reloaded from disk) as one undoable step.
@@ -397,7 +633,39 @@ impl Document {
             }
         }
         step.len = step.len.map(|len| len - (b - a) + new.len());
+        self.note_change(a, b - a, new.len());
         self.lines.splice(a..b, new);
+    }
+
+    fn note_change(&mut self, at: usize, before: usize, after: usize) {
+        self.splices += 1;
+        if self.changes.len() == CHANGES {
+            self.changes.pop_front();
+        }
+        self.changes.push_back((at, before, after));
+    }
+
+    /// Which lines changed since the document had made `since` splices (see `splices`), or None
+    /// when that is longer ago than it remembers.
+    pub fn changed_since(&self, since: u64) -> Option<Changed> {
+        let n = usize::try_from(self.splices.checked_sub(since)?).ok()?;
+        if n > self.changes.len() {
+            return None;
+        }
+        let mut out: Option<Changed> = None;
+        for &(a, before, after) in self.changes.range(self.changes.len() - n..) {
+            let grow = after as isize - before as isize;
+            out = Some(match out {
+                None => Changed { lo: a, hi: a + after, delta: grow },
+                // lines after the replaced ones move; the union of both ranges changed
+                Some(c) => Changed {
+                    lo: c.lo.min(a),
+                    hi: (a + after).max(if c.hi > a + before { (c.hi as isize + grow) as usize } else { c.hi.min(a) }),
+                    delta: c.delta + grow,
+                },
+            });
+        }
+        Some(out.unwrap_or(Changed { lo: 0, hi: 0, delta: 0 }))
     }
 
     fn extend_group(&mut self, kind: EditKind) {
@@ -581,6 +849,7 @@ impl Document {
     /// Put back what a step remembers; returns the step that goes the other way.
     fn restore(&mut self, s: Step) -> Step {
         let (at, len) = (s.at, s.len.map(|_| s.lines.len()));
+        self.note_change(at, s.len.unwrap_or(0), s.lines.len());
         let lines = self.lines.splice(at..at + s.len.unwrap_or(0), s.lines).collect();
         let back = Step { at, len, lines, cur: self.cur, anchor: self.anchor };
         (self.cur, self.anchor) = (s.cur, s.anchor);
@@ -656,23 +925,24 @@ impl Document {
     /// Move by `rows` visual (wrapped) rows, keeping the visual column.
     pub fn vertical(&mut self, rows: isize, width: usize, select: bool) {
         let (mut r, c) = self.cur;
-        let mut starts = wrap(&self.lines[r], width);
-        let mut k = row_of(&starts, c);
-        let goal = *self.goal_x.get_or_insert_with(|| text_width(&self.lines[r][starts[k]..c]));
+        let mut starts = Rows::new(&self.lines[r], width);
+        let mut k = starts.row_of(c);
+        let a = starts.start(k).unwrap();
+        let goal = *self.goal_x.get_or_insert_with(|| text_width(&self.lines[r][a..c]));
         let down = rows > 0;
         for _ in 0..rows.unsigned_abs() {
-            if down && k + 1 < starts.len() {
+            if down && starts.start(k + 1).is_some() {
                 k += 1;
             } else if !down && k > 0 {
                 k -= 1;
             } else if !down && r > 0 {
                 r -= 1;
-                starts = wrap(&self.lines[r], width);
+                starts = Rows::new(&self.lines[r], width);
                 k = starts.len() - 1;
             } else if down && r + 1 < self.lines.len() {
                 r += 1;
                 k = 0;
-                starts = wrap(&self.lines[r], width);
+                starts = Rows::new(&self.lines[r], width);
             } else {
                 // Past the first/last row: go to the very start/end, like most editors.
                 let p = if down { (r, self.lines[r].len()) } else { (r, 0) };
@@ -680,8 +950,9 @@ impl Document {
             }
         }
         let line = &self.lines[r];
-        let end = if k + 1 < starts.len() { prev_cluster(line, starts[k + 1]) } else { line.len() };
-        let col = col_at_x(line, starts[k], end.max(starts[k]), goal as i64);
+        let (a, next) = (starts.start(k).unwrap(), starts.start(k + 1));
+        let end = next.map_or(line.len(), |n| prev_cluster(line, n));
+        let col = col_at_x(line, a, end.max(a), goal as i64);
         self.move_to_keep((r, col), select, true);
     }
 
@@ -689,20 +960,21 @@ impl Document {
     pub fn home(&mut self, select: bool, width: usize) {
         let (r, c) = self.cur;
         let line = &self.lines[r];
-        let starts = wrap(line, width);
-        let k = row_of(&starts, c);
+        let mut rows = Rows::new(line, width);
+        let k = rows.row_of(c);
         let indent = line.len() - line.trim_start().len();
-        let target = if k == 0 { if c != indent { indent } else { 0 } } else { starts[k] };
+        let target = if k == 0 { if c != indent { indent } else { 0 } } else { rows.start(k).unwrap() };
         self.move_to((r, target), select);
     }
 
     pub fn end(&mut self, select: bool, width: usize) {
         let (r, c) = self.cur;
         let line = &self.lines[r];
-        let starts = wrap(line, width);
-        let k = row_of(&starts, c);
-        let mut target = if k + 1 < starts.len() { prev_cluster(line, starts[k + 1]) } else { line.len() };
-        if target == c && k + 1 < starts.len() {
+        let mut rows = Rows::new(line, width);
+        let k = rows.row_of(c);
+        let next = rows.start(k + 1);
+        let mut target = next.map_or(line.len(), |n| prev_cluster(line, n));
+        if target == c && next.is_some() {
             target = line.len();
         }
         self.move_to((r, target), select);
@@ -1130,6 +1402,53 @@ mod tests {
         }
         assert_eq!(glyph('\u{378}'), '\u{FFFD}'); // unassigned
         assert_eq!(char_width('\u{3000}'), 2);
+    }
+
+    /// All the rows of `line`, found from scratch.
+    fn wrapped_whole(line: &str, width: usize) -> Vec<usize> {
+        let (mut starts, mut resume) = (vec![0], Some(Resume::row(0)));
+        wrap_more(line, width.max(2), &mut starts, &mut resume, &|_| false, None);
+        starts
+    }
+
+    /// Long lines edited at random, their rows asked for as far as a screen needs: each is
+    /// what wrapping the whole line from scratch finds.
+    #[test]
+    fn an_edited_long_line_wraps_as_if_wrapped_whole() {
+        const BITS: &[&str] =
+            &["a", "bc", " ", "  ", "日", "e\u{301}", "❤\u{fe0f}", "👩\u{200d}💻", "🇯🇵", "\t", "word "];
+        let mut rng = crate::pyrandom::PyRandom::new(3);
+        for _ in 0..20 {
+            let width = rng.randint(2, 30);
+            let mut line: String = (0..1500).map(|_| *rng.choice(BITS)).collect();
+            for _ in 0..50 {
+                let chars: Vec<usize> = line.char_indices().map(|(i, _)| i).chain([line.len()]).collect();
+                let k = rng.randbelow(chars.len());
+                let (i, j) = (chars[k], chars[(k + rng.randint(0, 3)).min(chars.len() - 1)]);
+                let bits: String = (0..rng.randint(0, 3)).map(|_| *rng.choice(BITS)).collect();
+                line = format!("{}{bits}{}", &line[..i], &line[j..]);
+                let whole = wrapped_whole(&line, width);
+                let mut rows = Rows::new(&line, width);
+                match rng.randbelow(3) {
+                    0 => assert_eq!(rows.row_of(i), row_of(&whole, i)),
+                    1 => {
+                        let k = rng.randbelow(whole.len() + 2);
+                        assert_eq!(rows.start(k), whole.get(k).copied());
+                    }
+                    _ => assert_eq!(wrap(&line, width), whole),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn text_is_compares_the_whole_text() {
+        for text in ["", "a", "a\nb", "\n", "a\n\nb\n"] {
+            let doc = Document::new(text);
+            for other in ["", "a", "a\nb", "\n", "a\n\nb\n", "a\nb\n", "ab", "a\n"] {
+                assert_eq!(doc.text_is(other), doc.text() == other, "{text:?} {other:?}");
+            }
+        }
     }
 
     #[test]

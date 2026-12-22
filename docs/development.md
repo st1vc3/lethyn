@@ -50,6 +50,12 @@ that the declared minimum Rust (1.88) still builds it. Pushing a `v*` tag runs
 `.github/workflows/release.yml`: the source tarball for Homebrew, binaries for macOS and Linux
 (arm64 and x86-64), and their SHA-256 sums, published as a GitHub release.
 
+Typing stays as quick in a line of a megabyte, or a note of 100,000 lines, as in a short note.
+A long line's rows and highlighting are kept: after an edit they are found again only from just
+before it until they meet the old ones, and rows only as far as the screen shows them. Block
+states (code, front matter, tables) and word counts catch up from the lines an edit changed.
+`cargo test --release print_long_line_costs -- --ignored --nocapture` prints the cost of a key.
+
 If a note can't be saved (read-only folder, full disk), the editor keeps the text and retries;
 quitting then writes it to `~/.local/state/lethyn/unsaved/` and says where.
 
