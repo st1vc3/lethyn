@@ -9,42 +9,43 @@
 use std::sync::LazyLock;
 
 use regex::Regex;
-use unicode_general_category::{GeneralCategory, get_general_category};
-use unicode_width::UnicodeWidthChar;
 
 use crate::clock;
+use crate::width_table::RANGES;
 
 pub const TAB: usize = 4;
 pub type Pos = (usize, usize);
 
 static LIST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\s*)([-*+]|\d+[.)])(\s+)(\[[ xX]\]\s+)?").unwrap());
 
+/// The kind of every code point (see width_table.rs), expanded from its ranges on first use: one
+/// lookup per character, as `char_width` is on every path that lays text out.
+static KINDS: LazyLock<Box<[u8]>> = LazyLock::new(|| {
+    let mut kinds = vec![0; 0x110000].into_boxed_slice();
+    for (i, &(first, kind)) in RANGES.iter().enumerate() {
+        let end = RANGES.get(i + 1).map_or(0x110000, |r| r.0);
+        kinds[first as usize..end as usize].fill(kind);
+    }
+    kinds
+});
+
+/// The cells `ch` takes on its own (a cluster may take fewer: see `Widths`).
 pub fn char_width(ch: char) -> usize {
-    if ch == '\t' {
-        return TAB;
+    match ch {
+        ' '..='~' => 1,
+        '\t' => TAB,
+        _ => (KINDS[ch as usize] & 3) as usize,
     }
-    let o = ch as u32;
-    if o < 32 || (0x7F..0xA0).contains(&o) {
-        return 1; // rendered as a replacement glyph
-    }
-    if matches!(o, 0x200B | 0x200C | 0x200D | 0xFE0F) {
-        return 0;
-    }
-    match get_general_category(ch) {
-        // other invisible format characters (bidi controls, U+FEFF, soft hyphen) are drawn as
-        // a replacement glyph: sent raw, a bidi control reorders what the terminal shows
-        GeneralCategory::Format => 1,
-        GeneralCategory::NonspacingMark | GeneralCategory::EnclosingMark => 0,
-        // Hangul vowels and finals join the syllable before
-        _ if (0x1160..=0x11FF).contains(&o) || (0xD7B0..=0xD7FF).contains(&o) => 0,
-        // wide (East Asian Wide or Fullwidth) or one cell, like the Python version
-        _ => {
-            if ch.width().unwrap_or(1) >= 2 {
-                2
-            } else {
-                1
-            }
-        }
+}
+
+/// What the terminal is sent for `ch`: U+FFFD for a control or invisible format character (sent
+/// raw, a bidi control reorders what the terminal shows), a space for other blank ones (e.g.
+/// no-break space), else `ch` itself.
+pub fn glyph(ch: char) -> char {
+    match KINDS[ch as usize] >> 2 {
+        0 => ch,
+        1 => '\u{FFFD}',
+        _ => ' ',
     }
 }
 
@@ -1101,6 +1102,34 @@ mod tests {
         for ch in ['\u{fe0e}', '\u{301}', '\u{1160}', '\u{d7b0}', '\u{20e3}', '\u{200d}'] {
             assert_eq!(char_width(ch), 0, "{ch:?}");
         }
+    }
+
+    /// FNV-1a of the cells and drawn form of every character: the Python version checks the same
+    /// value, so the two lay text out alike. Regenerate both tables with scripts/gen_width.py.
+    #[test]
+    fn width_map_matches_the_python_version() {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for ch in (0..0x110000).filter_map(char::from_u32) {
+            let drawn = match glyph(ch) {
+                g if g == ch => 0,
+                '\u{FFFD}' => 1,
+                _ => 2,
+            };
+            hash = (hash ^ (char_width(ch) | drawn << 4) as u64).wrapping_mul(0x100_0000_01b3);
+        }
+        assert_eq!(hash, 0xdf20_9530_dda7_5313, "{hash:#x}");
+    }
+
+    #[test]
+    fn unprintable_characters_draw_as_a_replacement_or_a_space() {
+        for (ch, drawn) in [('a', 'a'), ('\u{1}', '\u{FFFD}'), ('\u{202e}', '\u{FFFD}'), ('\u{e000}', '\u{FFFD}')] {
+            assert_eq!(glyph(ch), drawn, "{ch:?}");
+        }
+        for ch in ['\u{a0}', '\u{3000}', '\u{2028}', '\n'] {
+            assert_eq!(glyph(ch), ' ', "{ch:?}");
+        }
+        assert_eq!(glyph('\u{378}'), '\u{FFFD}'); // unassigned
+        assert_eq!(char_width('\u{3000}'), 2);
     }
 
     #[test]

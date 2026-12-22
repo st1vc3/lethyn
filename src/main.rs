@@ -20,6 +20,7 @@ mod screen;
 mod theme;
 mod vault;
 mod vim;
+mod width_table;
 
 use std::io::{IsTerminal, Read, Write};
 use std::os::fd::AsFd;
