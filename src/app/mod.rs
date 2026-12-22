@@ -25,7 +25,7 @@ use crate::markdown::{find_footnote, footnote_at, heading_link_at};
 use crate::pane::{EditorPane, PromptKind};
 use crate::screen::{Style, Surface};
 use crate::theme::Theme;
-use crate::vault::{Edges, UNRESOLVED, Vault};
+use crate::vault::{Edges, UNRESOLVED, Vault, note_name};
 
 mod input;
 mod notes_ops;
@@ -373,7 +373,9 @@ impl App {
             return;
         }
         let text = self.pane.doc.text();
-        if let Err(e) = self.vault.save(&note, &text) {
+        let saved = self.vault.save(&note, &text);
+        self.report_conflicts();
+        if let Err(e) = saved {
             self.pane.flash(&format!("Could not save: {} · your edits are kept, retrying", strerror(&e)));
             self.save_due = Some(self.now + SAVE_RETRY);
             return;
@@ -381,6 +383,15 @@ impl App {
         self.pane.saved_text = text;
         self.save_due = None;
         self.sync_links();
+    }
+
+    /// Tell the user about copies kept of notes that changed on disk under their edits.
+    fn report_conflicts(&mut self) {
+        let Some(copy) = self.vault.conflicts.pop() else { return };
+        self.vault.conflicts.clear();
+        self.vault.scan();
+        self.resync(self.pane.note.clone().as_deref());
+        self.pane.flash(&format!("Changed on disk: that version is “{}”", note_name(&copy)));
     }
 
     /// The last chance before exiting: save, and if that fails, put the text where the user can
@@ -435,7 +446,17 @@ impl App {
                 self.pane.flash("Reloaded: changed on disk");
             } else if self.pane.dirty() {
                 self.vault.set_links(note, &self.pane.text_for_links());
-                self.pane.flash("Changed on disk; keeping your edits");
+                match self.vault.keep_conflict(note) {
+                    Ok(copy) => {
+                        self.vault.conflicts.clear();
+                        self.vault.scan();
+                        self.pane.flash(&format!(
+                            "Changed on disk: that version is “{}” · your edits stay",
+                            note_name(&copy)
+                        ));
+                    }
+                    Err(_) => self.pane.flash("Changed on disk; keeping your edits"),
+                }
             }
         }
         self.resync(note.as_deref());

@@ -5,16 +5,21 @@ use std::collections::HashMap;
 
 use crate::pane::PromptKind;
 use crate::plural;
-use crate::vault::note_name;
+use crate::vault::{Relinked, note_name};
 
 use super::{App, Focus, short, strerror};
 
-fn renamed(new: &str, updated: usize) -> String {
-    if updated > 0 {
-        format!("Renamed to “{new}” · links updated in {}", plural(updated, "note"))
-    } else {
-        format!("Renamed to “{new}”")
+fn renamed(new: &str, r: &Relinked) -> String {
+    let mut msg = format!("Renamed to “{new}”");
+    if r.updated > 0 {
+        msg += &format!(" · links updated in {}", plural(r.updated, "note"));
     }
+    match r.failed.as_slice() {
+        [] => {}
+        [one] => msg += &format!(" · couldn't update the links in “{one}”"),
+        many => msg += &format!(" · couldn't update the links in {}", plural(many.len(), "note")),
+    }
+    msg
 }
 
 impl App {
@@ -64,17 +69,17 @@ impl App {
                     format!("Created the folder “{id}”")
                 })
             }
-            PromptKind::Rename { folder: false, key } => self.vault.rename_note(&key, input).map(|(new, updated)| {
+            PromptKind::Rename { folder: false, key } => self.vault.rename_note(&key, input).map(|(new, relinked)| {
                 self.moved(&HashMap::from([(key.clone(), new.clone())]));
                 self.files.select(&self.vault, false, &new);
-                renamed(&new, updated)
+                renamed(&new, &relinked)
             }),
             PromptKind::Rename { folder: true, key } => {
-                self.vault.rename_folder(&key, input).map(|(new, moved, updated)| {
+                self.vault.rename_folder(&key, input).map(|(new, moved, relinked)| {
                     self.files.rename_folder(&key, &new);
                     self.moved(&moved);
                     self.files.select(&self.vault, true, &new);
-                    renamed(&new, updated)
+                    renamed(&new, &relinked)
                 })
             }
             PromptKind::Trash { folder, key } => self.vault.trash(&key, folder).map(|gone| {

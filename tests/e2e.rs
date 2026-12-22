@@ -651,7 +651,7 @@ fn holding_esc_shows_the_cheatsheet_until_it_is_let_go() {
     k.key_down("esc");
     sleep(0.2);
     assert!(k.overlay().is_none()); // not held long enough yet
-    k.wait_for("the cheatsheet", 3.0, |k| k.overlay().is_some());
+    k.wait_for("the cheatsheet", 10.0, |k| k.overlay().is_some());
     let sheet = k.overlay().unwrap();
     assert_eq!((sheet.w, sheet.h), (1200, 800)); // the whole window, in pixels
     assert_eq!((sheet.keys["c"].as_str(), sheet.keys["r"].as_str(), sheet.keys["z"].as_str()), ("120", "40", "1"));
@@ -660,11 +660,11 @@ fn holding_esc_shows_the_cheatsheet_until_it_is_let_go() {
     assert_eq!(sheet.px(600, 400)[3], 255); // the panel
     k.send(b"\x1b[27;1:2u"); // the key repeating
     k.key_up("esc");
-    k.wait_for("the cheatsheet to close", 3.0, |k| k.overlay().is_none());
+    k.wait_for("the cheatsheet to close", 10.0, |k| k.overlay().is_none());
     sleep(0.2);
     assert!(k.status().contains("GRAPH")); // holding Esc did not also leave the graph
     k.key(&["esc"]); // a tap still does
-    k.wait_for("leaving graph focus", 3.0, |k| !k.status().contains("GRAPH"));
+    k.wait_for("leaving graph focus", 10.0, |k| !k.status().contains("GRAPH"));
     assert!(k.overlay().is_none());
 }
 

@@ -6,18 +6,22 @@
 //! "unresolved" and still show up in the graph, like Obsidian's grey ghost nodes.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::{Error, ErrorKind};
+use std::io::{Error, ErrorKind, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use indexmap::IndexMap;
 use regex::Regex;
+use unicode_normalization::UnicodeNormalization;
 
 static INLINE_CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`[^`\n]*`").unwrap());
 pub static WIKILINK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"!?\[\[([^\[\]|#^\n]*)([#^][^\[\]|\n]*)?(\|[^\[\]\n]*)?\]\]").unwrap());
 static MDLINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[^\]\n]*\]\(([^)\s]+\.md)\)").unwrap());
-static BAD_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"[\\/:*?"<>|#^\[\]]"#).unwrap());
+/// Not allowed in a note name: path and link syntax, and control characters (a NUL can't be
+/// in a file name at all; a pasted tab or newline shouldn't be).
+static BAD_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"[\\/:*?"<>|#^\[\]\x00-\x1f\x7f-\x{9f}]"#).unwrap());
 
 /// Prefix of graph keys for link targets that match no note.
 pub const UNRESOLVED: &str = "?";
@@ -101,11 +105,36 @@ pub fn safe_name(name: &str) -> String {
     if s.is_empty() { "Untitled".into() } else { s.into() }
 }
 
-/// Text as Python reads it in text mode: universal newlines, invalid UTF-8 replaced.
-pub fn read_text(path: &Path) -> std::io::Result<String> {
+/// A name as links match it: case-insensitive, and the same whichever Unicode form it is in
+/// (macOS file names are often decomposed, "e" + accent, while keyboards type "é").
+pub fn fold(name: &str) -> String {
+    name.nfc().collect::<String>().to_lowercase()
+}
+
+/// How a note's file is written, so saving it keeps what the editor does not show.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Format {
+    /// lines end in \r\n (Windows)
+    pub crlf: bool,
+    /// the file is valid UTF-8; one that isn't is shown with replacement characters and is
+    /// never written, since that would destroy what they stand for
+    pub utf8: bool,
+}
+
+impl Default for Format {
+    fn default() -> Format {
+        Format { crlf: false, utf8: true }
+    }
+}
+
+/// Text with \n line ends, invalid UTF-8 replaced, and how the file was written.
+pub fn read_text(path: &Path) -> std::io::Result<(String, Format)> {
     let bytes = std::fs::read(path)?;
+    let utf8 = std::str::from_utf8(&bytes).is_ok();
     let text = String::from_utf8_lossy(&bytes);
-    Ok(if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text.into_owned() })
+    let crlf = text.contains("\r\n");
+    let text = if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text.into_owned() };
+    Ok((text, Format { crlf, utf8 }))
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +146,7 @@ pub struct Note {
     pub stamp: Stamp,
     /// raw link targets
     pub links: Vec<String>,
+    pub format: Format,
 }
 
 impl Note {
@@ -132,21 +162,33 @@ pub fn note_name(id: &str) -> &str {
 
 pub type Edges = BTreeSet<(String, String)>;
 
+/// What moving notes did to the links in other notes.
+#[derive(Debug, Default)]
+pub struct Relinked {
+    /// notes rewritten
+    pub updated: usize,
+    /// notes that needed it but could not be written (read-only, not UTF-8, ...)
+    pub failed: Vec<String>,
+}
+
 pub struct Vault {
     pub root: PathBuf,
     pub notes: IndexMap<String, Note>,
     /// every folder, empty or not ("Movies", "Movies/Old")
     pub folders: BTreeSet<String>,
     by_name: HashMap<String, Vec<String>>,
+    /// copies of notes that changed on disk while they were being edited, made before the
+    /// edit overwrote them; the app reports and drains these
+    pub conflicts: Vec<String>,
 }
 
-/// Lower-cased note name -> the notes with that name, shortest path first.
+/// Folded note name -> the notes with that name, shortest path first.
 type NameIndex = HashMap<String, Vec<String>>;
 
 /// The note a link target points to in `by_name`, or None when it is unresolved.
 fn resolve_in(by_name: &NameIndex, target: &str) -> Option<String> {
     let t = target.trim();
-    let t = t.strip_suffix(".md").unwrap_or(t).to_lowercase();
+    let t = fold(t.strip_suffix(".md").unwrap_or(t));
     if !t.contains('/') {
         return by_name.get(&t).and_then(|hits| hits.first().cloned());
     }
@@ -155,10 +197,19 @@ fn resolve_in(by_name: &NameIndex, target: &str) -> Option<String> {
         .get(name)?
         .iter()
         .find(|nid| {
-            let low = nid.to_lowercase();
+            let low = fold(nid);
             low == t || low.ends_with(&format!("/{t}"))
         })
         .cloned()
+}
+
+/// A typed note name without a ".md" the user added (the file gets one anyway).
+fn without_md(input: &str) -> &str {
+    let input = input.trim();
+    match input.len().checked_sub(3) {
+        Some(i) if input.is_char_boundary(i) && input[i..].eq_ignore_ascii_case(".md") => &input[..i],
+        _ => input,
+    }
 }
 
 /// A typed path ("Ideas/New one") as a safe note or folder id, or None when nothing is left.
@@ -187,11 +238,21 @@ fn code_ranges(text: &str) -> Vec<(usize, usize)> {
 const PATH_CHARS: &percent_encoding::AsciiSet =
     &percent_encoding::CONTROLS.add(b' ').add(b'(').add(b')').add(b'%').add(b'<').add(b'>');
 
-/// `text` with every link to a moved note pointing at its new id. `old` resolves links as they
-/// were before the move; `vault` (after the move) decides whether a bare name is still unique.
+/// `text` with every link still pointing at the note it pointed at before notes moved: links
+/// to a moved note follow it to its new id, and a link whose name now finds another note (one
+/// renamed to the same name, with a shorter path) is spelled out as a path. `old` resolves
+/// links as they were before the move, `vault` as they are after it.
 fn rewrite_links(text: &str, old: &NameIndex, moved: &HashMap<String, String>, vault: &Vault) -> String {
     let code = code_ranges(text);
     let in_code = |i: usize| code.iter().any(|&(a, b)| a <= i && i < b);
+    // The note a link should now name, if it doesn't already.
+    let wanted = |target: &str| -> Option<String> {
+        let was = resolve_in(old, target)?;
+        match moved.get(&was) {
+            Some(new) => Some(new.clone()),
+            None => (vault.resolve(target).as_ref() != Some(&was)).then_some(was),
+        }
+    };
     let mut edits: Vec<(usize, usize, String)> = vec![];
     for c in WIKILINK.captures_iter(text) {
         let g = c.get(1).unwrap();
@@ -200,10 +261,10 @@ fn rewrite_links(text: &str, old: &NameIndex, moved: &HashMap<String, String>, v
         if target.is_empty() || in_code(g.start()) {
             continue;
         }
-        let Some(new) = resolve_in(old, target).and_then(|id| moved.get(&id)) else { continue };
-        let name = note_name(new);
+        let Some(new) = wanted(target) else { continue };
+        let name = note_name(&new);
         let replacement =
-            if target.contains('/') || vault.resolve(name).as_ref() != Some(new) { new.clone() } else { name.into() };
+            if target.contains('/') || vault.resolve(name).as_ref() != Some(&new) { new.clone() } else { name.into() };
         let start = g.start() + (raw.len() - raw.trim_start().len());
         edits.push((start, start + target.len(), replacement));
     }
@@ -213,7 +274,7 @@ fn rewrite_links(text: &str, old: &NameIndex, moved: &HashMap<String, String>, v
             continue;
         }
         let path = unquote(g.as_str());
-        let Some(new) = resolve_in(old, &path[..path.len() - 3]).and_then(|id| moved.get(&id)) else { continue };
+        let Some(new) = wanted(&path[..path.len() - 3]) else { continue };
         let encoded = percent_encoding::utf8_percent_encode(&format!("{new}.md"), PATH_CHARS).to_string();
         edits.push((g.start(), g.end(), encoded));
     }
@@ -238,7 +299,6 @@ pub struct Stamp {
 
 impl Stamp {
     fn of(meta: &std::fs::Metadata) -> Stamp {
-        use std::os::unix::fs::MetadataExt;
         let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
         Stamp { mtime: mtime.map_or(0.0, |d| d.as_secs_f64()), len: meta.len(), ino: meta.ino() }
     }
@@ -248,7 +308,13 @@ impl Vault {
     pub fn new(root: &Path) -> Vault {
         let root = crate::config::expand_user(root);
         let root = std::fs::canonicalize(&root).unwrap_or(root);
-        let mut v = Vault { root, notes: IndexMap::new(), folders: BTreeSet::new(), by_name: HashMap::new() };
+        let mut v = Vault {
+            root,
+            notes: IndexMap::new(),
+            folders: BTreeSet::new(),
+            by_name: HashMap::new(),
+            conflicts: vec![],
+        };
         v.scan();
         v
     }
@@ -304,9 +370,9 @@ impl Vault {
             if self.notes.get(&nid).is_some_and(|n| n.stamp == stamp) {
                 continue;
             }
-            let Ok(text) = read_text(&self.path(&nid)) else { continue };
+            let Ok((text, format)) = read_text(&self.path(&nid)) else { continue };
             let links = link_targets(&text);
-            self.notes.insert(nid.clone(), Note { id: nid.clone(), text, stamp, links });
+            self.notes.insert(nid.clone(), Note { id: nid.clone(), text, stamp, links, format });
             changed.insert(nid);
         }
         if !changed.is_empty() {
@@ -315,18 +381,102 @@ impl Vault {
         changed
     }
 
+    /// Write a note. The file keeps its line endings, its permissions, and its identity: a
+    /// symlink is written through, a hard-linked file in place. A file changed on disk since it
+    /// was last read is copied aside first (see `conflicts`), so neither version is lost. A
+    /// read-only file, or one that isn't UTF-8, is refused.
     pub fn save(&mut self, note_id: &str, text: &str) -> std::io::Result<()> {
+        let path = self.path(note_id);
+        let (format, known) = self.notes.get(note_id).map_or((Format::default(), None), |n| (n.format, Some(n.stamp)));
+        if !format.utf8 {
+            return Err(Error::new(ErrorKind::InvalidData, "the file isn't UTF-8 text; lethyn won't overwrite it"));
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let is_link = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
+        let real = if is_link { std::fs::canonicalize(&path)? } else { path.clone() };
+        let meta = std::fs::metadata(&real).ok();
+        if let Some(m) = &meta {
+            if m.permissions().readonly() {
+                return Err(Error::new(ErrorKind::PermissionDenied, "the file is read-only"));
+            }
+            if known != Some(Stamp::of(m)) {
+                self.keep_conflict(note_id)?;
+            }
+        }
+        let bytes = if format.crlf { text.replace('\n', "\r\n") } else { text.to_string() };
+        match &meta {
+            Some(m) if m.nlink() > 1 => {
+                let mut f = std::fs::OpenOptions::new().write(true).truncate(true).open(&real)?;
+                f.write_all(bytes.as_bytes())?;
+                f.sync_all()?;
+            }
+            _ => {
+                let file_name = real.file_name().unwrap().to_string_lossy();
+                let tmp = real.with_file_name(format!(".{file_name}.tmp"));
+                let mut f = std::fs::File::create(&tmp)?;
+                f.write_all(bytes.as_bytes())?;
+                if let Some(m) = &meta {
+                    f.set_permissions(m.permissions())?;
+                }
+                f.sync_all()?;
+                drop(f);
+                std::fs::rename(&tmp, &real)?;
+            }
+        }
+        self.set_text(note_id, text);
+        let note = self.notes.get_mut(note_id).unwrap();
+        note.stamp = std::fs::metadata(&real).map(|m| Stamp::of(&m)).unwrap_or_default();
+        note.format = format;
+        Ok(())
+    }
+
+    /// Copy a note's file as it is on disk to "Name (conflict <time>)" next to it, and return
+    /// the copy's id. Used when the file changed under an edit that is about to replace it.
+    pub fn keep_conflict(&mut self, note_id: &str) -> std::io::Result<String> {
+        let theirs = std::fs::read(self.path(note_id))?;
+        let time = chrono::Local::now().format("%Y-%m-%d %H%M%S");
+        for n in 1.. {
+            let suffix = if n == 1 { String::new() } else { format!(" {n}") };
+            let copy = format!("{note_id} (conflict {time}{suffix})");
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(self.path(&copy)) {
+                Ok(mut f) => {
+                    f.write_all(&theirs)?;
+                    self.conflicts.push(copy.clone());
+                    return Ok(copy);
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
+
+    /// Re-read a note whose file changed since it was last read. Returns false if it is gone.
+    fn refresh(&mut self, note_id: &str) -> bool {
+        let Ok(meta) = std::fs::metadata(self.path(note_id)) else { return false };
+        let stamp = Stamp::of(&meta);
+        if self.notes.get(note_id).is_some_and(|n| n.stamp != stamp)
+            && let Ok((text, format)) = read_text(&self.path(note_id))
+        {
+            self.set_text(note_id, &text);
+            let note = self.notes.get_mut(note_id).unwrap();
+            (note.stamp, note.format) = (stamp, format);
+        }
+        true
+    }
+
+    /// Create an empty note file, failing if one is already there (whatever the index says).
+    fn create_file(&mut self, note_id: &str) -> std::io::Result<()> {
         let path = self.path(note_id);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file_name = path.file_name().unwrap().to_string_lossy();
-        let tmp = path.with_file_name(format!(".{file_name}.tmp"));
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, &path)?;
-        self.set_text(note_id, text);
-        let stamp = std::fs::metadata(&path).map(|m| Stamp::of(&m)).unwrap_or_default();
-        self.notes.get_mut(note_id).unwrap().stamp = stamp;
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+        self.set_text(note_id, "");
+        let note = self.notes.get_mut(note_id).unwrap();
+        note.stamp = std::fs::metadata(&path).map(|m| Stamp::of(&m)).unwrap_or_default();
         Ok(())
     }
 
@@ -336,11 +486,19 @@ impl Vault {
         if let Some(existing) = self.resolve(&name) {
             return Ok(existing);
         }
-        let nid = if folder.is_empty() { name } else { format!("{folder}/{name}") };
-        if !self.notes.contains_key(&nid) {
-            self.save(&nid, "")?;
+        let nid = if folder.is_empty() { name.clone() } else { format!("{folder}/{name}") };
+        if self.notes.contains_key(&nid) {
+            return Ok(nid);
         }
-        Ok(nid)
+        match self.create_file(&nid) {
+            Ok(()) => Ok(nid),
+            // Made since the last scan, or the same name in another Unicode form or case.
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                self.scan();
+                self.resolve(&name).ok_or(e)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     // --- in-memory -----------------------------------------------------------------------
@@ -355,7 +513,13 @@ impl Vault {
     /// reopened and renames rewrite links from that). Returns true if its links changed.
     pub fn set_links(&mut self, note_id: &str, text: &str) -> bool {
         if !self.notes.contains_key(note_id) {
-            let note = Note { id: note_id.into(), text: String::new(), stamp: Stamp::default(), links: vec![] };
+            let note = Note {
+                id: note_id.into(),
+                text: String::new(),
+                stamp: Stamp::default(),
+                links: vec![],
+                format: Format::default(),
+            };
             self.notes.insert(note_id.into(), note);
             self.index();
         }
@@ -373,7 +537,7 @@ impl Vault {
         let mut ids: Vec<&String> = self.notes.keys().collect();
         ids.sort_by_cached_key(|s| (s.matches('/').count(), s.to_lowercase()));
         for nid in ids {
-            self.by_name.entry(note_name(nid).to_lowercase()).or_default().push(nid.clone());
+            self.by_name.entry(fold(note_name(nid))).or_default().push(nid.clone());
         }
     }
 
@@ -392,10 +556,17 @@ impl Vault {
     }
 
     fn taken(&self, id: &str, except: &str) -> bool {
-        // case-insensitively: on macOS "Idea" and "idea" are the same file
-        let low = id.to_lowercase();
-        self.notes.keys().any(|k| k != except && k.to_lowercase() == low)
-            || self.folders.iter().any(|f| f != except && f.to_lowercase() == low)
+        // folded: on macOS "Idea" and "idea", or "é" in either Unicode form, are the same file
+        let low = fold(id);
+        self.notes.keys().any(|k| k != except && fold(k) == low)
+            || self.folders.iter().any(|f| f != except && fold(f) == low)
+    }
+
+    /// Whether something on disk is in the way of moving `from` to `to` (the same file under
+    /// another case or Unicode form is not: that is just a rename of it).
+    fn in_the_way(from: &Path, to: &Path) -> bool {
+        let Ok(there) = std::fs::symlink_metadata(to) else { return false };
+        std::fs::symlink_metadata(from).is_ok_and(|m| (m.dev(), m.ino()) != (there.dev(), there.ino()))
     }
 
     /// Create a folder (typed as a path, relative to the vault). Returns its id.
@@ -411,42 +582,56 @@ impl Vault {
 
     /// Create a note at a typed path (in `folder` unless the path has its own folders).
     pub fn create_at(&mut self, folder: &str, input: &str) -> std::io::Result<String> {
+        let input = without_md(input);
         let path = clean_path(input).ok_or_else(|| Error::new(ErrorKind::InvalidInput, "type a name"))?;
         let id = if input.contains('/') { path } else { join_id(folder, &path) };
-        if self.taken(&id, "") || self.path(&id).exists() {
-            return Err(Error::new(ErrorKind::AlreadyExists, format!("“{id}” already exists")));
+        let exists = || Error::new(ErrorKind::AlreadyExists, format!("“{id}” already exists"));
+        if self.taken(&id, "") {
+            return Err(exists());
         }
-        self.save(&id, "")?;
+        self.create_file(&id).map_err(|e| if e.kind() == ErrorKind::AlreadyExists { exists() } else { e })?;
         self.add_folders_of(&id);
         Ok(id)
     }
 
-    /// Point every link to a moved note at its new id, saving the notes that change.
-    /// Returns how many notes were rewritten.
-    fn rewrite_all(&mut self, old: &NameIndex, moved: &HashMap<String, String>) -> std::io::Result<usize> {
-        let changes: Vec<(String, String)> = self
+    /// Keep every link pointing at the note it meant before notes moved, saving the notes that
+    /// change. Each is re-read first if its file changed since the last scan, so an edit made
+    /// meanwhile by another program is kept.
+    fn rewrite_all(&mut self, old: &NameIndex, moved: &HashMap<String, String>) -> Relinked {
+        let candidates: Vec<String> = self
             .notes
             .iter()
-            .filter_map(|(id, n)| {
-                let text = rewrite_links(&n.text, old, moved, self);
-                (text != n.text).then(|| (id.clone(), text))
-            })
+            .filter(|(_, n)| rewrite_links(&n.text, old, moved, self) != n.text)
+            .map(|(id, _)| id.clone())
             .collect();
-        for (id, text) in &changes {
-            self.save(id, text)?;
+        let mut out = Relinked::default();
+        for id in candidates {
+            if !self.refresh(&id) {
+                continue;
+            }
+            let n = &self.notes[&id];
+            let text = rewrite_links(&n.text, old, moved, self);
+            if text == n.text {
+                continue;
+            }
+            match self.save(&id, &text) {
+                Ok(()) => out.updated += 1,
+                Err(_) => out.failed.push(id),
+            }
         }
-        Ok(changes.len())
+        out
     }
 
     /// Rename (or move) a note. `input` is a new name, or a path when it contains "/".
     /// Links to it are updated. Returns the new id and how many notes were rewritten.
-    pub fn rename_note(&mut self, old: &str, input: &str) -> std::io::Result<(String, usize)> {
+    pub fn rename_note(&mut self, old: &str, input: &str) -> std::io::Result<(String, Relinked)> {
+        let input = without_md(input);
         let path = clean_path(input).ok_or_else(|| Error::new(ErrorKind::InvalidInput, "type a name"))?;
         let new = if input.contains('/') { path } else { join_id(parent_of(old), &path) };
         if new == old {
-            return Ok((new, 0));
+            return Ok((new, Relinked::default()));
         }
-        if self.taken(&new, old) {
+        if self.taken(&new, old) || Self::in_the_way(&self.path(old), &self.path(&new)) {
             return Err(Error::new(ErrorKind::AlreadyExists, format!("“{new}” already exists")));
         }
         let before = self.by_name.clone();
@@ -462,7 +647,7 @@ impl Vault {
         self.add_folders_of(&new);
         self.index();
         let moved = HashMap::from([(old.to_string(), new.clone())]);
-        Ok((new.clone(), self.rewrite_all(&before, &moved)?))
+        Ok((new.clone(), self.rewrite_all(&before, &moved)))
     }
 
     /// Rename (or move) a folder with everything in it; links into it are updated.
@@ -472,16 +657,16 @@ impl Vault {
         &mut self,
         old: &str,
         input: &str,
-    ) -> std::io::Result<(String, HashMap<String, String>, usize)> {
+    ) -> std::io::Result<(String, HashMap<String, String>, Relinked)> {
         let path = clean_path(input).ok_or_else(|| Error::new(ErrorKind::InvalidInput, "type a name"))?;
         let new = if input.contains('/') { path } else { join_id(parent_of(old), &path) };
         if new == old {
-            return Ok((new, HashMap::new(), 0));
+            return Ok((new, HashMap::new(), Relinked::default()));
         }
         if new.starts_with(&format!("{old}/")) {
             return Err(Error::new(ErrorKind::InvalidInput, "a folder can't move into itself"));
         }
-        if self.taken(&new, old) || (self.root.join(&new).exists() && new.to_lowercase() != old.to_lowercase()) {
+        if self.taken(&new, old) || Self::in_the_way(&self.root.join(old), &self.root.join(&new)) {
             return Err(Error::new(ErrorKind::AlreadyExists, format!("“{new}” already exists")));
         }
         let before = self.by_name.clone();
@@ -507,8 +692,8 @@ impl Vault {
         self.folders = self.folders.iter().map(|f| swap(f).unwrap_or_else(|| f.clone())).collect();
         self.add_folders_of(&format!("{new}/x"));
         self.index();
-        let updated = self.rewrite_all(&before, &moved)?;
-        Ok((new, moved, updated))
+        let relinked = self.rewrite_all(&before, &moved);
+        Ok((new, moved, relinked))
     }
 
     /// Move a note or a folder into the vault's .trash folder (hidden from the app, and
@@ -554,7 +739,7 @@ impl Vault {
                 let key = match self.resolve(target) {
                     Some(k) => k,
                     None => {
-                        let key = format!("{UNRESOLVED}{}", target.to_lowercase());
+                        let key = format!("{UNRESOLVED}{}", fold(target));
                         nodes.entry(key.clone()).or_insert_with(|| note_name(target).to_string());
                         key
                     }
@@ -885,6 +1070,152 @@ mod tests {
         assert!(fuzzy_score("dsus", "domestic suspense").is_some()); // word starts + runs still match
     }
 
+    fn read(d: &Path, name: &str) -> String {
+        std::fs::read_to_string(d.join(name)).unwrap()
+    }
+
+    /// Change a file the way another program would, so its stamp differs even within one tick.
+    fn external_write(path: &Path, text: &str) {
+        let tmp = path.with_extension("ext");
+        std::fs::write(&tmp, text).unwrap();
+        std::fs::rename(tmp, path).unwrap();
+    }
+
+    #[test]
+    fn control_characters_never_reach_a_file_name() {
+        assert_eq!(safe_name("a\u{0}b\tc\nd\u{7f}e\u{85}f"), "abcdef");
+        assert_eq!(safe_name("\u{0}"), "Untitled");
+        let d = tempfile::tempdir().unwrap();
+        let mut v = make(d.path(), &[]);
+        assert_eq!(v.create("a\u{0}b", "").unwrap(), "ab");
+    }
+
+    #[test]
+    fn a_link_typed_in_one_unicode_form_finds_a_file_named_in_the_other() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = make(d.path(), &[("Cafe\u{301}", "PRECIOUS")]); // decomposed, as macOS often names files
+        assert_eq!(v.resolve("Café").as_deref(), Some("Cafe\u{301}"));
+        assert_eq!(v.create("Café", "").unwrap(), "Cafe\u{301}");
+        assert_eq!(read(d.path(), "Cafe\u{301}.md"), "PRECIOUS");
+        assert!(v.taken("CAFÉ", ""));
+    }
+
+    #[test]
+    fn creating_a_note_never_empties_a_file_made_since_the_last_scan() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = make(d.path(), &[("Home", "")]);
+        std::fs::write(d.path().join("Fresh.md"), "theirs").unwrap();
+        assert_eq!(v.create("Fresh", "").unwrap(), "Fresh");
+        assert_eq!(read(d.path(), "Fresh.md"), "theirs");
+        std::fs::write(d.path().join("Typed.md"), "theirs").unwrap();
+        assert!(v.create_at("", "Typed").is_err());
+        assert_eq!(v.create_at("", "Report.MD").unwrap(), "Report"); // not Report.MD.md
+        assert_eq!(read(d.path(), "Typed.md"), "theirs");
+    }
+
+    #[test]
+    fn a_rename_never_replaces_a_file_the_index_does_not_know() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = make(d.path(), &[("Home", "mine")]);
+        std::fs::write(d.path().join("Target.md"), "theirs").unwrap();
+        assert_eq!(v.rename_note("Home", "Target").unwrap_err().kind(), ErrorKind::AlreadyExists);
+        assert_eq!((read(d.path(), "Target.md"), read(d.path(), "Home.md")), ("theirs".into(), "mine".into()));
+        // The same file under another case is just a rename of it.
+        assert_eq!(v.rename_note("Home", "HOME").unwrap().0, "HOME");
+        assert_eq!(v.rename_note("HOME", "Start.md").unwrap().0, "Start"); // not Start.md.md
+    }
+
+    #[test]
+    fn a_save_over_a_file_changed_on_disk_keeps_that_version_too() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = make(d.path(), &[("Home", "old")]);
+        external_write(&d.path().join("Home.md"), "theirs");
+        v.save("Home", "mine").unwrap();
+        assert_eq!(read(d.path(), "Home.md"), "mine");
+        let copy = v.conflicts.pop().unwrap();
+        assert!(copy.starts_with("Home (conflict "), "{copy}");
+        assert_eq!(read(d.path(), &format!("{copy}.md")), "theirs");
+        v.save("Home", "mine again").unwrap(); // nothing changed under it this time
+        assert!(v.conflicts.is_empty());
+    }
+
+    #[test]
+    fn a_rename_rewrites_links_in_the_file_as_it_is_now() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = make(d.path(), &[("Home", ""), ("Other", "see [[Home]]\n")]);
+        external_write(&d.path().join("Other.md"), "see [[Home]]\nEXTERNAL EDIT\n");
+        let (_, r) = v.rename_note("Home", "Start").unwrap();
+        assert_eq!(r.updated, 1);
+        assert_eq!(read(d.path(), "Other.md"), "see [[Start]]\nEXTERNAL EDIT\n");
+        assert!(v.conflicts.is_empty());
+    }
+
+    #[test]
+    fn a_rename_that_cannot_rewrite_a_note_still_happens_and_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let mut v = make(d.path(), &[("Other", ""), ("Locked/Ref", "[[Other]]")]);
+        std::fs::set_permissions(d.path().join("Locked/Ref.md"), std::fs::Permissions::from_mode(0o444)).unwrap();
+        let (new, r) = v.rename_note("Other", "Start").unwrap();
+        assert_eq!((new.as_str(), r.updated, r.failed), ("Start", 0, vec!["Locked/Ref".to_string()]));
+        assert!(v.notes.contains_key("Start") && !v.notes.contains_key("Other"));
+    }
+
+    #[test]
+    fn a_name_taken_by_a_rename_does_not_steal_links_meant_for_another_note() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = make(d.path(), &[("Notes/Plan", ""), ("Draft", ""), ("Ref", "see [[Plan]]\n")]);
+        v.rename_note("Draft", "Plan").unwrap();
+        assert_eq!(read(d.path(), "Ref.md"), "see [[Notes/Plan]]\n");
+        assert_eq!(v.resolve("Notes/Plan").as_deref(), Some("Notes/Plan"));
+    }
+
+    #[test]
+    fn saving_keeps_line_endings_and_never_writes_a_file_that_is_not_utf8() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("Win.md"), "a\r\nsee [[Home]]\r\n").unwrap();
+        std::fs::write(d.path().join("Latin.md"), b"caf\xe9 see [[Home]]\n").unwrap();
+        let mut v = make(d.path(), &[("Home", "")]);
+        assert_eq!(v.notes["Win"].text, "a\nsee [[Home]]\n");
+        let (_, r) = v.rename_note("Home", "Start").unwrap();
+        assert_eq!(read(d.path(), "Win.md"), "a\r\nsee [[Start]]\r\n");
+        assert_eq!(r.failed, ["Latin"]);
+        assert_eq!(std::fs::read(d.path().join("Latin.md")).unwrap(), b"caf\xe9 see [[Home]]\n");
+        assert_eq!(v.save("Latin", "x").unwrap_err().kind(), ErrorKind::InvalidData);
+        v.save("Win", "one\ntwo\n").unwrap();
+        assert_eq!(read(d.path(), "Win.md"), "one\r\ntwo\r\n");
+    }
+
+    #[test]
+    fn saving_keeps_the_file_s_identity_and_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let real = outside.path().join("real.md");
+        std::fs::write(&real, "x").unwrap();
+        std::os::unix::fs::symlink(&real, d.path().join("Linked.md")).unwrap();
+        let mut v = make(d.path(), &[("Private", "x"), ("Shared", "x"), ("Locked", "x")]);
+        let mode = |name: &str| std::fs::metadata(d.path().join(name)).unwrap().permissions().mode() & 0o777;
+        let chmod = |name: &str, m: u32| {
+            std::fs::set_permissions(d.path().join(name), std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        std::fs::hard_link(d.path().join("Shared.md"), outside.path().join("other-name.md")).unwrap();
+        chmod("Private.md", 0o600);
+        chmod("Locked.md", 0o444);
+        v.scan();
+
+        v.save("Linked", "through the link").unwrap();
+        assert!(std::fs::symlink_metadata(d.path().join("Linked.md")).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "through the link");
+        v.save("Private", "secret").unwrap();
+        assert_eq!(mode("Private.md"), 0o600);
+        v.save("Shared", "both names").unwrap();
+        assert_eq!(std::fs::read_to_string(outside.path().join("other-name.md")).unwrap(), "both names");
+        assert_eq!(v.save("Locked", "y").unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert_eq!(read(d.path(), "Locked.md"), "x");
+        assert!(v.conflicts.is_empty());
+    }
+
     #[test]
     fn rename_note_updates_links_everywhere() {
         let d = tempfile::tempdir().unwrap();
@@ -897,7 +1228,7 @@ mod tests {
             ],
         );
         let (new, updated) = v.rename_note("Notes/Idea", "Big Idea").unwrap();
-        assert_eq!((new.as_str(), updated), ("Notes/Big Idea", 1));
+        assert_eq!((new.as_str(), updated.updated), ("Notes/Big Idea", 1));
         assert!(d.path().join("Notes/Big Idea.md").exists() && !d.path().join("Notes/Idea.md").exists());
         assert_eq!(
             std::fs::read_to_string(d.path().join("Home.md")).unwrap(),
@@ -922,7 +1253,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let mut v = make(d.path(), &[("Old/Sub/Deep", ""), ("Old/Top", ""), ("Home", "[[Old/Sub/Deep]] [[Top]]")]);
         let (new, moved, updated) = v.rename_folder("Old", "Archive").unwrap();
-        assert_eq!((new.as_str(), moved.len(), updated), ("Archive", 2, 1));
+        assert_eq!((new.as_str(), moved.len(), updated.updated), ("Archive", 2, 1));
         assert_eq!(v.notes["Home"].text, "[[Archive/Sub/Deep]] [[Top]]");
         assert!(v.folders.contains("Archive/Sub") && !v.folders.iter().any(|f| f.starts_with("Old")));
         assert!(v.rename_folder("Archive", "Archive/Inside").is_err());

@@ -292,12 +292,12 @@ fn main_loop(
             wait = wait.min((last_frame + frame_dt - clock::now()).max(0.0));
         }
         let (data, signalled) = term.read(Some(wait.max(0.0)), &[sig_r.as_fd()]);
-        if signalled {
+        // Asked to stop (hangup, terminate): first take in what was typed just before, so the
+        // save on the way out has it.
+        let stop = signalled && STOP.load(Ordering::Relaxed);
+        if signalled && !stop {
             let mut buf = [0u8; 1024];
             while sig_r.read(&mut buf).is_ok_and(|n| n > 0) {}
-            if STOP.load(Ordering::Relaxed) {
-                return Ok(());
-            }
             relayout(app, &mut size)?;
             full = true;
         }
@@ -326,6 +326,9 @@ fn main_loop(
                 }
             }
             moving = true;
+        }
+        if stop {
+            return Ok(());
         }
         if (app.graph_cols, app.graph_rows, app.left_x, app.left_on) != last_split {
             if !app.left_on {
