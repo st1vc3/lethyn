@@ -10,8 +10,10 @@ src/markdown.rs  per-line syntax highlighting
 src/config.rs    settings file: loading, validation, the commented template
 src/theme.rs     every colour of the UI
 src/pane/        editor pane: document and keys (mod.rs), drawing (draw.rs), quick
-                 switcher, link autocomplete and prompts (popups.rs)
+                 switcher, link autocomplete and prompts (popups.rs), the find bar and
+                 the matches every search shows (find_bar.rs)
 src/vim.rs       vim modes, motions, operators and text objects, on the editor's text
+src/find.rs      finding text in a note, as vim does, with a limit on the work per key
 src/cheatsheet.rs the hold-Esc cheatsheet, drawn as an image over the whole window
 src/files.rs     file browser tree
 src/export.rs    PNG pictures and GIF recordings of the graph

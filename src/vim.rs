@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 use crate::editor::{Document, EditKind, Pos, Undone, cluster_start, col_at_x, next_cluster, prev_cluster, text_width};
+use crate::find;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Mode {
@@ -388,6 +389,11 @@ pub struct Vim {
     /// ":" "/" or "?" and what was typed after it
     pub cmdline: Option<String>,
     search: Option<Search>,
+    /// the matches of the last search show (vim's hlsearch) while the text is at this version:
+    /// until an edit, Esc in normal mode, `:noh` or another note
+    hl: Option<u64>,
+    /// the last search went round the end of the note (true: forward, to the top) to get here
+    pub wrapped: Option<(Pos, bool)>,
     find: Option<(char, char)>,
     /// the unnamed register: text, and whether it holds whole lines
     pub register: (String, bool),
@@ -544,7 +550,7 @@ fn word_under(doc: &Document) -> Option<(String, Pos, bool)> {
 
 /// Whether text[i..i + len] is a whole word: the characters on either side of it are of
 /// another kind than those at its ends (vim's \<word\>).
-fn whole_word(text: &str, i: usize, len: usize) -> bool {
+pub(crate) fn whole_word(text: &str, i: usize, len: usize) -> bool {
     let (Some(before), Some(word), Some(after)) = (text.get(..i), text.get(i..i + len), text.get(i + len..)) else {
         return false;
     };
@@ -592,6 +598,7 @@ impl Vim {
     pub fn reset(&mut self) {
         self.mode = Mode::Normal;
         self.cmdline = None;
+        (self.hl, self.wrapped) = (None, None);
         self.keys.clear();
         (self.op_search, self.change, self.insert_from, self.replaced) = (None, None, None, None);
     }
@@ -845,6 +852,9 @@ impl Vim {
             return self.cmdline_key(doc, key, page);
         }
         if key == "esc" {
+            if self.mode == Mode::Normal && self.keys.is_empty() {
+                self.hl = None; // the matches shown go away
+            }
             self.keys.clear();
             if self.mode != Mode::Normal {
                 self.end_visual(doc);
@@ -981,44 +991,71 @@ impl Vim {
         if !cmd.is_empty() {
             self.last_cmd = Some(cmd.to_string());
         }
+        if matches!(cmd, "noh" | "nohlsearch") {
+            self.hl = None;
+            return vec![];
+        }
         command(doc, cmd)
     }
 
     fn search_next(&mut self, doc: &mut Document, reverse: bool, count: usize) -> Vec<Action> {
-        let Some(Search { pat, back, whole, typed }) = self.search.clone() else {
+        let Some(search) = self.search.clone() else {
             return vec![Action::Message("No previous search".into())];
         };
-        let backward = back != reverse;
-        let exact = typed && pat.chars().any(char::is_uppercase); // smart case
-        let fold = |s: &str| if exact { s.to_string() } else { s.to_lowercase() };
-        let needle = fold(&pat);
-        let text = doc.text();
-        let hay = fold(&text);
-        // Byte offsets in `hay` match `text` only when lowercasing kept lengths; fall back to text.
-        let hay = if hay.len() == text.len() { hay } else { text.clone() };
-        let starts: Vec<usize> = hay
-            .match_indices(&needle)
-            .map(|(i, _)| i)
-            .filter(|&i| !whole || whole_word(&text, i, needle.len()))
-            .collect();
-        if starts.is_empty() {
-            return vec![Action::Message(format!("Not found: {pat}"))];
-        }
-        let line_starts: Vec<usize> =
-            doc.lines.iter().scan(0, |acc, l| Some(std::mem::replace(acc, *acc + l.len() + 1))).collect();
-        let at = line_starts[doc.cur.0] + doc.cur.1;
-        let mut target = at;
-        for _ in 0..(count.max(1) - 1) % starts.len() + 1 {
-            // past one round, the matches repeat
-            target = if backward {
-                *starts.iter().rev().find(|&&s| s < target).unwrap_or(starts.last().unwrap())
-            } else {
-                *starts.iter().find(|&&s| s > target).unwrap_or(&starts[0])
+        let Some(q) = find::Query::new(&search.pat, search.typed, search.whole) else { return vec![] };
+        let back = search.back != reverse;
+        // past one round, the matches repeat: with a count, they are counted first
+        let all = (count > 1).then(|| find::Matches::new(&doc.lines, &q, None));
+        let steps = match &all {
+            Some(m) if !m.more && !m.spans.is_empty() => (count - 1) % m.spans.len() + 1,
+            _ => count.max(1),
+        };
+        let finder = find::Finder { lines: &doc.lines, q: &q, matches: all.as_ref() };
+        let (mut at, mut round) = (doc.cur, false);
+        for _ in 0..steps {
+            let Some(((r, a, _), went_round)) = finder.next(at, back) else {
+                return vec![Action::Message(format!("Not found: {}", search.pat))];
             };
+            at = (r, a);
+            round |= went_round;
         }
-        let r = line_starts.partition_point(|&s| s <= target) - 1;
-        doc.move_to((r, target - line_starts[r]), self.mode != Mode::Normal);
+        doc.move_to(at, self.mode != Mode::Normal);
+        self.hl = Some(doc.version);
+        self.wrapped = round.then_some((at, !back));
         vec![]
+    }
+
+    /// The find bar's search was made at `from`: it is the last search now (`n` goes on with it,
+    /// `back`: as `?` does), `''` goes back to `from`, and its matches show.
+    pub fn searched(&mut self, doc: &mut Document, pat: &str, back: bool, from: Pos, found: bool) {
+        self.search = Some(Search { pat: pat.to_string(), back, whole: false, typed: true });
+        if found {
+            doc.marks.insert('\'', from);
+            self.hl = Some(doc.version);
+        } else {
+            self.failed = true; // as a search that finds nothing, it stops a macro
+        }
+    }
+
+    /// The last search, as the find bar starts with it.
+    pub fn last_search(&self) -> Option<&str> {
+        self.search.as_ref().map(|s| s.pat.as_str())
+    }
+
+    /// The search whose matches show now (vim's hlsearch), if any, and whether it goes back.
+    pub fn lit(&self, doc: &Document) -> Option<(find::Query, bool)> {
+        let s = self.search.as_ref().filter(|_| self.hl == Some(doc.version))?;
+        Some((find::Query::new(&s.pat, s.typed, s.whole)?, s.back))
+    }
+
+    /// The search being typed after `/` or `?`: its query, and whether it goes back.
+    pub fn typing_search(&self) -> Option<(find::Query, bool)> {
+        let line = self.cmdline.as_ref()?;
+        let back = line.starts_with('?');
+        if !back && !line.starts_with('/') {
+            return None;
+        }
+        Some((find::Query::new(&line[1..], true, false)?, back))
     }
 
     /// Interpret the pending keys. None: incomplete, wait for more.
@@ -2287,7 +2324,6 @@ fn command(doc: &mut Document, cmd: &str) -> Vec<Action> {
         "set" | "se" if arg.starts_with("fileencoding=") || arg.starts_with("fenc=") => {
             vec![Action::Encoding(arg.split_once('=').map_or("", |(_, e)| e).into())]
         }
-        "noh" | "nohlsearch" => vec![],
         n if n.chars().all(|c| c.is_ascii_digit()) => {
             doc.marks.insert('\'', doc.cur);
             let r = n.parse::<usize>().unwrap_or(1).clamp(1, doc.lines.len()) - 1;
@@ -2877,6 +2913,40 @@ mod tests {
         let (mut v, mut d) = setup("foo bar foo", (0, 0));
         keys(&mut v, &mut d, "* : 1 enter n"); // * is the last search
         assert_eq!(d.cur, (0, 8));
+    }
+
+    #[test]
+    fn a_search_lights_its_matches_until_an_edit_or_esc() {
+        let lit = |v: &Vim, d: &Document| v.lit(d).map(|(q, back)| (q.pat, q.smart, q.whole, back));
+        let (mut v, mut d) = setup("foo bar\nFoo foo", (0, 0));
+        assert_eq!(lit(&v, &d), None);
+        keys(&mut v, &mut d, "/ f o enter");
+        assert_eq!(lit(&v, &d), Some(("fo".into(), true, false, false)));
+        assert_eq!(v.wrapped, None);
+        keys(&mut v, &mut d, "n n");
+        assert_eq!((d.cur, v.wrapped), ((0, 0), Some(((0, 0), true)))); // round to the top
+        keys(&mut v, &mut d, "N");
+        assert_eq!((d.cur, v.wrapped), ((1, 4), Some(((1, 4), false))));
+        keys(&mut v, &mut d, "esc");
+        assert_eq!(lit(&v, &d), None);
+        keys(&mut v, &mut d, "*");
+        assert_eq!(lit(&v, &d), Some(("foo".into(), false, true, false)));
+        keys(&mut v, &mut d, "d esc"); // Esc ending a command leaves them
+        assert!(lit(&v, &d).is_some());
+        keys(&mut v, &mut d, "x");
+        assert_eq!(lit(&v, &d), None);
+        keys(&mut v, &mut d, "? b enter");
+        assert_eq!(lit(&v, &d), Some(("b".into(), true, false, true)));
+        keys(&mut v, &mut d, ": n o h enter");
+        assert_eq!(lit(&v, &d), None);
+        // the find bar's search is vim's last search
+        v.searched(&mut d, "Bar", false, (1, 0), true);
+        assert_eq!((v.last_search(), d.marks.get(&'\'').copied()), (Some("Bar"), Some((1, 0))));
+        assert!(lit(&v, &d).is_some() && !v.take_failed());
+        v.searched(&mut d, "zz", false, (1, 0), false);
+        assert!(v.take_failed()); // not found: a macro stops there
+        v.reset();
+        assert_eq!(lit(&v, &d), None);
     }
 
     #[test]

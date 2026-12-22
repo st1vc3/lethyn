@@ -559,7 +559,7 @@ impl Document {
     }
 
     // --- positions -------------------------------------------------------------------------
-    fn clamp(&self, p: Pos) -> Pos {
+    pub fn clamp(&self, p: Pos) -> Pos {
         let r = p.0.min(self.lines.len() - 1);
         let line = &self.lines[r];
         let mut c = p.1.min(line.len());

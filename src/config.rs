@@ -114,7 +114,7 @@ impl Default for Config {
             theme: Theme::default(),
             max_width: 92,
             autosave: 1.5,
-            vim: false,
+            vim: true,
             view: ViewMode::Raw,
             fps: 60.0,
             labels: true,
@@ -556,7 +556,7 @@ pub fn template() -> String {
         "# editor:".into(),
         format!("#   max_width: {}  # width of the text column, in cells", c.max_width),
         format!("#   autosave: {}  # seconds after you stop typing", c.autosave),
-        format!("#   vim: {}  # modal editing: normal, insert and visual modes (hold Esc for the keys)", c.vim),
+        format!("#   vim: {}  # vim's modal editing (hold Esc for the keys); false: a plain editor", c.vim),
         format!("#   view: {}  # raw, live (renders except on the edited line) or split (F3 picks)", c.view.name()),
         String::new(),
         "# graph:".into(),
@@ -603,7 +603,7 @@ mod tests {
             r##"
 transparent: true
 colors: {accent: "#ff0000", link: "#0f0", status_bar: none, foreground: [1, 2, 3]}
-editor: {max_width: 120, autosave: 0.5, vim: true, view: live}
+editor: {max_width: 120, autosave: 0.5, vim: false, view: live}
 graph: {fps: 30, labels: false, color_folders: false, folder_colors: ["#000000", [9, 9, 9]]}
 export: {folder: ~/Desktop, gif_fps: 15, gif_max_width: 640, gif_max_seconds: 10}
 "##,
@@ -617,7 +617,7 @@ export: {folder: ~/Desktop, gif_fps: 15, gif_max_width: 640, gif_max_seconds: 10
             (cfg.max_width, cfg.autosave, cfg.fps, cfg.labels, cfg.color_folders),
             (120, 0.5, 30.0, false, false)
         );
-        assert!(cfg.vim && cfg.view == ViewMode::Live);
+        assert!(!cfg.vim && cfg.view == ViewMode::Live);
         assert_eq!(cfg.export_dir, Some(home().join("Desktop")));
         assert_eq!((cfg.gif_fps, cfg.gif_max_width, cfg.gif_max_seconds), (15, 640, 10.0));
     }
@@ -664,6 +664,7 @@ export: 3
     fn template_lists_every_setting_and_uncommented_gives_the_defaults() {
         let text = template();
         assert_eq!(parse(&yaml(&text)).unwrap(), Config::default()); // all commented out
+        assert!(Config::default().vim && text.contains("#   vim: true  # vim's modal editing"));
         let uncommented: Vec<String> = text
             .lines()
             .map(|l| l.strip_prefix("# ").or_else(|| l.strip_prefix('#')).unwrap_or(l).to_string())

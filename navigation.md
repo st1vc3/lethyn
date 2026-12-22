@@ -159,7 +159,8 @@ Changes apply the next time lethyn starts.
 
 ## Vim mode
 
-With `editor: vim: true` the editor starts in normal mode (block cursor, `NORMAL` in the status bar).
+The editor starts in normal mode (block cursor, `NORMAL` in the status bar) unless the settings say
+`editor: vim: false`.
 `i a o I A O` insert, `esc` returns. Motions `h j k l w b e W B E 0 ^ $ gg G { } f t F T ; ,`,
 operators `d c y > <` with a motion, a text object (`iw aw i" a( i[ i{ ...`) or doubled for whole
 lines, counts everywhere, `x X D C s S Y p P r J ~ u ctrl+r`, `v` and `V`, `/ ? n N`, `gf`,
@@ -179,7 +180,7 @@ Every ctrl key is vim's then, so the app's shortcuts are on cmd:
 | `ctrl+enter` follow a link | `gf` or `enter` on the link |
 | `ctrl+/` keys | `cmd+/` |
 
-`F1` `F2` `F5` `F6` and `ctrl+q` are the same in both. These cmd keys are free in kitty's default
+`F1` `F2` `F5` `F6`, `ctrl+q` and `ctrl+f` (find in the note) are the same in both. These cmd keys are free in kitty's default
 configuration; a `map cmd+...` of your own in kitty.conf would take them first.
 
 ## Help and quitting

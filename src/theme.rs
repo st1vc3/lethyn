@@ -119,6 +119,8 @@ theme! {
     tag: Rgb = [180, 160, 250],
     tag_background: Option<Rgb> = Some([46, 40, 66]),
     selection: Option<Rgb> = Some([60, 50, 98]),
+    /// the matches of a search (the one the cursor is on is highlight on highlight_background)
+    search_match: Option<Rgb> = Some([92, 76, 34]),
     /// popups: switcher, autocomplete, help
     panel: Rgb = [44, 44, 48],
     panel_highlight: Rgb = [72, 58, 128],

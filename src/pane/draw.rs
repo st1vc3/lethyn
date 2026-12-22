@@ -139,7 +139,7 @@ impl EditorPane {
     /// Draw into `s` (the pane's own surface). Returns the cursor cell, if visible.
     pub fn draw(&mut self, s: &mut Surface, vault: &Vault) -> Option<(i32, i32)> {
         if self.follow {
-            self.scroll_to_cursor();
+            self.scroll_to(self.follow_target());
             self.follow = false;
         }
         self.cursor_xy = None;
@@ -224,6 +224,7 @@ impl EditorPane {
             None => self.doc.selection(),
         };
         let (cur_r, cur_c) = self.doc.cur;
+        let lit = self.lit();
         let (mut rows, mut cursor) = (vec![], None);
         let (mut row, (mut li, mut sub)) = (2, top);
         let bottom = self.h - 1;
@@ -256,6 +257,9 @@ impl EditorPane {
                     for (lo, hi, p) in view.pieces_in(a, b) {
                         x = s.put(x, row, &text[lo..hi], self.styles[&p.kind], right);
                     }
+                }
+                if let Some(lit) = &lit {
+                    self.draw_matches(s, (tx, row), li, &view, (a, b), lit);
                 }
                 if let Some(sel) = sel {
                     self.draw_selection(s, (tx, row), li, &view, (a, b), last_row, sel);
@@ -309,6 +313,9 @@ impl EditorPane {
             let badge = Style::new(t.badge, t.recording).bold(true);
             x = s.put(x, y, &format!(" ● REC {rec:4.1}s "), badge, None) + 1;
         }
+        if self.find.is_some() {
+            return Some(self.draw_find(s, x, y));
+        }
         let recent = clock::now() - self.message_t < 4.0 && !self.message.is_empty();
         let hints = mode_hints(&self.mode);
         if !hints.is_empty() {
@@ -336,9 +343,22 @@ impl EditorPane {
             if let Some(name) = vim::recording(v) {
                 x = s.put(x, y, &format!("recording @{name}"), status.fg(t.foreground), None) + 1;
             }
+            let count = self.search_count();
             if let Some(line) = &v.cmdline {
-                let end = s.put(x, y, line, status.fg(t.foreground), Some(self.w - 1));
+                // a search being typed: how many matches it has, at the right
+                let mut right = self.w - 1;
+                if let Some((count, none)) = &count {
+                    right -= text_width(count) as i32;
+                    s.put(right, y, count, status.fg(if *none { t.recording } else { t.foreground }), None);
+                    right -= 2;
+                }
+                let end =
+                    s.put(x, y, &fit_input(line, (right - x).max(1) as usize), status.fg(t.foreground), Some(right));
                 return Some((end, y));
+            }
+            if let Some((count, _)) = &count {
+                // the last search's place in its matches, while the cursor is on one
+                x = s.put(x, y, count, status, None) + 2;
             }
             let pending = vim::pending(v);
             if !pending.is_empty() {
