@@ -12,6 +12,7 @@ use crate::screen::{Style, Surface};
 use crate::vault::Vault;
 
 use super::EditorPane;
+use super::draw::{fit_end, fit_input, fit_message};
 
 /// The last word and the spaces after it, for alt+backspace in a one-line input.
 static LAST_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\S*\s*$").unwrap());
@@ -85,6 +86,16 @@ impl Prompt {
 }
 
 impl EditorPane {
+    /// The `[[link]]` the cursor is in, between its `[[` and `]]` on the same line: where its
+    /// name starts and where the `]]` is.
+    pub(super) fn open_link(&self) -> Option<(usize, usize)> {
+        let (r, c) = self.doc.cur;
+        let line = &self.doc.lines[r];
+        let start = line[..c].rfind("[[")? + 2;
+        let end = c + line[c..].find("]]")?;
+        (!line[start..end].contains(['[', ']'])).then_some((start, end))
+    }
+
     /// Open the [[link]] popup while the cursor sits right after an unclosed `[[`.
     pub fn update_completion(&mut self, vault: &Vault) {
         let (r, c) = self.doc.cur;
@@ -399,7 +410,9 @@ impl EditorPane {
             s.put(cx, y + 1, hint, Style::new(t.faint, t.panel), Some(x + w - 2));
             cx
         } else {
-            s.put(cx, y + 1, &sw.query, Style::new(t.foreground, t.panel), Some(x + w - 2))
+            // a long query shows its end, where the typing is
+            let query = fit_input(&sw.query, (x + w - 3 - cx).max(1) as usize);
+            s.put(cx, y + 1, &query, Style::new(t.foreground, t.panel), Some(x + w - 2))
         };
         sw.rect = (x, y, w, y + 2);
         let first = (sw.sel as i32 - n + 1).max(0) as usize;
@@ -410,14 +423,20 @@ impl EditorPane {
             let st = Style::new(t.foreground, if hi { t.panel_highlight } else { t.panel });
             s.fill(x + 1, yy, w - 2, st, ' ');
             if nid.is_empty() {
-                s.put(x + 3, yy, &format!("+ Create “{}”", sw.query.trim()), st.fg(t.link), Some(x + w - 2));
-                if !sw.create_first {
-                    s.put(x + w - 15, yy, "shift+enter", st.fg(t.muted), Some(x + w - 2));
+                let label = format!("+ Create “{}”", sw.query.trim());
+                // the key for it on the right, like a folder, when the label fits beside it
+                let hint = "shift+enter";
+                let hx = x + w - 3 - text_width(hint) as i32;
+                let with_hint = !sw.create_first && x + 3 + text_width(&label) as i32 + 2 <= hx;
+                let right = if with_hint { hx - 2 } else { x + w - 3 };
+                s.put(x + 3, yy, &fit_message(&label, (right - x - 3).max(0) as usize), st.fg(t.link), None);
+                if with_hint {
+                    s.put(hx, yy, hint, st.fg(t.muted), None);
                 }
                 continue;
             }
             let (folder, name) = nid.rsplit_once('/').unwrap_or(("", nid));
-            let nx = s.put(x + 3, yy, name, st, Some(x + w - 3));
+            let nx = s.put(x + 3, yy, &fit_end(name, (w - 6).max(0) as usize), st, None);
             let fx = x + w - 3 - text_width(folder) as i32;
             if !folder.is_empty() && fx >= nx + 2 {
                 s.put(fx, yy, folder, st.fg(t.muted), None);
@@ -451,9 +470,15 @@ impl EditorPane {
             if nid.is_empty() {
                 let text =
                     if comp.query.trim().is_empty() { "type to search notes".to_string() } else { new_label.clone() };
-                s.put(x + 1, yy, &text, st.fg(if hi { t.link } else { t.muted }), Some(x + w - 1));
+                s.put(
+                    x + 1,
+                    yy,
+                    &fit_message(&text, (w - 2).max(0) as usize),
+                    st.fg(if hi { t.link } else { t.muted }),
+                    None,
+                );
             } else {
-                s.put(x + 1, yy, vault.notes[nid].name(), st, Some(x + w - 1));
+                s.put(x + 1, yy, &fit_end(vault.notes[nid].name(), (w - 2).max(0) as usize), st, None);
             }
         }
     }
@@ -481,7 +506,8 @@ impl EditorPane {
             s.put(x + 2, y + 2, "y move it · n keep it", Style::new(t.foreground, t.panel), Some(right))
         } else {
             let cx = s.put(x + 2, y + 2, "› ", Style::new(t.accent, t.panel).bold(true), None);
-            s.put(cx, y + 2, &p.input, Style::new(t.foreground, t.panel), Some(right))
+            let input = fit_input(&p.input, (right - 1 - cx).max(1) as usize); // its end, where the typing is
+            s.put(cx, y + 2, &input, Style::new(t.foreground, t.panel), Some(right))
         };
         let (msg, color) = if p.error.is_empty() {
             (if p.confirm() { "links to it will show as unresolved" } else { "enter: ok · esc: cancel" }, t.muted)

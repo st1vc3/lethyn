@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use fancy_regex::Regex as FancyRegex;
 use regex::Regex;
 
-use crate::editor::text_width;
+use crate::editor::{Widths, text_width};
 use crate::vault::{link_name, unquote};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -71,7 +71,8 @@ pub type Span = (usize, usize, Kind);
 
 static FENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(```|~~~)").unwrap());
 static HEADING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(#{1,6})(\s+)").unwrap());
-static QUOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\s*>+\s?)").unwrap());
+/// A quote's markers: `>`, `>>` or `> >` (nested), and the space after them.
+static QUOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\s*>(?:\s*>)*\s?)").unwrap());
 static LIST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\s*)([-*+]|\d+[.)])(\s+)(\[([ xX])\](\s|$))?").unwrap());
 
 /// The label that starts a footnote: `[^1]: `.
@@ -245,6 +246,35 @@ pub fn tables(lines: &[String], states: &[BlockState]) -> Vec<Option<TableRow>> 
     out
 }
 
+/// Column widths that fit in `room` cells with the ` │ ` between them: the widest columns give
+/// up cells first, down to a width they share (at least 1), so narrow columns stay whole.
+pub fn fit_columns(widths: &[usize], room: usize) -> Vec<usize> {
+    let avail = room.saturating_sub(3 * widths.len().saturating_sub(1));
+    let used = |cap: usize| widths.iter().map(|&w| w.min(cap)).sum::<usize>();
+    if used(usize::MAX) <= avail {
+        return widths.to_vec();
+    }
+    // the widest cap that fits (binary search: a cell can be very long)
+    let (mut lo, mut hi) = (1, widths.iter().copied().max().unwrap_or(1));
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if used(mid) <= avail { lo = mid } else { hi = mid - 1 }
+    }
+    // cells the cap leaves over go to the capped columns, left to right
+    let mut spare = avail.saturating_sub(used(lo));
+    widths
+        .iter()
+        .map(|&w| {
+            if w > lo && spare > 0 {
+                spare -= 1;
+                lo + 1
+            } else {
+                w.min(lo)
+            }
+        })
+        .collect()
+}
+
 /// A horizontal rule: three or more of the same `-`, `*` or `_`, maybe spaced out.
 fn is_rule(line: &str) -> bool {
     let t = line.trim();
@@ -263,7 +293,7 @@ static INLINE: LazyLock<FancyRegex> = LazyLock::new(|| {
         r"|(?P<bold>(?P<bm>\*\*|__)(?=\S).+?(?<=\S)(?P=bm))",
         r"|(?P<italic>(?<![\w*])(?P<im>[*_])(?=[^\s*_]).+?(?<=[^\s*_])(?P=im)(?![\w*]))",
         r"|(?P<strike>~~(?=\S).+?(?<=\S)~~)",
-        r"|(?P<mark>==(?=\S).+?(?<=\S)==)",
+        r"|(?P<mark>==(?=[^\s=]).+?(?<=[^\s=])==)", // not a run of = (a setext heading's underline)
         r#"|(?P<tag>(?<![\w&#/])#[^\s#.,;:!?"'()\[\]{}]*[A-Za-z_\-/][^\s#.,;:!?"'()\[\]{}]*)"#,
     ))
     .unwrap()
@@ -428,16 +458,28 @@ fn inline(line: &str, mut pos: usize, base: Kind, resolved: &mut dyn FnMut(&str)
             spans.push((s, e, Kind::Footnote));
         } else if m.name("esc").is_some() {
             spans.extend([(s, s + 1, Kind::MdMark), (s + 1, e, base)]); // the character as itself
-        } else if m.name("bolditalic").is_some() {
-            spans.extend([(s, s + 3, Kind::MdMark), (s + 3, e - 3, Kind::BoldItalic), (e - 3, e, Kind::MdMark)]);
-        } else if m.name("bold").is_some() || m.name("italic").is_some() {
-            let (style, n) = if m.name("bold").is_some() { (Kind::Bold, 2) } else { (Kind::Italic, 1) };
-            spans.extend([(s, s + n, Kind::MdMark), (s + n, e - n, style), (e - n, e, Kind::MdMark)]);
+        } else if let Some((kind, n)) = [
+            ("bolditalic", Kind::BoldItalic, 3),
+            ("bold", Kind::Bold, 2),
+            ("italic", Kind::Italic, 1),
+            ("strike", Kind::Strike, 2),
+            ("mark", Kind::Mark, 2),
+        ]
+        .into_iter()
+        .find_map(|(name, kind, n)| m.name(name).map(|_| (kind, n)))
+        {
+            // the inside is Markdown too: `**bold _italic_**`, `~~[[link]]~~`
+            spans.push((s, s + n, Kind::MdMark));
+            spans.extend(inline(&line[..e - n], s + n, nested(base, kind), resolved));
+            spans.push((e - n, e, Kind::MdMark));
         } else {
-            let kind = [("code", Kind::Code), ("bare", Kind::Bare), ("strike", Kind::Strike), ("mark", Kind::Mark)]
-                .into_iter()
-                .find(|(name, _)| m.name(name).is_some())
-                .map_or(Kind::Tag, |(_, k)| k);
+            let kind = if m.name("code").is_some() {
+                Kind::Code
+            } else if m.name("bare").is_some() {
+                Kind::Bare
+            } else {
+                Kind::Tag
+            };
             spans.push((s, e, kind));
         }
         pos = e;
@@ -447,6 +489,34 @@ fn inline(line: &str, mut pos: usize, base: Kind, resolved: &mut dyn FnMut(&str)
         spans.push((pos, line.len(), base));
     }
     spans
+}
+
+/// The style of emphasis `kind` inside text styled `outer`: bold in italic (or the other way
+/// round) is both; inside a strikethrough or a highlight, that look stays.
+fn nested(outer: Kind, kind: Kind) -> Kind {
+    use Kind::*;
+    match (outer, kind) {
+        (Strike | Mark, Bold | Italic | BoldItalic) => outer,
+        (Bold, Italic) | (Italic, Bold) | (BoldItalic, Bold | Italic) | (Bold | Italic, BoldItalic) => BoldItalic,
+        _ => kind,
+    }
+}
+
+/// The longest start of `text` (a byte offset) that fits in `width` cells, never splitting a
+/// character cluster.
+pub fn fit_width(text: &str, width: usize) -> usize {
+    let (mut widths, mut col, mut cluster) = (Widths::default(), 0, 0);
+    for (i, ch) in text.char_indices() {
+        let (w, joins) = widths.next(ch);
+        if !joins {
+            cluster = i;
+        }
+        if col + w > width {
+            return cluster;
+        }
+        col += w;
+    }
+    text.len()
 }
 
 /// The link target under byte column `col` (inclusive of the brackets), if any.
@@ -534,10 +604,11 @@ impl View {
         v
     }
 
-    /// Live preview of a line that the cursor is not on. A table's line needs its `table`.
-    pub fn rendered(line: &str, state: BlockState, spans: &[Span], table: Option<&TableRow>) -> View {
+    /// Live preview of a line that the cursor is not on. A table's line needs its `table`, and
+    /// the `room` it has (in cells) to fit in.
+    pub fn rendered(line: &str, state: BlockState, spans: &[Span], table: Option<&TableRow>, room: usize) -> View {
         if let (BlockState::Table, Some(t)) = (state, table) {
-            return View::table_row(line, spans, t);
+            return View::table_row(line, spans, t, room);
         }
         let mut v = View::default();
         v.render(line, state, spans);
@@ -545,10 +616,11 @@ impl View {
     }
 
     /// A table row drawn in its columns: cells padded to their width and alignment, split by
-    /// `│`; the `|---|` line as a rule.
-    fn table_row(line: &str, spans: &[Span], t: &TableRow) -> View {
+    /// `│`; the `|---|` line as a rule. A table wider than `room` keeps its grid: its widest
+    /// columns get narrower and the cells that no longer fit end in "…".
+    fn table_row(line: &str, spans: &[Span], t: &TableRow, room: usize) -> View {
         let mut v = View::default();
-        let (widths, aligns) = (&t.table.widths, &t.table.aligns);
+        let (widths, aligns) = (&fit_columns(&t.table.widths, room), &t.table.aligns);
         if t.row == 1 {
             let rule: Vec<String> = widths.iter().map(|&w| "─".repeat(w)).collect();
             v.replace((0, line.len()), Kind::TableMark, &rule.join("─┼─"));
@@ -557,8 +629,11 @@ impl View {
         let cells = row_cells(line);
         let (mut pos, mut gap) = (0, String::new());
         for (k, &(a, b)) in cells.iter().enumerate() {
-            let cell = View::cell(line, (a, b), spans, t.row == 0);
+            let mut cell = View::cell(line, (a, b), spans, t.row == 0);
             let w = widths.get(k).copied().unwrap_or(0);
+            if text_width(&cell.text) > w {
+                cell.truncate(w, b);
+            }
             let pad = w.saturating_sub(text_width(&cell.text));
             let (left, right) = match aligns.get(k).copied().unwrap_or(Align::Left) {
                 Align::Left => (0, pad),
@@ -590,6 +665,20 @@ impl View {
         v
     }
 
+    /// Cut to `width` cells: what no longer fits, up to source offset `end`, shows as "…".
+    fn truncate(&mut self, width: usize, end: usize) {
+        let cut = fit_width(&self.text, width.saturating_sub(1));
+        let Some(i) = (0..self.pieces.len()).find(|&i| self.pieces[i].at <= cut && cut < self.end(i)) else { return };
+        let p = self.pieces[i];
+        let (keep, src) = if p.verbatim && cut > p.at { (i + 1, p.src.0 + cut - p.at) } else { (i, p.src.0) };
+        self.pieces.truncate(keep);
+        if let Some(last) = self.pieces.last_mut().filter(|_| keep > i) {
+            last.src.1 = src;
+        }
+        self.text.truncate(cut);
+        self.replace((src, end), p.kind, "…");
+    }
+
     /// `other` (pieces of the same line) after these.
     fn append(&mut self, other: View) {
         let at = self.text.len();
@@ -613,7 +702,6 @@ impl View {
                 Kind::Task => v.replace((s, e), kind, "☐"),
                 Kind::TaskDone => v.replace((s, e), kind, "☑"),
                 Kind::QuoteMark => v.replace((s, e), kind, &text.replace('>', "│")),
-                Kind::Strike | Kind::Mark => v.inner(line, (s, e), 2, kind),
                 Kind::Code => v.inner(line, (s, e), text.bytes().take_while(|&b| b == b'`').count(), kind),
                 // [[#Heading]] shows the heading, [[Note#Heading]] as "Note > Heading", like Obsidian
                 Kind::LinkHash => v.replace((s, e), kind, if line[..s].ends_with("[[") { "" } else { " > " }),
@@ -728,8 +816,8 @@ mod tests {
         for expected in [
             ("b", Kind::Bold),
             ("i", Kind::Italic),
-            ("~~s~~", Kind::Strike),
-            ("==m==", Kind::Mark),
+            ("s", Kind::Strike),
+            ("m", Kind::Mark),
             ("#tag", Kind::Tag),
             ("https://x.y", Kind::Bare),
             ("t", Kind::Link),
@@ -770,7 +858,7 @@ mod tests {
     }
 
     fn rendered(line: &str, state: BlockState) -> View {
-        View::rendered(line, state, &highlight(line, state, &mut |_| true), None)
+        View::rendered(line, state, &highlight(line, state, &mut |_| true), None, 80)
     }
 
     #[test]
@@ -830,13 +918,18 @@ mod tests {
 
     /// The lines of a note as rendered, tables laid out.
     fn rendered_note(text: &str) -> Vec<String> {
+        rendered_in(text, 80)
+    }
+
+    /// The lines of a note as rendered in `room` cells.
+    fn rendered_in(text: &str, room: usize) -> Vec<String> {
         let lines: Vec<String> = text.lines().map(String::from).collect();
         let states = line_states(&lines);
         let tables = tables(&lines, &states);
         (0..lines.len())
             .map(|i| {
                 let spans = highlight(&lines[i], states[i], &mut |_| true);
-                View::rendered(&lines[i], states[i], &spans, tables[i].as_ref()).text
+                View::rendered(&lines[i], states[i], &spans, tables[i].as_ref(), room).text
             })
             .collect()
     }
@@ -876,11 +969,84 @@ mod tests {
         let states = line_states(&lines);
         let tables = tables(&lines, &states);
         let line = &lines[2];
-        let v = View::rendered(line, states[2], &highlight(line, states[2], &mut |_| true), tables[2].as_ref());
+        let v = View::rendered(line, states[2], &highlight(line, states[2], &mut |_| true), tables[2].as_ref(), 80);
         assert_eq!(v.text, "bold │    12");
         assert_eq!(v.to_source(v.text.find("old").unwrap(), line.len()), line.find("old").unwrap());
         assert_eq!(v.to_source(v.text.find("12").unwrap(), line.len()), line.find("12").unwrap());
         assert_eq!(highlight(line, states[2], &mut |_| true)[..2], [(0, 2, Kind::TableMark), (2, 4, Kind::MdMark)]);
+    }
+
+    #[test]
+    fn a_table_wider_than_its_room_keeps_its_grid() {
+        let text = "| Name | Qty | Note |\n|:--|--:|:-:|\n| 日本語 | 1 | wide cell content that is very long and cut |\n| ragged | 2 |\n| **bold header like** | 3 | [[Movies\\|films]] |";
+        let rows = rendered_in(text, 30);
+        assert_eq!(
+            rows,
+            [
+                "Name        │ Qty │    Note   ",
+                "────────────┼─────┼───────────",
+                "日本語      │   1 │ wide cell…",
+                "ragged      │   2 │           ",
+                "bold heade… │   3 │   films   ",
+            ]
+        );
+        assert!(rows.iter().all(|r| text_width(r) <= 30), "{rows:?}");
+        // the cut cell maps back to its source: "…" stands for the rest of the cell
+        let lines: Vec<String> = text.lines().map(String::from).collect();
+        let states = line_states(&lines);
+        let tables = tables(&lines, &states);
+        let line = &lines[2];
+        let v = View::rendered(line, states[2], &highlight(line, states[2], &mut |_| true), tables[2].as_ref(), 30);
+        let dots = v.text.find('…').unwrap();
+        assert_eq!(v.to_source(dots, line.len()), line.find(" content").unwrap());
+        assert_eq!(v.to_text(line.find("long").unwrap()), dots);
+        assert_eq!(v.to_source(v.text.find("wide").unwrap(), line.len()), line.find("wide").unwrap());
+        // that fits as it is is left as it is
+        assert_eq!(rendered_in(text, 80)[0], "Name             │ Qty │                    Note                    ");
+    }
+
+    #[test]
+    fn fitting_columns_narrows_the_widest_first() {
+        assert_eq!(fit_columns(&[4, 3, 50], 80), [4, 3, 50]);
+        assert_eq!(fit_columns(&[4, 3, 50], 30), [4, 3, 17]);
+        assert_eq!(fit_columns(&[20, 3, 50], 30), [11, 3, 10]);
+        assert_eq!(fit_columns(&[5, 5], 4), [1, 1]); // no room at all: one cell each
+        assert_eq!(fit_columns(&[1_000_000, 2], 20), [15, 2]);
+        assert_eq!(fit_width("ab日本", 3), 2);
+        assert_eq!(fit_width("ab日本", 4), 5);
+        assert_eq!(fit_width("a👍🏽b", 2), 1); // a cluster goes whole or not at all
+        assert_eq!(fit_width("a👍🏽b", 3), 9);
+    }
+
+    #[test]
+    fn nested_emphasis_quotes_and_setext_underlines() {
+        for (line, shown) in [
+            ("**bold _italic_**", "bold italic"),
+            ("*it **bold** it*", "it bold it"),
+            ("~~gone **bold** [[Link|x]]~~", "gone bold x"),
+            ("==a `c` b==", "a c b"),
+            ("> > nested", "│ │ nested"),
+            (">  > >deep", "│  │ │deep"),
+            ("> a > b", "│ a > b"),
+            ("==============", "=============="),
+            ("== x ==", "== x =="),
+            ("a ==b== c", "a b c"),
+        ] {
+            assert_eq!(rendered(line, BlockState::Plain).text, shown, "{line:?}");
+        }
+        assert_eq!(
+            styles("**bold _it_**", true),
+            [
+                ("**", Kind::MdMark),
+                ("bold ", Kind::Bold),
+                ("_", Kind::MdMark),
+                ("it", Kind::BoldItalic),
+                ("_", Kind::MdMark),
+                ("**", Kind::MdMark)
+            ]
+        );
+        assert!(styles("~~a *b*~~", true).contains(&("b", Kind::Strike)));
+        assert_eq!(styles("> > q", true)[0], ("> > ", Kind::QuoteMark));
     }
 
     #[test]

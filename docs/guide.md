@@ -41,7 +41,8 @@ and `enter`; it starts on the next view, so `F3` `enter` switches.
   alias, `[text](url)` as its text, `# ` before a heading, backticks, `~~` and `==` disappear.
   Bullets become `•`, tasks `☐` and `☑` (click a box to tick it), quotes get a bar, `---` a rule
   across the page, and code fences fold away around their code block. Tables line up in columns
-  (with their alignment, `│` between cells and a rule under the header), and footnotes show as
+  (with their alignment, `│` between cells and a rule under the header; a table wider than the
+  page narrows its widest columns and ends what no longer fits in `…`), and footnotes show as
   superscripts: `[^1]` as `¹`. The line under the cursor shows its source, so you always edit the
   Markdown itself, and the file never changes unless you do; in a table, the whole table does,
   so its columns don't move while you type. With the graph or the files focused, every line is
