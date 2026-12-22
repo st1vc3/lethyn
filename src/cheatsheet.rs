@@ -160,6 +160,8 @@ struct Layout {
     px: f64,
     /// per column: the width of its key caps (descriptions start after it)
     key_ws: Vec<f64>,
+    /// each description is under its keys rather than beside them
+    stacked: bool,
     col_w: f64,
     gutter: f64,
     pad: f64,
@@ -174,6 +176,14 @@ struct Layout {
 /// The title's size and the space after a section, in units of the text size.
 const TITLE: f64 = 1.45;
 const SECTION_GAP: f64 = 1.4;
+/// The space between a key cap and the description beside it, in units of the text size.
+const BESIDE: f64 = 1.1;
+/// The least room for a description beside its keys when it has to wrap there, in units of the
+/// text size (some 16 characters, three words a line). With less, descriptions go under their
+/// keys.
+const MIN_BESIDE: f64 = 8.0;
+/// The extra space between rows with their descriptions under their keys, likewise.
+const STACKED_GAP: f64 = 0.4;
 
 /// The smallest text size before keys are left out.
 const MIN_PX: f64 = 7.0;
@@ -207,9 +217,22 @@ fn wrap_h(px: f64) -> f64 {
     px * 1.3
 }
 
-fn section_h(descs: &[Vec<String>], px: f64) -> f64 {
-    let wrapped: usize = descs.iter().map(|d| d.len().saturating_sub(1)).sum();
-    line_h(px) * (descs.len() as f64 + 1.0) + wrap_h(px) * wrapped as f64 + px * SECTION_GAP
+/// A section's height, with its descriptions beside or under (`stacked`) their keys.
+fn section_h(descs: &[Vec<String>], px: f64, stacked: bool) -> f64 {
+    let below: usize = descs.iter().map(|d| below(d, stacked)).sum();
+    let gaps = if stacked { px * STACKED_GAP * descs.len() as f64 } else { 0.0 };
+    line_h(px) * (descs.len() as f64 + 1.0) + wrap_h(px) * below as f64 + px * SECTION_GAP + gaps
+}
+
+/// The lines of a row's description below the line of its keys.
+fn below(desc: &[String], stacked: bool) -> usize {
+    if stacked { desc.len() } else { desc.len().saturating_sub(1) }
+}
+
+/// The height of a row: its keys, and the lines of its description below them. Rows of keys
+/// with their descriptions under them are a little further apart, so that each reads as one.
+fn row_h(desc: &[String], px: f64, stacked: bool) -> f64 {
+    line_h(px) + below(desc, stacked) as f64 * wrap_h(px) + if stacked { px * STACKED_GAP } else { 0.0 }
 }
 
 /// Greedy word wrap to `width` pixels (a word wider than that gets a line of its own).
@@ -230,12 +253,20 @@ fn wrap_words(r: &mut dyn Measure, text: &str, px: f64, width: f64) -> Vec<Strin
 /// The layout that fits `max_w` x `max_h`, if any at this text size (else the shortest one).
 /// As many columns as fit at full width; when that is too tall, more and narrower columns with
 /// the descriptions wrapped. `hint`: the header has how to close the sheet beside the title.
-fn layout(r: &mut dyn Measure, secs: &[&Section], px: f64, max_w: f64, max_h: f64, hint: bool) -> Layout {
+/// `stacked`: the descriptions under their keys, or beside them; None: as reads best.
+fn layout(
+    r: &mut dyn Measure,
+    secs: &[&Section],
+    px: f64,
+    (max_w, max_h): (f64, f64),
+    hint: bool,
+    stacked: Option<bool>,
+) -> Layout {
     let cap = px * 0.55; // padding inside a key cap
     let key_w = secs.iter().flat_map(|s| s.rows).map(|(k, _)| r.width(k, px)).fold(0.0, f64::max) + 2.0 * cap;
     let desc_w = secs.iter().flat_map(|s| s.rows).map(|(_, d)| r.width(d, px)).fold(0.0, f64::max);
     let title_w = secs.iter().map(|s| r.width(s.title, px)).fold(0.0, f64::max);
-    let natural = (key_w + px * 1.1 + desc_w).max(title_w);
+    let natural = (key_w + px * BESIDE + desc_w).max(title_w);
     let (gutter, pad) = (px * 2.6, px * 2.0);
     let most = secs.len().min(3);
     let fit = (((max_w - 2.0 * pad + gutter) / (natural + gutter)).floor() as usize).clamp(1, most);
@@ -247,9 +278,9 @@ fn layout(r: &mut dyn Measure, secs: &[&Section], px: f64, max_w: f64, max_h: f6
         if col_w < title_w {
             break;
         }
-        let l = arrange(r, secs, px, n, col_w, key_w, (gutter, pad), hint);
+        let l = arrange(r, secs, px, n, col_w, key_w, (gutter, pad), hint, stacked);
         // too narrow for a few words next to a column's keys: more columns won't help
-        if n > fit && l.key_ws.iter().fold(f64::INFINITY, |a, &b| a.min(b)) > col_w - px * 1.1 - px * 7.0 {
+        if n > fit && l.key_ws.iter().fold(f64::INFINITY, |a, &b| a.min(b)) > col_w - px * BESIDE - px * 7.0 {
             break;
         }
         let fits = l.h <= max_h;
@@ -260,10 +291,12 @@ fn layout(r: &mut dyn Measure, secs: &[&Section], px: f64, max_w: f64, max_h: f6
             break;
         }
     }
-    best.unwrap_or_else(|| arrange(r, secs, px, fit, natural.min(share(fit)), key_w, (gutter, pad), hint))
+    best.unwrap_or_else(|| arrange(r, secs, px, fit, natural.min(share(fit)), key_w, (gutter, pad), hint, stacked))
 }
 
-/// Sections in `n` columns of width `col_w`.
+/// Sections in `n` columns of width `col_w`, with the descriptions under their keys (`stacked`)
+/// or beside them; None: beside them, unless a description would wrap there into fewer than
+/// MIN_BESIDE text sizes (a few words a line).
 #[allow(clippy::too_many_arguments)]
 fn arrange(
     r: &mut dyn Measure,
@@ -274,43 +307,40 @@ fn arrange(
     key_w: f64,
     (gutter, pad): (f64, f64),
     hint: bool,
+    stacked: Option<bool>,
 ) -> Layout {
-    let wrap = |r: &mut dyn Measure, s: &Section, key_w: f64| -> Vec<Vec<String>> {
-        s.rows.iter().map(|(_, d)| wrap_words(r, d, px, col_w - key_w - px * 1.1)).collect()
+    let cap = px * 0.55;
+    let wrap = |r: &mut dyn Measure, s: &Section, width: f64| -> Vec<Vec<String>> {
+        s.rows.iter().map(|(_, d)| wrap_words(r, d, px, width)).collect()
     };
-    let mut descs: Vec<Vec<Vec<String>>> = secs.iter().map(|s| wrap(r, s, key_w)).collect();
-    // Fill columns in order, starting the next one when this one would pass an even share.
-    let mut heights: Vec<f64> = descs.iter().map(|d| section_h(d, px)).collect();
-    let target = heights.iter().sum::<f64>() / n as f64;
-    let mut columns: Vec<Vec<usize>> = vec![vec![]];
-    let mut col_h = 0.0;
-    for (i, &h) in heights.iter().enumerate() {
-        let left = secs.len() - i;
-        if !columns.last().unwrap().is_empty()
-            && columns.len() < n
-            && (col_h + h > target * 1.1 || left < n - columns.len() + 1)
-        {
-            columns.push(vec![]);
-            col_h = 0.0;
-        }
-        columns.last_mut().unwrap().push(i);
-        col_h += h;
-    }
+    let mut descs: Vec<Vec<Vec<String>>> = secs.iter().map(|s| wrap(r, s, col_w - key_w - px * BESIDE)).collect();
+    let mut columns = fill(&descs.iter().map(|d| section_h(d, px, false)).collect::<Vec<_>>(), n);
     // Each column's keys only need room for its own key caps: rewrap with the space that frees
     // (descriptions only get shorter, so the columns still fit).
-    let cap = px * 0.55;
-    let mut key_ws = vec![];
-    for column in &columns {
-        let kw = column.iter().flat_map(|&i| secs[i].rows).map(|(k, _)| r.width(k, px)).fold(0.0, f64::max);
-        key_ws.push(kw + 2.0 * cap);
+    let key_widths = |r: &mut dyn Measure, columns: &[Vec<usize>]| -> Vec<f64> {
+        let cap_w =
+            |r: &mut dyn Measure, i: usize| secs[i].rows.iter().map(|(k, _)| r.width(k, px)).fold(0.0, f64::max);
+        columns.iter().map(|c| c.iter().map(|&i| cap_w(r, i)).fold(0.0, f64::max) + 2.0 * cap).collect()
+    };
+    let mut key_ws = key_widths(r, &columns);
+    let mut cramped = false;
+    for (column, &kw) in columns.iter().zip(&key_ws) {
         for &i in column {
-            descs[i] = wrap(r, secs[i], kw + 2.0 * cap);
-            heights[i] = section_h(&descs[i], px);
+            descs[i] = wrap(r, secs[i], col_w - kw - px * BESIDE);
+            cramped |= col_w - kw - px * BESIDE < px * MIN_BESIDE && descs[i].iter().any(|d| d.len() > 1);
         }
     }
-    // the gap after a column's last section is not part of the panel
-    let tallest =
-        columns.iter().map(|c| c.iter().map(|&i| heights[i]).sum::<f64>()).fold(0.0, f64::max) - SECTION_GAP * px;
+    // under their keys, every description in the column's full width
+    let stacked = stacked.unwrap_or(cramped);
+    if stacked {
+        descs = secs.iter().map(|s| wrap(r, s, col_w - cap)).collect();
+        columns = fill(&descs.iter().map(|d| section_h(d, px, true)).collect::<Vec<_>>(), n);
+        key_ws = key_widths(r, &columns);
+    }
+    let heights: Vec<f64> = descs.iter().map(|d| section_h(d, px, stacked)).collect();
+    // the gap after a column's last section (and row) is not part of the panel
+    let last_gap = SECTION_GAP * px + if stacked { STACKED_GAP * px } else { 0.0 };
+    let tallest = columns.iter().map(|c| c.iter().map(|&i| heights[i]).sum::<f64>()).fold(0.0, f64::max) - last_gap;
     let header = pad + TITLE * px + px * 1.2;
     let cols = columns.len() as f64;
     // at least as wide as the title and the hint beside it
@@ -323,34 +353,80 @@ fn arrange(
     for (column, &kw) in columns.iter().zip(&key_ws) {
         for &i in column {
             let widest = descs[i].iter().flatten().map(|line| r.width(line, px)).fold(0.0, f64::max);
-            overflow |= r.width(secs[i].title, px) > col_w || kw + px * 1.1 + widest > col_w;
+            let desc_x = if stacked { cap } else { kw + px * BESIDE };
+            overflow |= r.width(secs[i].title, px) > col_w || kw > col_w || desc_x + widest > col_w;
         }
     }
     let secs = secs.iter().map(|&&s| s).collect();
     let note = vec![];
-    Layout { secs, title: true, hint, note, overflow, px, key_ws, col_w, gutter, pad, header, columns, descs, w, h }
+    Layout {
+        secs,
+        title: true,
+        hint,
+        note,
+        overflow,
+        px,
+        key_ws,
+        stacked,
+        col_w,
+        gutter,
+        pad,
+        header,
+        columns,
+        descs,
+        w,
+        h,
+    }
+}
+
+/// Sections of heights `heights` in `n` columns, in order: the next column starts when this one
+/// would pass an even share.
+fn fill(heights: &[f64], n: usize) -> Vec<Vec<usize>> {
+    let target = heights.iter().sum::<f64>() / n as f64;
+    let mut columns: Vec<Vec<usize>> = vec![vec![]];
+    let mut col_h = 0.0;
+    for (i, &h) in heights.iter().enumerate() {
+        let left = heights.len() - i;
+        if !columns.last().unwrap().is_empty()
+            && columns.len() < n
+            && (col_h + h > target * 1.1 || left < n - columns.len() + 1)
+        {
+            columns.push(vec![]);
+            col_h = 0.0;
+        }
+        columns.last_mut().unwrap().push(i);
+        col_h += h;
+    }
+    columns
 }
 
 /// The layout for a `w` x `h` window: full-size text if it fits, else smaller (down to 7 px),
 /// and in a window too small for that, as many keys as fit and a note that there are more. When
 /// not one fits, the note alone; when not even that does, None: the window only dims.
+///
+/// Descriptions go beside or under their keys as reads best at the text size (see `arrange`),
+/// and under them also when that shows more keys (never beside them in a few words a line):
+/// every key in smaller text before any is left out.
 fn fit(r: &mut dyn Measure, secs: &[&Section], w: f64, h: f64, dpr: f64) -> Option<Layout> {
     let fits = |l: &Layout| l.w <= w * 0.96 && l.h <= h * 0.94 && !l.overflow;
-    let mut px = half(13.0 * dpr).max(MIN_PX);
-    let mut l = layout(r, secs, px, w * 0.94, h * 0.94, true);
-    while !fits(&l) && px > MIN_PX {
-        px -= 0.5; // a small window: smaller text rather than a cut-off sheet
-        l = layout(r, secs, px, w * 0.94, h * 0.94, true);
+    // a small window: smaller text rather than a cut-off sheet
+    let sizes: Vec<f64> =
+        std::iter::successors(Some(half(13.0 * dpr).max(MIN_PX)), |&px| (px > MIN_PX).then_some(px - 0.5)).collect();
+    for stacked in [None, Some(true)] {
+        for &px in &sizes {
+            let l = layout(r, secs, px, (w * 0.94, h * 0.94), true, stacked);
+            if fits(&l) {
+                return Some(l);
+            }
+        }
     }
-    if fits(&l) {
-        return Some(l);
-    }
+    let px = MIN_PX;
     // the note, in as many lines as the window's width takes
     let pad = px * 2.0;
     let room = w * 0.96 - 2.0 * pad;
     let note = wrap_words(r, MORE, px, room);
     let note_w = note.iter().map(|line| r.width(line, px)).fold(0.0, f64::max);
-    let note_h = note.len() as f64 * line_h(px);
+    let note_h = line_h(px) + (note.len() - 1) as f64 * wrap_h(px); // its lines as close as a description's
     // The keys that fit: the first rows in order, or the first rows of each of the first sections
     // (which fills the columns of a wide, low window), whichever shows the most. Without the hint
     // beside the title when that is what makes the sheet too wide.
@@ -372,13 +448,17 @@ fn fit(r: &mut dyn Measure, secs: &[&Section], w: f64, h: f64, dpr: f64) -> Opti
             if n >= total || best.as_ref().is_some_and(|b| n <= rows(&b.secs)) {
                 continue;
             }
-            let mut l = layout(r, &part.iter().collect::<Vec<_>>(), px, w * 0.94, h * 0.94 - note_h, hint);
-            l.overflow |= note_w > room;
-            l.w = l.w.max(note_w + 2.0 * l.pad);
-            l.h += note_h;
-            l.note.clone_from(&note);
-            if fits(&l) {
-                best = Some(l);
+            for stacked in [None, Some(true)] {
+                let mut l =
+                    layout(r, &part.iter().collect::<Vec<_>>(), px, (w * 0.94, h * 0.94 - note_h), hint, stacked);
+                l.overflow |= note_w > room;
+                l.w = l.w.max(note_w + 2.0 * l.pad);
+                l.h += note_h;
+                l.note.clone_from(&note);
+                if fits(&l) {
+                    best = Some(l);
+                    break;
+                }
             }
         }
         if best.is_some() {
@@ -394,6 +474,7 @@ fn fit(r: &mut dyn Measure, secs: &[&Section], w: f64, h: f64, dpr: f64) -> Opti
         overflow: note_w > room,
         px,
         key_ws: vec![],
+        stacked: false,
         col_w: 0.0,
         gutter: 0.0,
         pad,
@@ -451,18 +532,20 @@ fn marks<'a>(r: &mut Renderer, l: &'a Layout, w: f64, h: f64, held: bool) -> ((f
                 out.push(Mark::Cap { x: cx, y: top, w: r.text_width(key, l.px) + 2.0 * cap, h: cap_h });
                 let text_y = top + cap_h / 2.0 + l.px * 0.36;
                 out.push(Mark::Text { text: key, x: cx + cap, y: text_y, px: l.px, ink: Ink::Key });
+                // beside the keys, or under them in line with the key's text
+                let (x, first) = if l.stacked { (cx + cap, 1.0) } else { (cx + l.key_ws[c] + l.px * BESIDE, 0.0) };
                 for (k, line) in desc.iter().enumerate() {
-                    let (x, y) = (cx + l.key_ws[c] + l.px * 1.1, text_y + k as f64 * wrap_h(l.px));
+                    let y = text_y + (first + k as f64) * wrap_h(l.px);
                     out.push(Mark::Text { text: line, x, y, px: l.px, ink: Ink::Desc });
                 }
-                y += line_h(l.px) + desc.len().saturating_sub(1) as f64 * wrap_h(l.px);
+                y += row_h(desc, l.px, l.stacked);
             }
             y += l.px * SECTION_GAP;
         }
     }
     // the note that there are more keys, at the bottom
     for (k, line) in l.note.iter().enumerate() {
-        let above = (l.note.len() - 1 - k) as f64 * line_h(l.px);
+        let above = (l.note.len() - 1 - k) as f64 * wrap_h(l.px);
         let y = y0 + l.h - l.pad * 0.8 - (line_h(l.px) - l.px) / 2.0 - above;
         out.push(Mark::Text { text: line, x: x0 + l.pad, y, px: l.px, ink: Ink::Muted });
     }
@@ -631,11 +714,12 @@ mod tests {
         let keys =
             if rows.is_empty() { "no keys".to_string() } else { format!("rows {} in {:?}", rows.join(" "), l.columns) };
         format!(
-            "{} px, {}{}{keys}, {} wrapped, note {:?}, {:.2} x {:.2}",
+            "{} px, {}{}{keys}, {} wrapped, {}note {:?}, {:.2} x {:.2}",
             l.px,
             if l.title { "title, " } else { "" },
             if l.hint { "hint, " } else { "" },
             wrapped,
+            if l.stacked { "stacked, " } else { "" },
             l.note,
             l.w,
             l.h
@@ -659,7 +743,7 @@ mod tests {
     }
 
     /// Window sizes (pixels), device pixel ratio and vim mode the two versions are compared at.
-    const LAYOUT_CASES: [(f64, f64, f64, bool); 18] = [
+    const LAYOUT_CASES: [(f64, f64, f64, bool); 26] = [
         (1600.0, 1000.0, 1.0, false),
         (1600.0, 1000.0, 1.0, true),
         (3200.0, 2000.0, 2.0, true),
@@ -678,7 +762,60 @@ mod tests {
         (60.0, 40.0, 1.0, false),
         (20.0, 20.0, 1.0, false),
         (10.0, 20.0, 1.0, true),
+        // narrow and tall: 12 x 30, 16 x 36, 20 x 40 and 30 x 60 cells of 10 x 20 pixels, and of 20 x 40
+        (120.0, 600.0, 1.0, false),
+        (120.0, 600.0, 1.0, true),
+        (160.0, 720.0, 1.0, false),
+        (200.0, 800.0, 1.0, true),
+        (300.0, 1200.0, 1.0, false),
+        (240.0, 1200.0, 2.0, false),
+        (400.0, 1600.0, 2.0, true),
+        (600.0, 2400.0, 2.0, true),
     ];
+
+    /// In a narrow window, descriptions that would wrap into a few words a line beside their keys
+    /// go under them instead: in line with the key's text, below its cap, and the next key after
+    /// them.
+    #[test]
+    fn a_narrow_window_puts_descriptions_under_their_keys() {
+        let mut r = Renderer::new(Arc::new(Theme::default()));
+        // 12 x 30, 16 x 30 and 20 x 40 cells of 10 x 20 pixels, and of 20 x 40
+        let (one, two) = (20.0 / 17.0, 40.0 / 17.0);
+        let windows = [(120.0, 600.0, one), (160.0, 600.0, one), (200.0, 800.0, one), (240.0, 1200.0, two)];
+        for (w, h, dpr) in windows.into_iter().chain([(320.0, 1200.0, two), (400.0, 1600.0, two)]) {
+            for vim in [false, true] {
+                let l = fit(&mut r, &sections(vim), w, h, dpr).unwrap();
+                let at = format!("{w}x{h} at {dpr}, vim {vim}");
+                // 12 x 30 cells leave room beside the keys for a word or two, with any font
+                assert!(l.stacked || w > 120.0, "{at}");
+                if !l.stacked {
+                    for (column, &kw) in l.columns.iter().zip(&l.key_ws) {
+                        let room = l.col_w - kw - l.px * BESIDE;
+                        let wraps = column.iter().any(|&i| l.descs[i].iter().any(|d| d.len() > 1));
+                        assert!(!wraps || room >= l.px * MIN_BESIDE, "{at}: {} px of room", room / l.px);
+                    }
+                    continue;
+                }
+                let (_, marks) = marks(&mut r, &l, w, h, true);
+                let (mut cap, mut last) = (None, f64::NEG_INFINITY);
+                for m in &marks {
+                    match *m {
+                        Mark::Cap { x, y, h, .. } => {
+                            assert!(y > last + l.px * 0.3, "{at}: {m:?} runs into the description above");
+                            cap = Some((x, y + h));
+                        }
+                        Mark::Text { x, y, px, ink: Ink::Desc, .. } => {
+                            let (cap_x, cap_bottom) = cap.unwrap();
+                            assert!((x - (cap_x + px * 0.55)).abs() < 1e-9, "{at}: {m:?} is not in line with its key");
+                            assert!(y - px * 0.75 > cap_bottom && y > last, "{at}: {m:?} is not under its key");
+                            last = y;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn sheet_dims_the_window_and_draws_an_opaque_panel() {

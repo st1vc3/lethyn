@@ -5,14 +5,22 @@
 500x400 1 true: 7 px, title, hint, rows 6 7 7 6 4 in [[0, 1], [2, 3, 4]], 5 wrapped, note ["more keys in a bigger window"], 470.00 x 373.45
 600x360 1 false: 8.5 px, title, hint, rows 6 7 7 6 in [[0, 1], [2, 3]], 2 wrapped, note [], 564.00 x 316.63
 300x200 1 false: 7 px, title, hint, rows 4 4 in [[0], [1]], 7 wrapped, note ["more keys in a bigger window"], 282.00 x 164.85
-150x600 1 true: 7 px, title, rows 6 7 1 in [[0, 1, 2]], 21 wrapped, note ["more keys in a bigger", "window"], 141.00 x 493.85
+150x600 1 true: 7 px, title, rows 6 7 3 in [[0, 1, 2]], 5 wrapped, stacked, note ["more keys in a bigger", "window"], 141.00 x 557.55
 800x120 1 false: 7 px, title, hint, rows 3 3 3 in [[0], [1], [2]], 0 wrapped, note ["more keys in a bigger window"], 690.20 x 106.75
 200x120 1 false: 7 px, title, hint, rows 3 in [[0]], 0 wrapped, note ["more keys in a bigger window"], 177.80 x 106.75
 160x100 1 true: 7 px, title, rows 1 in [[0]], 1 wrapped, note ["more keys in a bigger window"], 150.40 x 90.65
-140x100 1 false: 7 px, no keys, 0 wrapped, note ["more keys in a bigger", "window"], 116.20 x 50.40
-120x80 1 false: 7 px, no keys, 0 wrapped, note ["more keys in a", "bigger window"], 86.80 x 50.40
-100x80 1 true: 7 px, no keys, 0 wrapped, note ["more keys in a", "bigger window"], 86.80 x 50.40
-80x60 1 false: nothing
+140x100 1 false: 7 px, no keys, 0 wrapped, note ["more keys in a bigger", "window"], 116.20 x 46.90
+120x80 1 false: 7 px, no keys, 0 wrapped, note ["more keys in a", "bigger window"], 86.80 x 46.90
+100x80 1 true: 7 px, no keys, 0 wrapped, note ["more keys in a", "bigger window"], 86.80 x 46.90
+80x60 1 false: 7 px, no keys, 0 wrapped, note ["more keys", "in a bigger", "window"], 74.20 x 56.00
 60x40 1 false: nothing
 20x20 1 false: nothing
 10x20 1 true: nothing
+120x600 1 false: 7 px, title, rows 6 7 1 in [[0, 1, 2]], 8 wrapped, stacked, note ["more keys in a", "bigger window"], 112.80 x 535.85
+120x600 1 true: 7 px, title, rows 6 7 1 in [[0, 1, 2]], 8 wrapped, stacked, note ["more keys in a", "bigger window"], 112.80 x 535.85
+160x720 1 false: 7 px, title, rows 6 7 7 in [[0, 1, 2]], 4 wrapped, stacked, note ["more keys in a bigger window"], 150.40 x 637.35
+200x800 1 true: 7 px, title, hint, rows 6 7 7 6 2 in [[0, 1, 2, 3, 4]], 26 wrapped, note ["more keys in a bigger window"], 188.00 x 747.95
+300x1200 1 false: 10.5 px, title, hint, rows 6 7 7 6 in [[0, 1, 2, 3]], 24 wrapped, note [], 282.00 x 1004.32
+240x1200 2 false: 10 px, title, hint, rows 6 7 7 6 in [[0, 1, 2, 3]], 3 wrapped, stacked, note [], 226.80 x 1121.50
+400x1600 2 true: 11 px, title, hint, rows 6 7 7 6 14 in [[0, 1, 2, 3, 4]], 27 wrapped, note [], 376.00 x 1407.45
+600x2400 2 true: 16.5 px, title, hint, rows 6 7 7 6 14 in [[0, 1, 2, 3, 4]], 27 wrapped, note [], 564.00 x 2111.18
