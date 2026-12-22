@@ -158,3 +158,26 @@ fn settings_reach_the_snapshot_and_the_flag_overrides_them() {
     assert!(o.status.success());
     assert_eq!(png_info(&out).3[..3], [16, 32, 48]);
 }
+
+#[test]
+fn bad_snapshot_size_or_format_is_an_error_not_a_crash() {
+    let d = Dirs::new();
+    let v = d.vault(&[("a", "[[b]]")]);
+    let png = d.path("g.png");
+    for size in ["abc", "0x0", "320x0", "320x", "x200"] {
+        let o = d.run(&[&v, "--snapshot", png.to_str().unwrap(), "--size", size]);
+        assert!(!o.status.success(), "{size}");
+        assert_eq!(text(&o).1.trim(), format!("--size: expected WxH, got {size:?}"));
+    }
+    for name in ["g.jpg", "g"] {
+        let out = d.path(name);
+        let o = d.run(&[&v, "--snapshot", out.to_str().unwrap(), "--size", "120x80", "--ticks", "5"]);
+        assert!(!o.status.success(), "{name}");
+        assert!(text(&o).1.contains("--snapshot: expected a .png or .gif file"), "{:?}", text(&o));
+        assert!(!out.exists(), "{name}");
+    }
+    let upper = d.path("G.PNG");
+    let o = d.run(&[&v, "--snapshot", upper.to_str().unwrap(), "--size", "120x80", "--ticks", "5"]);
+    assert!(o.status.success(), "{:?}", text(&o));
+    assert_eq!(png_info(&upper).0, 120);
+}

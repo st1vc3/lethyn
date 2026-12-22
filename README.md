@@ -74,3 +74,7 @@ The graph growing again, like Obsidian's time-lapse (`a` in the graph; `F6` reco
 - [Development](docs/development.md): how it works, tests, releases
 - [Benchmark](benchmark.md): the Rust and Python versions side by side
 - [Navigation review](navigation.md): how getting around was designed and tested
+
+## License
+
+[MIT](LICENSE)

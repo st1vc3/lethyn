@@ -60,7 +60,7 @@ jobs:
         run: |
           name="lethyn-${GITHUB_REF_NAME#v}-${{ matrix.target }}"
           mkdir -p "dist/$name"
-          cp "target/${{ matrix.target }}/release/lethyn" README.md navigation.md "dist/$name/"
+          cp "target/${{ matrix.target }}/release/lethyn" README.md LICENSE navigation.md "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
       - uses: actions/upload-artifact@v4

@@ -592,13 +592,13 @@ impl GraphView {
     pub fn node_at(&self, x: f64, y: f64) -> Option<usize> {
         let r = self.radii();
         let mut best: Option<(f64, usize)> = None;
-        for i in 0..self.n() {
+        for (i, ri) in r.iter().enumerate() {
             if self.dying.contains_key(&self.keys[i]) {
                 continue;
             }
             let [sx, sy] = self.to_screen(self.sim.pos[i]);
             let d = (sx - x).hypot(sy - y);
-            if d <= r[i] + 4.0 * self.dpr && best.is_none_or(|(bd, _)| d < bd) {
+            if d <= ri + 4.0 * self.dpr && best.is_none_or(|(bd, _)| d < bd) {
                 best = Some((d, i));
             }
         }

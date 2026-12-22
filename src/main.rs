@@ -401,15 +401,19 @@ fn snapshot(vault: Vault, args: &Args, cfg: &Config, out: &Path) -> Result<(), F
         .size
         .split_once('x')
         .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+        .filter(|&(w, h)| w > 0 && h > 0)
         .ok_or_else(|| Fail(format!("--size: expected WxH, got {:?}", args.size)))?;
+    let ext = out.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
+    if !matches!(ext.as_deref(), Some("png" | "gif")) {
+        return Err(Fail(format!("--snapshot: expected a .png or .gif file, got {}", out.display())));
+    }
     let theme = Arc::new(cfg.theme.clone());
     let mut view = GraphView::new(w, h, if args.dpr > 0.0 { args.dpr } else { 2.0 }, theme.clone());
     let (nodes, edges) = vault.graph();
     view.sync(&nodes, &edges, None);
     view.show_labels = cfg.labels;
     view.color_groups = cfg.color_folders && !args.no_groups;
-    let is_gif = out.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
-    if is_gif {
+    if ext.as_deref() == Some("gif") {
         // The layout unfolding from its initial spiral, as an animation.
         let mut rec = Recorder::new(0.0, 30, 960, 60.0);
         let mut t = 0.0;

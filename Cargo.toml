@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 description = "Markdown vault editor for the terminal with a live, animated link graph (Kitty graphics)"
 authors = ["st1vc3"]
+license = "MIT"
 keywords = ["markdown", "notes", "zettelkasten", "graph", "kitty"]
 categories = ["command-line-utilities", "text-editors"]
 repository = "https://github.com/st1vc3/lethyn"
