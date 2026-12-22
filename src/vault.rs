@@ -15,6 +15,8 @@ use indexmap::IndexMap;
 use regex::Regex;
 use unicode_normalization::UnicodeNormalization;
 
+use crate::line_ends::LineEnds;
+
 static INLINE_CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`[^`\n]*`").unwrap());
 pub static WIKILINK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"!?\[\[([^\[\]|#^\n]*)([#^][^\[\]|\n]*)?(\|[^\[\]\n]*)?\]\]").unwrap());
@@ -112,8 +114,9 @@ pub fn fold(name: &str) -> String {
 }
 
 /// A text encoding a note's file is in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Encoding {
+    #[default]
     Utf8,
     /// UTF-16 with a byte order mark, little- or big-endian (Windows "Unicode")
     Utf16Le,
@@ -191,35 +194,59 @@ impl Encoding {
 }
 
 /// How a note's file is written, so saving it keeps what the editor does not show.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Format {
-    /// lines end in \r\n (Windows)
-    pub crlf: bool,
+    /// how each line of the note's text ends (\n, \r\n, \r): the text has \n line ends
+    pub endings: LineEnds,
     pub encoding: Encoding,
     /// the file starts with a byte order mark (always in UTF-16; some Windows editors write one
     /// in UTF-8 too)
     pub bom: bool,
 }
 
-impl Default for Format {
-    fn default() -> Format {
-        Format { crlf: false, encoding: Encoding::Utf8, bom: false }
+/// A character a note's encoding has no bytes for, and the line it is on: why the note can't be
+/// saved as it is (but can as UTF-8).
+#[derive(Debug)]
+pub struct Unencodable {
+    pub encoding: Encoding,
+    pub shown: String,
+    pub line: usize,
+}
+
+impl std::fmt::Display for Unencodable {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{} has no {} (line {})", self.encoding.name(), self.shown, self.line)
     }
 }
 
+impl std::error::Error for Unencodable {}
+
+/// The character an error says a note's encoding lacks, if that is what it is about.
+pub fn unencodable(e: &Error) -> Option<&Unencodable> {
+    e.get_ref()?.downcast_ref()
+}
+
 impl Format {
-    /// The bytes of a file with `text` (\n line ends) in this format. A character the encoding
-    /// has no bytes for is an error naming it and its line: it is never dropped or replaced.
+    /// The bytes of a file with `text` (\n line ends, these endings) in this format. A character
+    /// the encoding has no bytes for is an error naming it and its line (see `Unencodable`): it
+    /// is never dropped or replaced.
     pub fn encode(&self, text: &str) -> std::io::Result<Vec<u8>> {
-        let body = if self.crlf { text.replace('\n', "\r\n") } else { text.to_string() };
-        let body = if self.bom { format!("\u{feff}{body}") } else { body };
-        self.encoding.encode(&body).map_err(|at| {
-            let c = body[at..].chars().next().unwrap();
-            let line = body[..at].matches('\n').count() + 1;
+        let lines = self.endings.join(text);
+        let body = if self.bom { format!("\u{feff}{lines}").into() } else { lines };
+        self.encoding.encode(&body).map_err(|_| {
+            // where in `text` (the endings and the mark can be written in any encoding)
+            let at = self.encoding.encode(text).err().unwrap_or(0);
+            let c = text[at..].chars().next().unwrap_or('\u{feff}');
+            let line = text[..at].matches('\n').count() + 1;
             let shown = if c.is_control() { format!("U+{:04X}", c as u32) } else { format!("“{c}”") };
-            let msg = format!("{} has no {shown} (line {line})", self.encoding.name());
-            Error::new(ErrorKind::InvalidData, msg)
+            Error::new(ErrorKind::InvalidData, Unencodable { encoding: self.encoding, shown, line })
         })
+    }
+
+    /// This format for `new`, the text `old` (which it is the format of) after an edit: each line
+    /// keeps its own line ending (see `LineEnds::carried`).
+    pub fn carried(&self, old: &str, new: &str) -> Format {
+        Format { endings: self.endings.carried(old, new), ..self.clone() }
     }
 }
 
@@ -230,9 +257,8 @@ pub fn read_text(path: &Path) -> std::io::Result<(String, Format)> {
         Some(rest) => (rest, true),
         None => (&text[..], false),
     };
-    let crlf = text.contains("\r\n");
-    let text = if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text.into() };
-    Ok((text, Format { crlf, encoding, bom }))
+    let (text, endings) = LineEnds::split(text);
+    Ok((text, Format { endings, encoding, bom }))
 }
 
 #[derive(Debug, Clone)]
@@ -479,13 +505,30 @@ impl Vault {
         changed
     }
 
-    /// Write a note. The file keeps its line endings, its permissions, and its identity: a
-    /// symlink is written through, a hard-linked file in place. A file changed on disk since it
-    /// was last read is copied aside first (see `conflicts`), so neither version is lost. It stays
-    /// in its encoding: text that encoding can't hold is refused, as is a read-only file.
+    /// Write a note. The file keeps each line's own line ending, its permissions, and its
+    /// identity: a symlink is written through, a hard-linked file in place. A file changed on disk
+    /// since it was last read is copied aside first (see `conflicts`), so neither version is lost.
+    /// It stays in its encoding: text that encoding can't hold is refused (see `Unencodable`), as
+    /// is a read-only file.
     pub fn save(&mut self, note_id: &str, text: &str) -> std::io::Result<()> {
+        self.save_in(note_id, text, None)
+    }
+
+    /// Save a note as UTF-8, whatever encoding its file was in (otherwise as `save`): its line
+    /// endings stay. A byte order mark goes with UTF-16, which needs one; UTF-8 doesn't.
+    pub fn save_as_utf8(&mut self, note_id: &str, text: &str) -> std::io::Result<()> {
+        self.save_in(note_id, text, Some(Encoding::Utf8))
+    }
+
+    fn save_in(&mut self, note_id: &str, text: &str, encoding: Option<Encoding>) -> std::io::Result<()> {
         let path = self.path(note_id);
-        let (format, known) = self.notes.get(note_id).map_or((Format::default(), None), |n| (n.format, Some(n.stamp)));
+        let (mut format, known) = match self.notes.get(note_id) {
+            Some(n) => (n.format.carried(&n.text, text), Some(n.stamp)),
+            None => (Format::default(), None),
+        };
+        if let Some(encoding) = encoding.filter(|&e| e != format.encoding) {
+            (format.encoding, format.bom) = (encoding, false);
+        }
         let bytes = format.encode(text)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -527,10 +570,9 @@ impl Vault {
         })();
         let _ = std::fs::remove_file(&tmp);
         written?;
-        self.set_text(note_id, text);
+        self.put(note_id, text, format);
         let note = self.notes.get_mut(note_id).unwrap();
         note.stamp = std::fs::metadata(&real).map(|m| Stamp::of(&m)).unwrap_or_default();
-        note.format = format;
         Ok(())
     }
 
@@ -562,9 +604,8 @@ impl Vault {
         if self.notes.get(note_id).is_some_and(|n| n.stamp != stamp)
             && let Ok((text, format)) = read_text(&self.path(note_id))
         {
-            self.set_text(note_id, &text);
-            let note = self.notes.get_mut(note_id).unwrap();
-            (note.stamp, note.format) = (stamp, format);
+            self.put(note_id, &text, format);
+            self.notes.get_mut(note_id).unwrap().stamp = stamp;
         }
         true
     }
@@ -606,8 +647,16 @@ impl Vault {
     // --- in-memory -----------------------------------------------------------------------
     /// Update a note's text as it is on disk. Returns true if its links changed.
     pub fn set_text(&mut self, note_id: &str, text: &str) -> bool {
+        let format = self.notes.get(note_id).map(|n| n.format.carried(&n.text, text)).unwrap_or_default();
+        self.put(note_id, text, format)
+    }
+
+    /// Update a note's text as it is on disk, and the format it is in there. Returns true if its
+    /// links changed.
+    fn put(&mut self, note_id: &str, text: &str, format: Format) -> bool {
         let changed = self.set_links(note_id, text);
-        self.notes.get_mut(note_id).unwrap().text = text.into();
+        let note = self.notes.get_mut(note_id).unwrap();
+        (note.text, note.format) = (text.into(), format);
         changed
     }
 
@@ -1031,6 +1080,7 @@ pub fn write_demo_vault(root: &Path, seed: u32, extra: usize) -> std::io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::line_ends::Ending;
 
     fn make(dir: &Path, files: &[(&str, &str)]) -> Vault {
         for (name, text) in files {
@@ -1148,10 +1198,12 @@ mod tests {
     }
 
     #[test]
-    fn crlf_files_read_as_lf() {
+    fn crlf_files_read_as_lf_and_keep_each_line_s_ending() {
         let d = tempfile::tempdir().unwrap();
-        let v = make(d.path(), &[("a", "one\r\ntwo\rthree")]);
-        assert_eq!(v.notes["a"].text, "one\ntwo\nthree");
+        let mut v = make(d.path(), &[("a", "one\r\ntwo\rthree\nfour")]);
+        assert_eq!(v.notes["a"].text, "one\ntwo\nthree\nfour");
+        v.save("a", "one\ntwo!\nthree\nfour").unwrap();
+        assert_eq!(read(d.path(), "a.md"), "one\r\ntwo!\rthree\nfour");
     }
 
     #[test]
@@ -1336,14 +1388,21 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let mut seed = 0x9e37_79b9_7f4a_7c15;
         let mut files = vec![];
-        for n in 0..200 {
-            // without a lone \r, which is read as a line end (and saved as one)
-            let mut bytes: Vec<u8> = random_bytes(&mut seed, n * 3).into_iter().filter(|&b| b != b'\r').collect();
-            if n % 2 == 0 {
-                bytes = bytes.split(|&b| b == b'\n').collect::<Vec<_>>().join(&b"\r\n"[..]); // Windows lines
+        for n in 0..300 {
+            // any bytes, with line ends of every kind, mixed: \n, \r\n and a lone \r
+            let mut bytes = random_bytes(&mut seed, n * 3);
+            for (i, b) in bytes.iter_mut().enumerate().filter(|(i, _)| i % 7 == n % 7) {
+                *b = b"\r\n\r"[i % 3];
             }
-            if n % 5 == 0 {
-                bytes.splice(0..0, *b"\xff\xfe");
+            if n % 4 == 0 {
+                // as UTF-8 or UTF-16 text, not just bytes (which are almost always Windows-1252)
+                let text: String = String::from_utf8_lossy(&bytes).into_owned();
+                bytes = match n % 16 {
+                    0 => text.into_bytes(),
+                    4 => format!("\u{feff}{text}").into_bytes(),
+                    8 => format!("\u{feff}{text}").encode_utf16().flat_map(u16::to_le_bytes).collect(),
+                    _ => format!("\u{feff}{text}").encode_utf16().flat_map(u16::to_be_bytes).collect(),
+                };
             }
             std::fs::write(d.path().join(format!("n{n}.md")), &bytes).unwrap();
             files.push(bytes);
@@ -1352,9 +1411,118 @@ mod tests {
         for (n, bytes) in files.iter().enumerate() {
             let id = format!("n{n}");
             let text = v.notes[&id].text.clone();
+            assert!(!text.contains('\r'));
+            assert_eq!(&v.notes[&id].format.encode(&text).unwrap(), bytes);
             v.save(&id, &text).unwrap();
             assert_eq!(&std::fs::read(v.path(&id)).unwrap(), bytes, "{:?}", v.notes[&id].format);
         }
+    }
+
+    /// A random note as (line, its ending) pairs: each line starts with its number, so no two are
+    /// the same, and ends in \n, \r\n or \r; the last one in nothing (it may be empty: the file
+    /// then ends with a line break).
+    fn random_lines(seed: &mut u64, alphabet: &[&str]) -> Vec<(String, &'static str)> {
+        let mut pick = |n: usize| random_bytes(seed, 1)[0] as usize % n;
+        let count = 1 + pick(30);
+        let mut lines: Vec<(String, &str)> = (0..count)
+            .map(|i| {
+                let text: String = (0..pick(8)).map(|_| alphabet[pick(alphabet.len())]).collect();
+                (format!("{i}{text}"), ["\n", "\r\n", "\r"][pick(3)])
+            })
+            .collect();
+        if pick(2) == 0 {
+            lines.push((String::new(), ""));
+        } else {
+            lines.last_mut().unwrap().1 = "";
+        }
+        lines
+    }
+
+    fn file_of(lines: &[(String, &str)], encoding: Encoding, bom: bool) -> Vec<u8> {
+        let text: String = lines.iter().map(|(l, e)| format!("{l}{e}")).collect();
+        encoding.encode(&format!("{}{text}", if bom { "\u{feff}" } else { "" })).unwrap()
+    }
+
+    #[test]
+    fn an_edit_changes_only_the_lines_it_touches() {
+        let d = tempfile::tempdir().unwrap();
+        let mut seed = 0x2545_f491_4f6c_dd1d;
+        let kinds = [
+            (Encoding::Utf8, false),
+            (Encoding::Utf8, true),
+            (Encoding::Utf16Le, true),
+            (Encoding::Utf16Be, true),
+            (Encoding::Windows1252, false),
+        ];
+        for n in 0..200 {
+            let (encoding, bom) = kinds[n % kinds.len()];
+            let alphabet: &[&str] = if encoding == Encoding::Windows1252 {
+                &["a", " ", "é", "€", "“"]
+            } else {
+                &["a", " ", "é", "日", "😀"]
+            };
+            let mut lines = random_lines(&mut seed, alphabet);
+            let id = format!("n{n}");
+            std::fs::write(d.path().join(format!("{id}.md")), file_of(&lines, encoding, bom)).unwrap();
+            let mut v = Vault::new(d.path());
+            // a new line ends in the file's most common ending, the first of them if two are as common
+            let ends: Vec<&str> = lines[..lines.len() - 1].iter().map(|l| l.1).collect();
+            let count = |e: &str| ends.iter().filter(|&&x| x == e).count();
+            let first = |e: &str| ends.iter().position(|&x| x == e).unwrap_or(usize::MAX);
+            let usual = ["\n", "\r\n", "\r"]
+                .into_iter()
+                .max_by_key(|&e| (count(e), std::cmp::Reverse(first(e))))
+                .filter(|_| !ends.is_empty())
+                .unwrap_or("\n");
+            for step in 0..6 {
+                let mut pick = |k: usize| random_bytes(&mut seed, 1)[0] as usize % k;
+                let last = lines.len() - 1;
+                let fresh = format!("{step}:new");
+                match step % 3 {
+                    // one line edited: it keeps its ending, and nothing else changes
+                    0 => lines[pick(last + 1)].0 = format!("{step}:edited"),
+                    // a line inserted, another far from it edited, a third deleted
+                    1 => {
+                        let i = pick(last + 1);
+                        lines.insert(i, (fresh, usual));
+                        if let Some(j) = (0..lines.len()).find(|&j| j + 2 < i || j > i + 2) {
+                            lines[j].0 = format!("{step}:edited");
+                        }
+                        if let Some(k) = (0..lines.len() - 1).rev().find(|&k| k + 2 < i || k > i + 2) {
+                            lines.remove(k);
+                        }
+                    }
+                    // a line typed after the last one: that one gets the usual ending
+                    _ => {
+                        lines.last_mut().unwrap().1 = usual;
+                        lines.push((fresh, ""));
+                    }
+                }
+                let text: String =
+                    lines.iter().map(|(l, e)| format!("{l}{}", if e.is_empty() { "" } else { "\n" })).collect();
+                v.save(&id, &text).unwrap();
+                assert_eq!(std::fs::read(v.path(&id)).unwrap(), file_of(&lines, encoding, bom), "{n} {step} {lines:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn saving_as_utf8_keeps_the_line_endings_and_drops_utf16_s_mark() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("Old.md"), b"caf\xe9\r\nmac\rend").unwrap();
+        let le: Vec<u8> = "\u{feff}a\r\nb\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(d.path().join("Le.md"), le).unwrap();
+        let mut v = Vault::new(d.path());
+        let e = v.save("Old", "café 😀\nmac\nend").unwrap_err();
+        let why = unencodable(&e).unwrap();
+        assert_eq!((why.encoding, why.shown.as_str(), why.line), (Encoding::Windows1252, "“😀”", 1));
+        v.save_as_utf8("Old", "café 😀\nmac\nend").unwrap();
+        assert_eq!(std::fs::read(d.path().join("Old.md")).unwrap(), "café 😀\r\nmac\rend".as_bytes());
+        assert_eq!(v.notes["Old"].format.encoding, Encoding::Utf8);
+        v.save("Old", "café 😀\nmac!\nend").unwrap(); // UTF-8 from now on
+        assert_eq!(std::fs::read(d.path().join("Old.md")).unwrap(), "café 😀\r\nmac!\rend".as_bytes());
+        v.save_as_utf8("Le", "a\nb\n").unwrap();
+        assert_eq!(std::fs::read(d.path().join("Le.md")).unwrap(), b"a\r\nb\n");
     }
 
     #[test]
@@ -1363,8 +1531,8 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("Old.md"), b"\x93Hi\x94 \x81\x8d\x8f\x90\x9d\r\n").unwrap();
         let mut v = Vault::new(d.path());
-        let f = v.notes["Old"].format;
-        assert_eq!((f.encoding, f.crlf, f.bom), (Encoding::Windows1252, true, false));
+        let f = &v.notes["Old"].format;
+        assert_eq!((f.encoding, f.endings.usual, f.bom), (Encoding::Windows1252, Ending::CrLf, false));
         let text = v.notes["Old"].text.replace("Hi", "Où ça, 5 €");
         v.save("Old", &text).unwrap();
         assert_eq!(
@@ -1405,8 +1573,8 @@ mod tests {
         assert_eq!(v.notes["Le"].text, "日本\n[[Be]] 😀\n");
         assert_eq!(v.notes["Le"].links, ["Be"]);
         assert_eq!(v.notes["Be"].text, "x [[Le]]");
-        let f = v.notes["Le"].format;
-        assert_eq!((f.encoding, f.crlf, f.bom), (Encoding::Utf16Le, true, true));
+        let f = &v.notes["Le"].format;
+        assert_eq!((f.encoding, f.endings.usual, f.bom), (Encoding::Utf16Le, Ending::CrLf, true));
         assert_eq!(v.notes["Be"].format.encoding, Encoding::Utf16Be);
         assert_eq!(v.notes["Odd"].format.encoding, Encoding::Windows1252);
         assert_eq!(v.notes["Lone"].format.encoding, Encoding::Windows1252);

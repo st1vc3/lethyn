@@ -49,8 +49,11 @@ impl App {
 
     /// The answer to a prompt. On success the prompt closes; on failure it shows why.
     pub(super) fn answer(&mut self, kind: PromptKind, input: &str) {
-        self.save(); // file operations work on what is on disk
+        if !matches!(kind, PromptKind::Utf8 { .. }) {
+            self.save(); // file operations work on what is on disk
+        }
         let result: std::io::Result<String> = match kind {
+            PromptKind::Utf8 { .. } => self.save_as_utf8(),
             PromptKind::Saved(path) => open_file(&path).map(|()| format!("Opened {}", short(&path))),
             PromptKind::NewNote(folder) => self.vault.create_at(&folder, input).map(|nid| {
                 self.resync(self.pane.note.clone().as_deref());

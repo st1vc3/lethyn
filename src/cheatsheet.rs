@@ -43,6 +43,7 @@ const FILES_VIM: Section = Section {
     rows: &[
         ("cmd+shift+n", "new note"),
         ("F2  :rename", "rename this note"),
+        ("F4", "save this note as UTF-8"),
         ("a", "files: new note in the folder"),
         ("A", "files: new folder"),
         ("r", "files: rename note or folder"),
@@ -68,6 +69,7 @@ const FILES: Section = Section {
     rows: &[
         ("ctrl+n", "new note"),
         ("F2", "rename this note"),
+        ("F4", "save this note as UTF-8"),
         ("a", "files: new note in the folder"),
         ("A", "files: new folder"),
         ("r", "files: rename note or folder"),

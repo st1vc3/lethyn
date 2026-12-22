@@ -9,6 +9,7 @@ mod export;
 mod files;
 mod graph;
 mod kitty;
+mod line_ends;
 mod markdown;
 mod mock;
 mod pane;

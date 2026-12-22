@@ -77,6 +77,9 @@ pub fn encode_key(name: &str) -> Vec<u8> {
     if key == "f2" {
         return b"\x1bOQ".to_vec();
     }
+    if key == "f4" {
+        return b"\x1bOS".to_vec();
+    }
     if m == 1 {
         match key {
             "enter" => return b"\r".to_vec(),

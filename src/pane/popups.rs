@@ -64,6 +64,12 @@ pub enum PromptKind {
     },
     /// a file was written: enter opens it, any other key closes the box
     Saved(std::path::PathBuf),
+    /// save a note as UTF-8 instead of the encoding its file is in (asks y/n); `why` says which
+    /// encoding that is, or what it lacks
+    Utf8 {
+        key: String,
+        why: String,
+    },
 }
 
 /// A one-line question in a box: a name to type, or a yes/no.
@@ -76,7 +82,15 @@ pub struct Prompt {
 
 impl Prompt {
     pub fn confirm(&self) -> bool {
-        matches!(self.kind, PromptKind::Trash { .. })
+        matches!(self.kind, PromptKind::Trash { .. } | PromptKind::Utf8 { .. })
+    }
+
+    /// A yes/no prompt's answers, and what to know before giving one.
+    fn choices(&self) -> (String, String) {
+        match &self.kind {
+            PromptKind::Utf8 { why, .. } => ("y save it as UTF-8 · n keep it".into(), why.clone()),
+            _ => ("y move it · n keep it".into(), "links to it will show as unresolved".into()),
+        }
     }
 
     /// Only says something (the input is the message), and takes no typing.
@@ -502,15 +516,16 @@ impl EditorPane {
             s.put_fit(x + 2, y + 3, msg, Style::new(color, t.panel), right);
             return None;
         }
+        let (choices, about) = p.choices();
         let cursor = if p.confirm() {
-            s.put(x + 2, y + 2, "y move it · n keep it", Style::new(t.foreground, t.panel), Some(right))
+            s.put(x + 2, y + 2, &choices, Style::new(t.foreground, t.panel), Some(right))
         } else {
             let cx = s.put(x + 2, y + 2, "› ", Style::new(t.accent, t.panel).bold(true), None);
             let input = fit_input(&p.input, (right - 1 - cx).max(1) as usize); // its end, where the typing is
             s.put(cx, y + 2, &input, Style::new(t.foreground, t.panel), Some(right))
         };
         let (msg, color) = if p.error.is_empty() {
-            (if p.confirm() { "links to it will show as unresolved" } else { "enter: ok · esc: cancel" }, t.muted)
+            (if p.confirm() { about.as_str() } else { "enter: ok · esc: cancel" }, t.muted)
         } else {
             (p.error.as_str(), t.recording)
         };

@@ -55,6 +55,7 @@ enum Command {
     Forward,
     Follow,
     View,
+    Utf8,
 }
 
 /// The app shortcut for `key`. With vim on they use cmd, like a Mac app, and every ctrl key
@@ -66,6 +67,7 @@ fn command(key: &str, vim: bool) -> Option<Command> {
         "f1" => Some(Keys),
         "f2" => Some(Rename),
         "f3" => Some(View),
+        "f4" => Some(Utf8),
         "f5" => Some(Picture),
         "f6" => Some(Record),
         "f12" | "alt+enter" => Some(Follow),
@@ -276,8 +278,11 @@ impl App {
                 return true;
             }
             Some(Command::Save) => {
-                self.save();
-                self.pane.flash("Saved");
+                self.save_now();
+                return true;
+            }
+            Some(Command::Utf8) => {
+                self.ask_utf8("");
                 return true;
             }
             Some(Command::Back) => {
@@ -320,9 +325,16 @@ impl App {
     /// Carry out what a vim key asked for. Returns false to quit.
     fn vim_action(&mut self, action: vim::Action) -> bool {
         match action {
-            vim::Action::Save => {
-                self.save();
-                self.pane.flash("Saved");
+            vim::Action::Save => self.save_now(),
+            // vim's way to change the encoding a file is written in (and here, write it)
+            vim::Action::Encoding(name) if matches!(name.to_lowercase().as_str(), "utf-8" | "utf8") => {
+                match self.save_as_utf8() {
+                    Ok(msg) => self.pane.flash(&msg),
+                    Err(e) => self.save_failed(&e),
+                }
+            }
+            vim::Action::Encoding(name) => {
+                self.pane.flash(&format!("Can't save as {name}: a note stays in its encoding, or becomes UTF-8"))
             }
             vim::Action::Quit | vim::Action::SaveQuit => return false, // quitting always saves
             vim::Action::Open(name) => match self.vault.resolve(&name) {
