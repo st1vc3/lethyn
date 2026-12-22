@@ -3,9 +3,7 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use unicode_general_category::{GeneralCategory, get_general_category};
-
-use crate::editor::Widths;
+use crate::editor::{Widths, glyph};
 use crate::theme::Rgb;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -69,23 +67,6 @@ pub const WIDE_TAIL: char = '\0';
 
 pub type Cell = (char, Style);
 
-/// Python's `str.isprintable` for one character.
-fn is_printable(ch: char) -> bool {
-    use GeneralCategory::*;
-    ch == ' '
-        || !matches!(
-            get_general_category(ch),
-            Control
-                | Format
-                | Surrogate
-                | PrivateUse
-                | Unassigned
-                | SpaceSeparator
-                | LineSeparator
-                | ParagraphSeparator
-        )
-}
-
 /// A rectangle of cells at screen offset (x0, y0).
 pub struct Surface {
     pub x0: i32,
@@ -148,9 +129,7 @@ impl Surface {
             if x + w > right {
                 break;
             }
-            if !is_printable(ch) {
-                ch = if ch.is_whitespace() { ' ' } else { '\u{FFFD}' }; // e.g. no-break space, control chars
-            }
+            ch = glyph(ch); // e.g. no-break space, control characters
             if x >= 0 {
                 break_wide(row, tails, y as usize, x as usize, w as usize);
                 tails.remove(&(y as usize, x as usize));

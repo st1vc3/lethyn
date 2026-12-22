@@ -267,3 +267,58 @@ fn print_scale_costs() {
     app.tick();
     eprintln!("tick {:?}", t.elapsed());
 }
+
+#[test]
+#[ignore]
+fn print_long_line_costs() {
+    let words = "lorem ipsum dolor sit amet, a [[Link]] with **bold** and `code` and *it* plus 日本語 text. ";
+    let line: String = words.repeat(1_000_000 / words.len() + 1);
+    let cases = [
+        ("1MB line", format!("# Long\n\n{line}\n"), vec!["down", "down"]),
+        ("1MB line end", format!("# Long\n\n{line}\n"), vec!["down", "down", "end"]),
+        ("100k lines", format!("# Long\n\n{}", vec![words; 100_000].join("\n")), vec!["ctrl+end"]),
+        ("50x100k", format!("# Long\n\n{}", vec![&line[..100_000]; 50].join("\n")), vec!["ctrl+end", "up"]),
+    ];
+    for view in crate::config::ViewMode::ALL {
+        for (name, text, keys) in &cases {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::write(d.path().join("Long.md"), text).unwrap();
+            std::fs::write(d.path().join("Link.md"), "# Link\n").unwrap();
+            let cfg = Config { view, ..Config::default() };
+            let mut app = App::new(Vault::new(d.path()), Some("Long"), None, cfg);
+            app.layout(120, 40);
+            for k in keys {
+                app.on_event(&Event::Key((*k).into()));
+            }
+            app.draw_text();
+            let (mut ev, mut tick, mut draw) = (0.0, 0.0, 0.0);
+            let n = 10;
+            for _ in 0..n {
+                let t = std::time::Instant::now();
+                app.on_event(&Event::Key("Q".into()));
+                ev += t.elapsed().as_secs_f64();
+                let t = std::time::Instant::now();
+                app.tick();
+                tick += t.elapsed().as_secs_f64();
+                let t = std::time::Instant::now();
+                app.draw_text();
+                draw += t.elapsed().as_secs_f64();
+            }
+            let t = std::time::Instant::now();
+            app.sync_links();
+            let sync = t.elapsed().as_secs_f64();
+            let t = std::time::Instant::now();
+            app.save();
+            let save = t.elapsed().as_secs_f64();
+            let ms = |x: f64| x * 1000.0 / n as f64;
+            eprintln!(
+                "{view:?} {name:14} key {:7.2} tick {:7.2} draw {:7.2} ms | sync {:7.1} save {:7.1} ms",
+                ms(ev),
+                ms(tick),
+                ms(draw),
+                sync * 1000.0,
+                save * 1000.0
+            );
+        }
+    }
+}
