@@ -85,16 +85,32 @@ path ("Archive/Old idea") to move a note or folder. `d` moves a note or folder i
 
 ## Vim mode
 
-`editor: vim: true` in the settings turns the editor modal: normal, insert, visual and visual-line
-modes, counts, operators with motions and text objects (`dw`, `ciw`, `da"`, `y$`, `3dd`, `gUiw`,
-`d/word`), `p` `P` `u` `ctrl+r`, `.` to repeat the last change, `%` to the matching bracket,
-registers (`"ayy` `"ap`, `"Ayy` appends, `"0` the last yank, `"_` discards), `/` `?` `n` `N`
-search, `gf` to follow a link, `ctrl+o` `ctrl+i` back and forward, `ctrl+w h j k l` between panes,
-and `:w` `:q` `ZZ` `:e name` `:rename name` `:view [raw|live|split]`. In visual mode `p` replaces
-the selection, `r` every selected character, and `u` `U` `~` change case. Yanks go to the system
-clipboard too. Vim commands lethyn doesn't have (macros, marks, `R`...) do nothing and say so in
-the status bar. The cursor is a block in normal mode and a bar in insert mode, and the status bar
-shows the mode. Hold `esc` for the full list.
+`editor: vim: true` in the settings turns the editor modal: normal, insert, replace, visual and
+visual-line modes, counts, operators with motions and text objects (`dw`, `ciw`, `da"`, `y$`,
+`3dd`, `gUiw`, `d/word`), `p` `P` `u` `ctrl+r`, `.` to repeat the last change, `%` to the matching
+bracket, registers (`"ayy` `"ap`, `"Ayy` appends, `"0` the last yank, `"_` discards), `/` `?` `n`
+`N` search, `*` `#` for the word under the cursor, `gf` to follow a link, `ctrl+o` `ctrl+i` back
+and forward, `ctrl+w h j k l` between panes, and `:w` `:q` `ZZ` `:e name` `:rename name`
+`:view [raw|live|split]`. In visual mode `p` replaces the selection, `r` every selected character,
+and `u` `U` `~` change case. Yanks go to the system clipboard too. Searches ignore case unless what
+you type has a capital; `*` and `#` always ignore it.
+
+- **Marks**: `ma` (`a` to `z`) marks the cursor's place in the note, `'a` goes back to its line and
+  `` `a `` to the very place; both work after an operator (`d'a`, `` y`a ``). A mark stays with its
+  line as lines are added or deleted above it, and goes away with its line. Each note keeps its
+  own marks. `''` goes back to where the last jump (`G`, a search, `%`, a mark...) came from.
+- **Macros**: `qa` records what you type, in every mode, until `q`; `@a` plays it (`3@a` three
+  times) and `@@` the last one played again. `qA` adds to macro `a`. A macro stops at the first
+  key that fails (a motion that can't move, a search that finds nothing), so a macro that ends
+  with `@a` repeats until then. One `u` undoes all it did. The status bar says `recording @a`
+  meanwhile. Macros are kept apart from the registers, and pasted text isn't recorded.
+- **Replace mode**: `R` types over the text, each character in the place of one, and adds past the
+  end of the line. Backspace puts back what was there, `3R` types the text three times, and the
+  whole of it is one undo step that `.` repeats.
+
+Vim commands lethyn doesn't have (`K`, `H`, `Q`, `(`...) do nothing and say so in the status bar.
+The cursor is a block in normal mode, a bar in insert mode and an underline in replace mode, and
+the status bar shows the mode. Hold `esc` for the full list.
 
 With vim on, every ctrl key is vim's (`ctrl+o`, `ctrl+r`, `ctrl+d`, `ctrl+e`, `ctrl+w`...), so the
 app's own shortcuts move to cmd, like a Mac app: `cmd+p` open, `cmd+g` graph, `cmd+e` files,

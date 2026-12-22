@@ -981,3 +981,76 @@ fn vim_undo_takes_back_a_whole_insert_and_the_change_that_began_it() {
     k.type_text("u");
     k.wait_for("the undo", 3.0, |k| k.text().contains("See [[Other]]."));
 }
+
+/// A vim session on `text` (the cursor starts on the line below the title), saved with `:w`.
+fn vim_on(c: &Ctx, text: &str) -> (FakeKitty, PathBuf) {
+    with_settings(c, "editor:\n  vim: true\n");
+    let home = with_home(c, text);
+    let mut k = c.run();
+    k.wait_text("NORMAL", 5.0);
+    (k, home)
+}
+
+fn vim_save(k: &mut FakeKitty, home: &Path, want: &str) {
+    k.type_text(":w");
+    k.key(&["enter"]);
+    k.wait_for("the save", 3.0, |_| read(home) == want);
+}
+
+#[test]
+fn vim_star_searches_for_the_word_under_the_cursor_and_n_goes_on() {
+    let c = ctx();
+    let (mut k, home) = vim_on(&c, "# Home\n\nfoo bar\nbaz foo foobar\nfoo\n");
+    k.type_text("0*x"); // the next whole foo, not foobar
+    k.type_text("nx");
+    vim_save(&mut k, &home, "# Home\n\nfoo bar\nbaz oo foobar\noo\n");
+    k.type_text("#x"); // back to the one before
+    vim_save(&mut k, &home, "# Home\n\nfoo bar\nbaz o foobar\noo\n");
+}
+
+#[test]
+fn vim_marks_jump_back_to_their_line_or_place() {
+    let c = ctx();
+    let (mut k, home) = vim_on(&c, "# Home\n\none two\nthree\n");
+    k.type_text("0wmaG`ax");
+    vim_save(&mut k, &home, "# Home\n\none wo\nthree\n");
+    k.type_text("ggOnew"); // a line above: the mark moves down with its line
+    k.key(&["esc"]);
+    k.wait_text("NORMAL", 3.0);
+    k.type_text("G'ax");
+    vim_save(&mut k, &home, "new\n# Home\n\nne wo\nthree\n");
+}
+
+#[test]
+fn vim_macros_record_typed_text_and_play_it_again() {
+    let c = ctx();
+    let (mut k, home) = vim_on(&c, "# Home\n\none\ntwo\nthree\n");
+    k.type_text("0qa");
+    k.wait_text("recording @a", 3.0);
+    k.type_text("A!");
+    k.key(&["esc"]);
+    k.type_text("jq");
+    k.wait_for("the recording to end", 3.0, |k| k.status().contains("NORMAL") && !k.text().contains("recording"));
+    k.type_text("2@a");
+    vim_save(&mut k, &home, "# Home\n\none!\ntwo!\nthree!\n");
+    k.type_text("u"); // the macro undoes as one step
+    vim_save(&mut k, &home, "# Home\n\none!\ntwo\nthree\n");
+}
+
+#[test]
+fn vim_replace_mode_types_over_the_text_and_backspace_puts_it_back() {
+    let c = ctx();
+    let (mut k, home) = vim_on(&c, "# Home\n\nabcdef\n");
+    k.type_text("0RXY");
+    k.wait_text("XYcdef", 3.0);
+    assert!(k.status().contains("REPLACE"), "{}", k.status());
+    assert!(String::from_utf8_lossy(&k.raw()).contains("\x1b[3 q")); // an underline cursor
+    k.key(&["backspace"]);
+    k.wait_text("Xbcdef", 3.0);
+    k.type_text("Z");
+    k.key(&["esc"]);
+    k.wait_text("NORMAL", 3.0);
+    vim_save(&mut k, &home, "# Home\n\nXZcdef\n");
+    k.type_text("u"); // the whole session undoes as one step
+    vim_save(&mut k, &home, "# Home\n\nabcdef\n");
+}

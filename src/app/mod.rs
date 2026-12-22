@@ -7,7 +7,7 @@
 //! This file holds the state, the notes and the timers; input.rs the keys and mouse,
 //! notes_ops.rs creating, renaming and trashing notes and folders.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -149,6 +149,8 @@ pub struct App {
     esc_run: u32,
     /// vim's ctrl+w was pressed outside the editor; the next key picks a pane
     pane_prefix: bool,
+    /// keys a vim macro (`@a`) has yet to play, as if typed
+    macro_keys: VecDeque<String>,
     /// draws the cheatsheet (fonts and glyphs cached between showings)
     sheet_renderer: crate::render::Renderer,
 }
@@ -204,6 +206,7 @@ impl App {
             last_esc: -1.0,
             esc_run: 0,
             pane_prefix: false,
+            macro_keys: VecDeque::new(),
             sheet_renderer,
         };
         app.resync(None);
@@ -1066,6 +1069,33 @@ mod tests {
         for k in [":", "q", "enter"] {
             assert_eq!(ev(&mut app, k), k != "enter");
         }
+    }
+
+    #[test]
+    fn vim_macros_play_keys_the_way_typed_ones_go_and_marks_stay_with_their_note() {
+        let d = tempfile::tempdir().unwrap();
+        for (name, text) in [("Home", "one\ntwo\nthree"), ("Other", "a\nb\nc")] {
+            std::fs::write(d.path().join(format!("{name}.md")), text).unwrap();
+        }
+        let cfg = Config { vim: true, ..Config::default() };
+        let mut app = App::new(Vault::new(d.path()), Some("Home"), None, cfg);
+        app.layout(140, 40);
+        let keys = |app: &mut App, ks: &str| ks.split(' ').for_each(|k| _ = app.on_key(&Event::Key(k.into())));
+        // typing in insert mode (Enter continues the line's indent) is in the macro too
+        keys(&mut app, "g g q a A ! enter - esc j q @ a");
+        assert_eq!(app.pane.doc.text(), "one!\n-\ntwo!\n-\nthree");
+        keys(&mut app, "u"); // the macro undoes as one step
+        assert_eq!(app.pane.doc.text(), "one!\n-\ntwo\nthree");
+        // a macro that plays itself and never fails stops after MACRO_MAX keys
+        keys(&mut app, "q b l @ b q @ b");
+        assert!(app.pane.message.starts_with("Macro stopped"), "{}", app.pane.message);
+        // a jump to another note keeps each note's marks
+        keys(&mut app, "G m a : e space O t h e r enter j m a");
+        assert_eq!(app.pane.note.as_deref(), Some("Other"));
+        keys(&mut app, "ctrl+o ' a");
+        assert_eq!((app.pane.note.as_deref(), app.pane.doc.cur.0), (Some("Home"), 3));
+        keys(&mut app, "ctrl+i g g ' a");
+        assert_eq!((app.pane.note.as_deref(), app.pane.doc.cur.0), (Some("Other"), 1));
     }
 
     #[test]
