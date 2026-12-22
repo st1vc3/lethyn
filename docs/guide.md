@@ -86,10 +86,14 @@ path ("Archive/Old idea") to move a note or folder. `d` moves a note or folder i
 ## Vim mode
 
 `editor: vim: true` in the settings turns the editor modal: normal, insert, visual and visual-line
-modes, counts, operators with motions and text objects (`dw`, `ciw`, `y$`, `3dd`), `p` `P` `u`
-`ctrl+r`, `/` `?` `n` `N` search, `gf` to follow a link, `ctrl+o` `ctrl+i` back and forward,
-`ctrl+w h j k l` between panes, and `:w` `:q` `:e name` `:rename name` `:view [raw|live|split]`. Yanks go to the system
-clipboard too. The cursor is a block in normal mode and a bar in insert mode, and the status bar
+modes, counts, operators with motions and text objects (`dw`, `ciw`, `da"`, `y$`, `3dd`, `gUiw`,
+`d/word`), `p` `P` `u` `ctrl+r`, `.` to repeat the last change, `%` to the matching bracket,
+registers (`"ayy` `"ap`, `"Ayy` appends, `"0` the last yank, `"_` discards), `/` `?` `n` `N`
+search, `gf` to follow a link, `ctrl+o` `ctrl+i` back and forward, `ctrl+w h j k l` between panes,
+and `:w` `:q` `ZZ` `:e name` `:rename name` `:view [raw|live|split]`. In visual mode `p` replaces
+the selection, `r` every selected character, and `u` `U` `~` change case. Yanks go to the system
+clipboard too. Vim commands lethyn doesn't have (macros, marks, `R`...) do nothing and say so in
+the status bar. The cursor is a block in normal mode and a bar in insert mode, and the status bar
 shows the mode. Hold `esc` for the full list.
 
 With vim on, every ctrl key is vim's (`ctrl+o`, `ctrl+r`, `ctrl+d`, `ctrl+e`, `ctrl+w`...), so the
