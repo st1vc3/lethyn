@@ -1,5 +1,5 @@
-//! Python's `random.Random` (Mersenne Twister and the same sampling algorithms), so the demo
-//! vault and the graph's spawn angles come out exactly as they did in the Python version.
+//! Python's `random.Random` (Mersenne Twister and the same sampling algorithms): the demo vault
+//! and the graph's spawn angles were first made with it, and stay exactly as they were.
 
 const N: usize = 624;
 const M: usize = 397;

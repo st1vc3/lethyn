@@ -276,7 +276,7 @@ impl App {
             return;
         }
         let share = if split { self.side_split } else { self.split };
-        let g = (cols as f64 * share).round_ties_even() as i32; // Python's round()
+        let g = (cols as f64 * share).round_ties_even() as i32; // half to even
         let g = g.min(cols - 1 - MIN_EDITOR_COLS).max(MIN_GRAPH_COLS);
         self.graph_cols = g.min(cols - 2).max(1);
         (self.left_x, self.left_on, self.drawer) = (0, true, false);

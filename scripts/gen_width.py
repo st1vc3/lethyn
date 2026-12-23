@@ -1,15 +1,14 @@
 """Generate the character width table of lethyn from a pinned version of the Unicode data.
 
-The Rust and Python versions must lay text out the same, cell for cell, so neither asks its own
-Unicode library (they ship different Unicode versions and rules): both read this table. The same
-script lives in both checkouts; run it from the root of either, with any Python 3:
+lethyn lays text out from this table rather than from a Unicode library, so every build agrees
+cell for cell whatever Unicode version its dependencies ship. Run it from the root of the checkout,
+with any Python 3:
 
     python3 scripts/gen_width.py [UCD_DIR]
 
 It downloads the Unicode data files (or reads them from UCD_DIR, a copy of the version's ucd/
-folder) and writes src/width_table.rs (Rust checkout) or
-lethyn/_width_table.py (Python checkout). Both versions test a fingerprint of the whole map, so a
-change shows up as a failing test in each until both are regenerated and the expected value updated.
+folder) and writes src/width_table.rs. A test checks a fingerprint of the whole map, so a change
+shows up as a failing test until the expected value is updated.
 
 Every code point gets a kind: its cells (bits 0-1) and how it is drawn (bits 2-3):
 - 0 cells: combining marks (Mn, Me), Hangul vowels and finals (they join the syllable before),
@@ -99,26 +98,11 @@ def rust(rs: list[tuple[int, int]]) -> str:
     )
 
 
-def python(rs: list[tuple[int, int]]) -> str:
-    rows = [", ".join(f"(0x{o:X}, {k})" for o, k in rs[i : i + 8]) for i in range(0, len(rs), 8)]
-    body = "".join(f"    {r},\n" for r in rows)
-    return (
-        f"# {HEADER}\n"
-        "# fmt: off\n"
-        "# (first code point, kind) of each run of code points of one kind, up to U+10FFFF. A kind is\n"
-        "# the cells (bits 0-1) and how it is drawn (bits 2-3: 0 as is, 1 as U+FFFD, 2 as a space).\n"
-        f"RANGES = (\n{body})\n"
-    )
-
-
 def main() -> None:
     rs = ranges(kinds())
-    if Path("Cargo.toml").exists():
-        out, text = Path("src/width_table.rs"), rust(rs)
-    elif Path("lethyn").is_dir():
-        out, text = Path("lethyn/_width_table.py"), python(rs)
-    else:
-        sys.exit("run this from the root of a lethyn checkout")
+    if not Path("Cargo.toml").exists():
+        sys.exit("run this from the root of the lethyn checkout")
+    out, text = Path("src/width_table.rs"), rust(rs)
     out.write_text(text)
     print(f"{out}: {len(rs)} ranges")
 

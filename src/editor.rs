@@ -1464,10 +1464,10 @@ mod tests {
         }
     }
 
-    /// FNV-1a of the cells and drawn form of every character: the Python version checks the same
-    /// value, so the two lay text out alike. Regenerate both tables with scripts/gen_width.py.
+    /// FNV-1a of the cells and drawn form of every character, pinned so that the layout of text
+    /// only changes on purpose: after regenerating the table with scripts/gen_width.py, update it.
     #[test]
-    fn width_map_matches_the_python_version() {
+    fn width_map_is_pinned() {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         for ch in (0..0x110000).filter_map(char::from_u32) {
             let drawn = match glyph(ch) {

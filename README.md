@@ -12,11 +12,12 @@ files, an Obsidian vault included.
 brew install st1vc3/tap/lethyn
 ```
 
-Or from source, with Rust 1.88 or newer:
+Or take the binary for macOS or Linux (arm64 or x86-64) from the
+[latest release](https://github.com/st1vc3/lethyn/releases/latest), or build it with Rust 1.88 or
+newer:
 
 ```sh
-git clone -b rust https://github.com/st1vc3/lethyn && cd lethyn
-cargo install --path .
+cargo install --locked --git https://github.com/st1vc3/lethyn
 ```
 
 One binary, nothing else to install.
@@ -45,7 +46,7 @@ vim. Type `[[` to link to another note. These keys get you around:
 | `cmd+g` / `cmd+e` | the graph / the file browser (`esc` back) | `ctrl+g` / `ctrl+e` |
 | `ctrl+q` | quit (notes save as you type) | `ctrl+q` |
 
-**Vim mode is on by default now.** For the plain editor (as before), put this in
+**Vim mode is on by default.** For a plain editor instead, put this in
 `~/.config/lethyn/lethyn.yml`:
 
 ```yaml

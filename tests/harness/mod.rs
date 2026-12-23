@@ -523,7 +523,7 @@ impl FakeKitty {
     }
 
     // --- reading -------------------------------------------------------------------------
-    /// The screen as text, one string per row (wide characters take one char, like pyte).
+    /// The screen as text, one string per row (a wide character takes one char).
     pub fn lines(&self) -> Vec<String> {
         let s = self.state.lock().unwrap();
         let screen = s.parser.screen();

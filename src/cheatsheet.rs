@@ -710,7 +710,7 @@ mod tests {
         }
     }
 
-    /// The layout as a line of text, to compare with the Python version's.
+    /// The layout as a line of text, as tests/cheatsheet_layouts.txt records it.
     fn summary(l: Option<Layout>) -> String {
         let Some(l) = l else { return "nothing".into() };
         let rows: Vec<String> = l.secs.iter().map(|s| s.rows.len().to_string()).collect();
@@ -730,10 +730,11 @@ mod tests {
         )
     }
 
-    /// The table was shared with the old Python version, so both laid the sheet out alike. After a
-    /// change to the layout, LETHYN_WRITE_LAYOUTS=1 rewrites it.
+    /// Every case's layout, measured with a fixed-width stand-in for the font, as
+    /// tests/cheatsheet_layouts.txt records it. After a deliberate change to the layout,
+    /// LETHYN_WRITE_LAYOUTS=1 rewrites the file: read its diff before committing it.
     #[test]
-    fn the_sheet_is_laid_out_as_in_the_python_version() {
+    fn the_sheet_is_laid_out_as_recorded() {
         let expected = include_str!("../tests/cheatsheet_layouts.txt");
         let mut got = String::new();
         for (w, h, dpr, vim) in LAYOUT_CASES {
@@ -852,10 +853,10 @@ mod tests {
     }
 
     #[test]
-    fn the_sheet_is_measured_as_in_the_python_version() {
-        // The exact layout depends on the system font (the two versions were compared on many
-        // sizes with the same font); what makes them agree must hold with any font: text sizes
-        // on the half pixel, no kerning, and a space between fallback glyphs in the main font.
+    fn the_sheet_is_measured_the_same_way_with_any_font() {
+        // The exact layout depends on the system font; what keeps it steady must hold with any
+        // font: text sizes on the half pixel, no kerning, and a space between fallback glyphs in
+        // the main font.
         let mut r = Renderer::new(Arc::new(Theme::default()));
         let l = fit(&mut r, &sections(false), 600.0, 360.0, 1.0).unwrap(); // 60 x 18 cells of 10 x 20 pixels
         assert_eq!(((l.px * 2.0).fract(), &l.columns), (0.0, &vec![vec![0, 1], vec![2, 3]]));

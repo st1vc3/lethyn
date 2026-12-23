@@ -445,9 +445,8 @@ impl Renderer {
     }
 
     /// The width of `text` from its characters' own advances, without kerning and with each space
-    /// in the first font that has one: what the Python version measures, so that both lay out the
-    /// cheatsheet alike (either moves a width by a fraction of a pixel, enough to wrap a
-    /// description in one and not the other).
+    /// in the first font that has one: the cheatsheet lays out with this, so its layout stays the
+    /// same (either would move a width by a fraction of a pixel, enough to wrap a description).
     pub fn plain_width(&mut self, text: &str, px: f64) -> f64 {
         if self.plain_widths.len() > 20000 {
             self.plain_widths.clear();

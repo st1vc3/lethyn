@@ -5,9 +5,7 @@
 # Tooling
 .claude/settings.local.json
 
-# Left behind by the Python version (the python branch) when switching branches
+# The Python scripts (scripts/, bench/), and what the python branch leaves when switching to it
 __pycache__/
 *.py[oc]
 .venv
-.pytest_cache/
-.ruff_cache/
