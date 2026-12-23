@@ -9,7 +9,7 @@ files, an Obsidian vault included.
 ## Install
 
 ```sh
-brew install st1vc3/tap/lethyn                 # once the tap is published
+brew install st1vc3/tap/lethyn
 ```
 
 Or from source, with Rust 1.88 or newer:
@@ -19,9 +19,7 @@ git clone -b rust https://github.com/st1vc3/lethyn && cd lethyn
 cargo install --path .
 ```
 
-One binary, nothing else to install. The same app written in Python is on the
-[`python` branch](https://github.com/st1vc3/lethyn/tree/python) (`lethyn-python`); both install a
-`lethyn` command, so pick one.
+One binary, nothing else to install.
 
 It needs a terminal that can show images: **kitty, Ghostty or WezTerm** (not inside tmux or screen).
 
@@ -84,7 +82,7 @@ The graph growing again, like Obsidian's time-lapse (`a` in the graph; `F6` reco
 
 - [Guide](docs/guide.md): every key, the views, finding text, the graph, vim mode, settings
 - [Development](docs/development.md): how it works, tests, releases
-- [Benchmark](benchmark.md): the Rust and Python versions side by side
+- [Benchmark](benchmark.md): the Rust version against the old Python version
 - [Navigation review](navigation.md): how getting around was designed and tested
 
 ## License

@@ -1,14 +1,12 @@
 class Lethyn < Formula
   desc "Markdown vault editor for the terminal with a live, animated link graph"
   homepage "https://github.com/st1vc3/lethyn"
-  url "https://github.com/st1vc3/lethyn/releases/download/v0.2.0/lethyn-0.2.0.tar.gz"
-  # Filled in when the release is cut: `shasum -a 256 dist/lethyn-0.2.0.tar.gz` (see README.md).
+  url "https://github.com/st1vc3/lethyn/releases/download/v0.2.1/lethyn-0.2.1.tar.gz"
+  # Filled in when the release is cut: `shasum -a 256 dist/lethyn-0.2.1.tar.gz` (see README.md).
   sha256 "5c09b1f90cdd7536b42038ab292700b382441792139fd1e5b05198962ef0e50f"
   license "MIT"
 
   depends_on "rust" => :build
-
-  conflicts_with "lethyn-python", because: "both install a `lethyn` binary (lethyn-python is the Python version)"
 
   def install
     system "cargo", "install", "--locked", *std_cargo_args

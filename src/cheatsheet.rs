@@ -730,8 +730,8 @@ mod tests {
         )
     }
 
-    /// The Python version's tests check their layouts against the same table. After a change to
-    /// the layout, LETHYN_WRITE_LAYOUTS=1 rewrites it: copy it to the Python version's tests.
+    /// The table was shared with the old Python version, so both laid the sheet out alike. After a
+    /// change to the layout, LETHYN_WRITE_LAYOUTS=1 rewrites it.
     #[test]
     fn the_sheet_is_laid_out_as_in_the_python_version() {
         let expected = include_str!("../tests/cheatsheet_layouts.txt");

@@ -1,8 +1,9 @@
 # Benchmark: Rust vs Python
 
-lethyn exists twice: the Rust version (`rust` branch, `lethyn` in the Homebrew tap) and the
-Python version (`python` branch, `lethyn-python`). They have the same features, keys, settings and
-command line, and the same 28 end-to-end scenarios pass on both. This compares what they cost.
+lethyn was first written twice: the Rust version (`rust` branch, `lethyn` in the Homebrew tap) and a
+Python version (`python` branch). At the time of this comparison they had the same features, keys,
+settings and command line, and the same 28 end-to-end scenarios passed on both. Since v0.2.1 only the
+Rust version is developed; the Python version stays on its branch as it was at python-v0.2.0.
 
 Measured on 2026-12-21 with [`bench/compare.py`](bench/compare.py).
 
