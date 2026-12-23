@@ -14,12 +14,21 @@ git tag v0.2.1 && git push origin v0.2.1
 
 `.github/workflows/release.yml` checks that the tag matches `Cargo.toml`, tests, and publishes
 the GitHub release with `lethyn-0.2.1.tar.gz` (made by `git archive`), prebuilt binaries, and a
-`.sha256` file for each. Once it is out, point the formula at it and publish it to the tap:
+`.sha256` file for each. Then it publishes the formula for the release to the tap
+(`update-formula.sh` fills in the version and the four binaries' sums, `publish-tap.sh` pushes
+it with the tap's deploy key, the `TAP_DEPLOY_KEY` secret). `brew upgrade` picks it up from there.
+
+`lethyn.rb` here keeps the sums of the release it was last updated for; the tap's copy is the
+one users install. To bring this one up to date as well, or to publish by hand without the key:
 
 ```sh
 packaging/homebrew/update-formula.sh 0.2.1      # the version and the four binaries' sums
 cp packaging/homebrew/lethyn.rb ../homebrew-tap/Formula/lethyn.rb   # then commit and push the tap
 ```
+
+The deploy key can push to `st1vc3/homebrew-tap` and nothing else. To replace it, make a new one
+(`ssh-keygen -t ed25519 -N "" -f key`), add `key.pub` to the tap as a deploy key with write
+access, and `gh secret set TAP_DEPLOY_KEY -R st1vc3/lethyn < key`.
 
 The source tarball is attached rather than taken from GitHub's automatic source archives so its
 checksum never changes; it is there for building from source and for other packagers.
