@@ -522,7 +522,8 @@ impl App {
             Err(e) => strerror(&e),
         };
         let dir = crate::config::xdg_dir("XDG_STATE_HOME", ".local/state").join("unsaved");
-        let file = format!("{} {}.md", note.replace('/', " - "), chrono::Local::now().format("%Y-%m-%d %H%M%S"));
+        let file =
+            format!("{} {}.md", note.replace('/', " - "), jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H%M%S"));
         let path = dir.join(file);
         let mut text = text;
         if !text.ends_with('\n') {

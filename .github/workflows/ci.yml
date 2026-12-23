@@ -47,3 +47,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --all-targets --locked
+
+  deny:
+    name: Dependencies (cargo-deny)
+    # Security advisories, yanked crates, licenses and sources (deny.toml).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: EmbarkStudios/cargo-deny-action@v2

@@ -18,7 +18,7 @@ pub fn export_dir(preferred: Option<&Path>) -> PathBuf {
 /// A fresh `graph-YYYYMMDD-HHMMSS<suffix>` path in `folder` that doesn't exist yet.
 pub fn stamp_path(folder: &Path, suffix: &str) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(folder)?;
-    let base = chrono::Local::now().format("graph-%Y%m%d-%H%M%S").to_string();
+    let base = jiff::ZonedDateTime::now().strftime("graph-%Y%m%d-%H%M%S").to_string();
     let mut path = folder.join(format!("{base}{suffix}"));
     let mut n = 1;
     while path.exists() {
@@ -322,6 +322,8 @@ mod tests {
     fn stamp_path_never_overwrites() {
         let d = tempfile::tempdir().unwrap();
         let a = stamp_path(d.path(), ".png").unwrap();
+        let named = regex::Regex::new(r"^graph-\d{8}-\d{6}\.png$").unwrap();
+        assert!(named.is_match(&a.file_name().unwrap().to_string_lossy()), "{a:?}");
         std::fs::write(&a, b"").unwrap();
         assert_ne!(stamp_path(d.path(), ".png").unwrap(), a);
     }

@@ -13,13 +13,13 @@ readme = "README.md"
 
 [dependencies]
 base64 = "0.23.1"
-chrono = "0.4.46"
 clap = { version = "4.6.10", features = ["derive"] }
 fancy-regex = "0.21.0"
 flate2 = "1.1.11"
 fontdb = "0.24.0"
 gif = "0.14.2"
 indexmap = "2.15.0"
+jiff = "1.1.1"
 percent-encoding = "2.3.2"
 png = "0.18.1"
 regex = "1.13.2"

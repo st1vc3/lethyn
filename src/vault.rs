@@ -580,7 +580,7 @@ impl Vault {
     /// the copy's id. Used when the file changed under an edit that is about to replace it.
     pub fn keep_conflict(&mut self, note_id: &str) -> std::io::Result<String> {
         let theirs = std::fs::read(self.path(note_id))?;
-        let time = chrono::Local::now().format("%Y-%m-%d %H%M%S");
+        let time = jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H%M%S");
         for n in 1.. {
             let suffix = if n == 1 { String::new() } else { format!(" {n}") };
             let copy = format!("{note_id} (conflict {time}{suffix})");
@@ -1297,7 +1297,9 @@ mod tests {
         v.save("Home", "mine").unwrap();
         assert_eq!(read(d.path(), "Home.md"), "mine");
         let copy = v.conflicts.pop().unwrap();
-        assert!(copy.starts_with("Home (conflict "), "{copy}");
+        // Named after the local time, to the second.
+        let named = regex::Regex::new(r"^Home \(conflict \d{4}-\d{2}-\d{2} \d{6}\)$").unwrap();
+        assert!(named.is_match(&copy), "{copy}");
         assert_eq!(read(d.path(), &format!("{copy}.md")), "theirs");
         v.save("Home", "mine again").unwrap(); // nothing changed under it this time
         assert!(v.conflicts.is_empty());

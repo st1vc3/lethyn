@@ -1,0 +1,42 @@
+# cargo-deny: security advisories, licenses, duplicate crates and crate sources, checked in CI.
+# https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+# The platforms lethyn is released for; other platforms' crates never ship.
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-gnu",
+]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+    # Unmaintained, not vulnerable: its successor harfrust (part of HarfBuzz) needs lethyn's
+    # shaping, outlines and colour glyphs ported to read-fonts/skrifa first.
+    { id = "RUSTSEC-2026-0206", reason = "rustybuzz: unmaintained, port to harfrust pending" },
+]
+
+[licenses]
+version = 2
+# Permissive licenses, compatible with shipping under MIT.
+allow = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
