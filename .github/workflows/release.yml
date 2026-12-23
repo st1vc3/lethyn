@@ -3,6 +3,10 @@ name: Release
 # Push a tag like v0.2.1 (matching the version in Cargo.toml) to publish a GitHub release with
 # the prebuilt binaries the Homebrew formula installs, the source tarball, and their checksums.
 #
+# Run it by hand (Actions > Release > Run workflow, or `gh workflow run release.yml`) for a
+# rehearsal: the same tests, builds and formula for the version in Cargo.toml, and the tap push
+# as a dry run, but no release and no change to the tap. The files are kept as the run's artifacts.
+#
 # Optional secret:
 #   TAP_DEPLOY_KEY  the private half of a deploy key with write access to st1vc3/homebrew-tap
 #     (and nothing else): publish the formula for the release there. Without it the tap is left
@@ -10,27 +14,37 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 env:
   CARGO_TERM_COLOR: always
+  REHEARSAL: ${{ github.event_name == 'workflow_dispatch' }}
 
 jobs:
   source:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v5
-      - name: The tag matches Cargo.toml
+      - name: Version (a tag must match Cargo.toml)
+        id: version
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
-          test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, Cargo.toml $version"; exit 1; }
+          if [ "$REHEARSAL" != true ]; then
+            test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, Cargo.toml $version"; exit 1; }
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Source tarball
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          name="lethyn-${GITHUB_REF_NAME#v}"
+          name="lethyn-$VERSION"
           mkdir dist
-          git archive --format=tar.gz --prefix="$name/" -o "dist/$name.tar.gz" "$GITHUB_REF_NAME"
+          git archive --format=tar.gz --prefix="$name/" -o "dist/$name.tar.gz" "$GITHUB_SHA"
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
       - uses: actions/upload-artifact@v4
         with:
@@ -51,6 +65,8 @@ jobs:
           - { os: ubuntu-24.04-arm, name: linux-aarch64, test: aarch64-unknown-linux-gnu,
               targets: "aarch64-unknown-linux-gnu" }
     runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.source.outputs.version }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -67,42 +83,59 @@ jobs:
           targets="${{ matrix.targets }}"
           for target in ${targets//,/ }; do
             cargo build --locked --release --target "$target"
-            name="lethyn-${GITHUB_REF_NAME#v}-$target"
+            name="lethyn-$VERSION-$target"
             mkdir -p "dist/$name"
             cp "target/$target/release/lethyn" README.md LICENSE navigation.md "dist/$name/"
             tar -C dist -czf "dist/$name.tar.gz" "$name"
             (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
           done
           ls dist/*.tar.gz*
+      - name: The binary runs
+        shell: bash
+        run: |
+          out=$("target/${{ matrix.test }}/release/lethyn" --version)
+          test "$out" = "lethyn $VERSION" || { echo "--version says '$out'"; exit 1; }
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
           path: dist/*.tar.gz*
 
   publish:
-    needs: binary
+    needs: [source, binary]
     runs-on: ubuntu-latest
     # The secret goes only to the step that uses it; the job only knows whether it is set.
     env:
       HAS_TAP_KEY: ${{ secrets.TAP_DEPLOY_KEY != '' }}
+      VERSION: ${{ needs.source.outputs.version }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: All the release files are there
+        run: |
+          for f in "lethyn-$VERSION.tar.gz" \
+                   "lethyn-$VERSION-"{aarch64,x86_64}-apple-darwin.tar.gz \
+                   "lethyn-$VERSION-"{aarch64,x86_64}-unknown-linux-gnu.tar.gz; do
+            test -s "dist/$f" && test -s "dist/$f.sha256" || { echo "missing $f"; exit 1; }
+          done
+          ls -l dist
       - name: GitHub release
+        if: env.REHEARSAL != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" --generate-notes
+      - name: Formula
+        run: |
+          packaging/homebrew/update-formula.sh "$VERSION" dist
+          ruby -c packaging/homebrew/lethyn.rb
       - name: Update the Homebrew tap
         if: env.HAS_TAP_KEY == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          packaging/homebrew/update-formula.sh "$version" dist
-          packaging/homebrew/publish-tap.sh "$version"
+          DRY_RUN: ${{ env.REHEARSAL }}
+        run: packaging/homebrew/publish-tap.sh "$VERSION"

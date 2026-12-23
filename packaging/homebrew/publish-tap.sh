@@ -1,7 +1,7 @@
 #!/bin/sh
 # Publish lethyn.rb to st1vc3/homebrew-tap as Formula/lethyn.rb, over SSH with the tap's deploy key
 # (it can push to the tap and nothing else). Run update-formula.sh for the version first:
-#   TAP_DEPLOY_KEY="$(cat key)" packaging/homebrew/publish-tap.sh 0.2.1
+#   TAP_DEPLOY_KEY="$(cat key)" packaging/homebrew/publish-tap.sh 0.2.1   # DRY_RUN=true: push nothing
 # GitHub's SSH host keys come from its API over HTTPS (gh), so nothing is trusted on first use.
 set -eu
 
@@ -35,5 +35,12 @@ if ! git -C "$tap" config user.email >/dev/null; then
   git -C "$tap" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 fi
 git -C "$tap" commit -q -m "lethyn $version"
-git -C "$tap" push -q
-echo "published lethyn $version to st1vc3/homebrew-tap"
+git -C "$tap" show --stat --format='%s' HEAD
+# DRY_RUN=true (a release rehearsal): GitHub still checks that the key may push, nothing changes.
+if [ "${DRY_RUN:-}" = true ]; then
+  git -C "$tap" push --dry-run
+  echo "dry run: lethyn $version would be published to st1vc3/homebrew-tap"
+else
+  git -C "$tap" push -q
+  echo "published lethyn $version to st1vc3/homebrew-tap"
+fi
