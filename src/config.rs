@@ -99,6 +99,8 @@ pub struct Config {
     pub fps: f64,
     pub labels: bool,
     pub color_folders: bool,
+    /// the graph's dots, times their usual size
+    pub dot_size: f64,
     /// None: ~/Pictures
     pub export_dir: Option<PathBuf>,
     pub gif_fps: u32,
@@ -119,6 +121,7 @@ impl Default for Config {
             fps: 60.0,
             labels: true,
             color_folders: true,
+            dot_size: 1.0,
             export_dir: None,
             gif_fps: 30,
             gif_max_width: 960,
@@ -373,6 +376,10 @@ const SECTIONS: &[(&str, &[(&str, Setter)])] = &[
                 c.color_folders = boolean(v)?;
                 Ok(())
             }),
+            ("dot_size", |v, c| {
+                c.dot_size = number(v, 0.25, 4.0, false)?;
+                Ok(())
+            }),
             ("folder_colors", |v, c| {
                 c.theme.folder_colors = palette(v)?;
                 Ok(())
@@ -563,6 +570,7 @@ pub fn template() -> String {
         format!("#   fps: {}", c.fps),
         format!("#   labels: {}", c.labels),
         format!("#   color_folders: {}  # colour notes by top-level folder", c.color_folders),
+        format!("#   dot_size: {}  # how big the dots are: 2 twice as big, 0.5 half (0.25 to 4)", c.dot_size),
         "#   folder_colors:".into(),
     ]);
     out.extend(t.folder_colors.iter().map(|rgb| format!("#     - \"{}\"", hex_color(Some(*rgb)))));
@@ -604,7 +612,7 @@ mod tests {
 transparent: true
 colors: {accent: "#ff0000", link: "#0f0", status_bar: none, foreground: [1, 2, 3]}
 editor: {max_width: 120, autosave: 0.5, vim: false, view: live}
-graph: {fps: 30, labels: false, color_folders: false, folder_colors: ["#000000", [9, 9, 9]]}
+graph: {fps: 30, labels: false, color_folders: false, dot_size: 1.5, folder_colors: ["#000000", [9, 9, 9]]}
 export: {folder: ~/Desktop, gif_fps: 15, gif_max_width: 640, gif_max_seconds: 10}
 "##,
         ))
@@ -614,8 +622,8 @@ export: {folder: ~/Desktop, gif_fps: 15, gif_max_width: 640, gif_max_seconds: 10
         assert_eq!(t.status_bar, None);
         assert_eq!(t.folder_colors, vec![[0, 0, 0], [9, 9, 9]]);
         assert_eq!(
-            (cfg.max_width, cfg.autosave, cfg.fps, cfg.labels, cfg.color_folders),
-            (120, 0.5, 30.0, false, false)
+            (cfg.max_width, cfg.autosave, cfg.fps, cfg.labels, cfg.color_folders, cfg.dot_size),
+            (120, 0.5, 30.0, false, false, 1.5)
         );
         assert!(!cfg.vim && cfg.view == ViewMode::Live);
         assert_eq!(cfg.export_dir, Some(home().join("Desktop")));
@@ -628,7 +636,7 @@ export: {folder: ~/Desktop, gif_fps: 15, gif_max_width: 640, gif_max_seconds: 10
             r##"
 transparnt: true
 colors: {acent: "#fff", link: blue, background: none, accent: null}
-graph: {fps: 0, labels: "yes", folder_colors: ["#fff", nope]}
+graph: {fps: 0, labels: "yes", dot_size: 10, folder_colors: ["#fff", nope]}
 editor: {max_width: 40.5, wrap: 1, view: side}
 export: 3
 "##,
@@ -643,6 +651,7 @@ export: 3
             "colors.accent: no value; put hex colours in quotes, like \"#8a5cf5\"",
             "graph.fps: expected a number from 1 to 240, got 0",
             "graph.labels: expected true or false",
+            "graph.dot_size: expected a number from 0.25 to 4, got 10",
             "graph.folder_colors: item 2: expected a colour",
             "editor.max_width: expected a whole number",
             "editor.wrap: unknown setting (known: max_width, autosave, vim, view)",

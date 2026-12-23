@@ -168,7 +168,7 @@ impl App {
         let sheet_renderer = crate::render::Renderer::new(theme.clone());
         let now = clock::now();
         let mut graph = GraphView::new(1, 1, 1.0, theme.clone());
-        (graph.show_labels, graph.color_groups) = (cfg.labels, cfg.color_folders);
+        (graph.show_labels, graph.color_groups, graph.dot_size) = (cfg.labels, cfg.color_folders, cfg.dot_size);
         if vault.notes.is_empty() {
             let _ = vault.save("Welcome", "# Welcome\n\nStart writing. Type [[ to link to another note.\n");
         }
@@ -1689,6 +1689,7 @@ mod tests {
             autosave: 0.2,
             labels: false,
             color_folders: false,
+            dot_size: 2.0,
             export_dir: Some(out.clone()),
             gif_fps: 10,
             gif_max_width: 100,
@@ -1698,7 +1699,7 @@ mod tests {
         let mut app = App::new(Vault::new(d.path()), Some("a"), None, cfg);
         app.layout(200, 40);
         assert_eq!((app.pane.text_w(), &app.export_dir), (40, &out));
-        assert!(!app.graph.show_labels && !app.graph.color_groups);
+        assert!(!app.graph.show_labels && !app.graph.color_groups && app.graph.dot_size == 2.0);
         key(&mut app, "x");
         app.tick();
         assert!((app.save_due.unwrap() - app.now - 0.2).abs() < 1e-9);

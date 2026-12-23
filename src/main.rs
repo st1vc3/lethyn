@@ -420,6 +420,7 @@ fn snapshot(vault: Vault, args: &Args, cfg: &Config, out: &Path) -> Result<(), F
     view.sync(&nodes, &edges, None);
     view.show_labels = cfg.labels;
     view.color_groups = cfg.color_folders && !args.no_groups;
+    view.dot_size = cfg.dot_size;
     if ext.as_deref() == Some("gif") {
         // The layout unfolding from its initial spiral, as an animation.
         let mut rec = Recorder::new(0.0, 30, 960, 60.0);

@@ -168,6 +168,8 @@ pub struct GraphView {
     pub focused: bool,
     pub show_labels: bool,
     pub color_groups: bool,
+    /// the dots, times their usual size (the `graph.dot_size` setting)
+    pub dot_size: f64,
     pub fps: f64,
     /// something changed outside update(); the app should animate again
     pub wake: bool,
@@ -222,6 +224,7 @@ impl GraphView {
             focused: false,
             show_labels: true,
             color_groups: true,
+            dot_size: 1.0,
             fps: 0.0,
             wake: true,
             calm: false,
@@ -584,7 +587,7 @@ impl GraphView {
             .map(|i| {
                 let pop = ((self.now - self.born[i]) / NODE_POP).clamp(0.0, 1.0);
                 let grow = if pop < 1.0 { ease_out_back(pop) } else { 1.0 };
-                (self.radius_w[i] * self.scale()).max(1.6 * self.dpr) * grow * fade[i]
+                (self.radius_w[i] * self.scale()).max(1.6 * self.dpr) * self.dot_size * grow * fade[i]
             })
             .collect()
     }
@@ -1061,6 +1064,29 @@ mod tests {
 
     fn dist(a: Vec2, b: Vec2) -> f64 {
         (a[0] - b[0]).hypot(a[1] - b[1])
+    }
+
+    #[test]
+    fn dot_size_scales_the_dots_and_where_a_click_finds_them() {
+        let mut g = view();
+        g.sync(&nodes(&[("a", "a"), ("b", "b")]), &edges(&[("a", "b")]), None);
+        settle(&mut g, 2.0);
+        let usual = g.radii();
+        g.dot_size = 4.0;
+        for (u, big) in usual.iter().zip(g.radii()) {
+            assert!((big - 4.0 * u).abs() < 1e-9, "{big} vs {u}");
+        }
+        // A click just past where the usual dot (and its 4 px of slack) ends, on the side away
+        // from the other dot, finds the dot only when it is bigger.
+        let (a, b) = (g.index["a"], g.index["b"]);
+        let (pa, pb) = (g.to_screen(g.sim.pos[a]), g.to_screen(g.sim.pos[b]));
+        let len = (pa[0] - pb[0]).hypot(pa[1] - pb[1]);
+        let away = [(pa[0] - pb[0]) / len, (pa[1] - pb[1]) / len];
+        let off = usual[a] + 4.5;
+        let click = [pa[0] + away[0] * off, pa[1] + away[1] * off];
+        assert_eq!(g.node_at(click[0], click[1]), Some(a));
+        g.dot_size = 1.0;
+        assert_eq!(g.node_at(click[0], click[1]), None);
     }
 
     #[test]

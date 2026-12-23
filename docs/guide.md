@@ -227,6 +227,7 @@ editor:
 graph:
   labels: true
   color_folders: true
+  dot_size: 1              # how big the dots are: 2 twice as big, 0.5 half (0.25 to 4)
 export:
   folder: ~/Pictures
 ```
