@@ -334,15 +334,15 @@ fn main_loop(
         if stop {
             return Ok(());
         }
+        app.tick(); // (a notice it opens may close a narrow window's drawer)
         if (app.graph_cols, app.graph_rows, app.left_x, app.left_on) != last_split {
             if !app.left_on {
-                pending_clear = true; // side by side in a narrow window folded the graph away
+                pending_clear = true; // a narrow window folded the graph away
             }
             last_split = (app.graph_cols, app.graph_rows, app.left_x, app.left_on);
             relayout(app, &mut size)?;
             full = true;
         }
-        app.tick();
         moving = app.left_on && (moving || app.graph.wake || app.files.animating()); // folded away: idle
         if !app.pane.message.is_empty() && clock::now() - app.pane.message_t > 4.0 {
             app.pane.message.clear();

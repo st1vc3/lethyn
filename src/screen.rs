@@ -198,6 +198,16 @@ impl Surface {
         }
     }
 
+    /// The rows from `y` down, as a surface of their own where they are on the screen (what
+    /// shows of a pane that something is drawn over).
+    pub fn rows_from(mut self, y: i32) -> Surface {
+        let y = y.clamp(0, self.h);
+        let rows = self.rows.split_off(y as usize);
+        let tails = self.tails.into_iter().filter(|((r, _), _)| *r >= y as usize);
+        let tails = tails.map(|((r, c), t)| ((r - y as usize, c), t)).collect();
+        Surface { x0: self.x0, y0: self.y0 + y, w: self.w, h: self.h - y, rows, tails }
+    }
+
     pub fn encode_row(&self, y: usize) -> String {
         let mut out = String::new();
         let mut cur: Option<Style> = None;
@@ -289,6 +299,16 @@ mod tests {
 
     fn text(s: &Surface, y: usize) -> String {
         s.row_text(y)
+    }
+
+    #[test]
+    fn rows_from_keeps_the_rows_where_they_are() {
+        let mut s = Surface::new(3, 1, 4, 3, S);
+        s.put(0, 0, "top", S, None);
+        s.put(0, 2, "a👍🏽", S, None);
+        let low = s.rows_from(2);
+        assert_eq!((low.x0, low.y0, low.w, low.h), (3, 3, 4, 1));
+        assert_eq!(text(&low, 0), "a👍🏽 ");
     }
 
     #[test]

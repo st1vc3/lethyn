@@ -1502,7 +1502,9 @@ fn the_text_search_fits_a_narrow_window() {
 #[test]
 fn pane_titles_and_hints_shorten_by_whole_words_in_a_narrow_window() {
     let c = ctx();
-    let k = c.run_with(Options { cols: 40, rows: 14, ..Options::default() });
+    // the narrowest window with the files beside the editor: 16 columns
+    let mut k = c.run_with(Options { cols: 47, rows: 14, ..Options::default() });
+    k.wait_for("the first frame", 5.0, |k| k.text().contains(" Files ") && k.status().contains("hold Esc"));
     // "── Files 34 ──": the count alone, a space before the rule, no word cut
     let line = k.lines().into_iter().find(|l| l.contains(" Files ")).expect("the files header");
     let after = line.split(" Files ").nth(1).unwrap();
@@ -1514,4 +1516,127 @@ fn pane_titles_and_hints_shorten_by_whole_words_in_a_narrow_window() {
     drop(k);
     let k = c.run_with(Options { cols: 200, ..Options::default() });
     assert!(k.status().contains("ctrl+p opens notes · ctrl+t searches them ·"), "{}", k.status());
+}
+
+/// The screen as one string, row by row between bars, for a failure message.
+fn screen(k: &FakeKitty) -> String {
+    k.lines().iter().map(|l| format!("|{l}|\n")).collect()
+}
+
+#[test]
+fn a_narrow_window_opens_the_graph_and_files_as_a_drawer_over_the_editor() {
+    let c = ctx();
+    std::fs::write(c.vault.join("Other.md"), "# Other\n\nBack to [[Home]].\nan apple a day\n").unwrap();
+    let mut k = c.run_with(Options { cols: 28, rows: 12, ..Options::default() });
+    k.wait_for("the note", 5.0, |k| k.line(4).starts_with("   See [[Other]]."));
+    // too narrow for the files beside the editor: the editor has the window, and no graph shows
+    assert!(header(&k).starts_with("  ‹ ›  Home "), "{}", screen(&k));
+    assert!(!k.text().contains('│') && !k.text().contains("Files"), "{}", screen(&k));
+    assert!(!k.graph_shown());
+    // ctrl+e: the graph above the files, over all of it but the status bar
+    k.key(&["ctrl+e"]);
+    k.wait_for("the drawer", 5.0, |k| k.graph_shown() && k.text().contains("Files 3 notes"));
+    let (y, x) = row_with(&k, "── Files 3 notes ─");
+    assert_eq!((y, x), (6, 0), "{}", screen(&k));
+    assert!(k.line(6).ends_with("───"), "{}", screen(&k));
+    let img = k.image();
+    assert_eq!((img.keys["c"].as_str(), img.keys["r"].as_str()), ("28", "6"));
+    assert!(k.status().starts_with("  FILES  "), "{}", screen(&k));
+    assert!((0..6).all(|y| k.line(y).trim().is_empty()), "{}", screen(&k)); // the graph's place
+    // esc: the editor again, and the graph taken down
+    k.key(&["esc"]);
+    k.wait_for("the editor", 5.0, |k| header(k).contains("Home") && !k.graph_shown());
+    assert!(!k.text().contains("Files"), "{}", screen(&k));
+    // a question from the files shows over the editor, then the files are back
+    k.key(&["ctrl+e"]);
+    k.wait_text("Files 3 notes", 5.0);
+    k.key(&["r"]);
+    k.wait_for("the rename box", 5.0, |k| k.text().contains("Rename “Home”") && !k.graph_shown());
+    assert!(header(&k).contains("Home") && !k.text().contains("Files"), "{}", screen(&k));
+    assert_eq!(row_with(&k, "Rename “Home”"), (3, 4), "{}", screen(&k)); // a box with room around it
+    assert!(k.line(5).trim_end().ends_with("enter: ok"), "{}", screen(&k)); // its keys by whole clauses
+    k.key(&["esc"]);
+    k.wait_for("the drawer again", 5.0, |k| k.graph_shown() && k.text().contains("Files 3 notes"));
+    // a click on a note opens it, and the drawer closes
+    let (y, x) = row_with(&k, "Other");
+    k.mouse(x as f64 + 1.0, y as f64, "click");
+    k.wait_for("Other open", 5.0, |k| header(k).contains("Other") && !k.graph_shown());
+    // ctrl+t: its box has the width it needs
+    k.key(&["ctrl+t"]);
+    k.type_text("apple");
+    k.wait_text("an apple a day", 5.0);
+    assert!(k.text().contains("› apple") && k.text().contains("1 line"), "{}", screen(&k));
+}
+
+#[test]
+fn resizing_across_the_narrow_width_moves_the_graph_and_files() {
+    let c = ctx();
+    let mut k = c.run_with(Options { cols: 120, rows: 30, ..Options::default() });
+    k.key(&["ctrl+e"]);
+    k.wait_for("the files", 5.0, |k| k.status().contains("FILES"));
+    let wide = divider_col(&k);
+    // narrower than 16 + 1 + 30 columns: a drawer the window's width, while the files have focus
+    k.resize(46, 14);
+    k.wait_for("the drawer", 5.0, |k| k.lines().iter().any(|l| l.starts_with("── Files 3 notes") && l.ends_with('─')));
+    assert!(!k.text().contains('│'), "{}", screen(&k));
+    k.wait_for("the graph the window's width", 5.0, |k| k.graph_shown() && k.image().keys["c"] == "46");
+    k.key(&["esc"]);
+    k.wait_for("the editor", 5.0, |k| header(k).starts_with("  ‹ ›  Home") && !k.graph_shown());
+    // one column more: side by side again, the narrowest it goes
+    k.resize(47, 14);
+    k.wait_for("the files beside the editor", 5.0, |k| k.graph_shown() && k.line(2).contains('│'));
+    assert_eq!(divider_col(&k), 16, "{}", screen(&k));
+    k.resize(120, 30);
+    k.wait_for("wide again", 5.0, |k| k.line(2).chars().position(|c| c == '│') == Some(wide));
+    assert!(k.graph_shown());
+}
+
+#[test]
+fn vim_keys_open_and_close_the_drawer_in_a_narrow_window() {
+    let c = ctx();
+    std::fs::write(c.config.join("lethyn/lethyn.yml"), "editor: {vim: true}\n").unwrap();
+    let mut k = c.run_with(Options { cols: 28, rows: 12, ..Options::default() });
+    k.wait_text("NORMAL", 5.0);
+    k.key(&["ctrl+w", "h"]);
+    k.wait_for("the files", 5.0, |k| k.graph_shown() && k.status().contains("FILES"));
+    k.key(&["ctrl+w", "l"]);
+    k.wait_for("the editor", 5.0, |k| !k.graph_shown() && k.status().contains("NORMAL"));
+    k.key(&["super+g"]);
+    k.wait_for("the graph", 5.0, |k| k.graph_shown() && k.status().contains("GRAPH"));
+    k.key(&["esc"]);
+    k.wait_for("the editor", 5.0, |k| !k.graph_shown() && header(k).contains("Home"));
+    // vim's search line keeps its badge and what is typed; the count goes shorter
+    k.type_text("/ee");
+    k.wait_for("the search", 5.0, |k| k.status().contains("/ee"));
+    let status = k.status();
+    assert!(status.starts_with("  NORMAL  /ee ") && status.trim_end().ends_with("1 of 1"), "{status}");
+}
+
+#[test]
+fn boxes_and_bars_read_in_a_tiny_window() {
+    let c = ctx();
+    let mut k = c.run_with(Options { cols: 20, rows: 10, ..Options::default() });
+    // the find bar: its badge and the query first, the count as it fits
+    k.key(&["ctrl+f"]);
+    k.type_text("ee");
+    k.wait_for("the count", 5.0, |k| k.status().contains("1 of 1"));
+    assert_eq!(k.status(), "  FIND  ee   1 of 1 ");
+    k.key(&["esc"]);
+    // the switcher takes the window's width
+    k.key(&["ctrl+p"]);
+    k.type_text("ot");
+    k.wait_text("Other", 5.0);
+    let (y, x) = row_with(&k, "› ot");
+    assert_eq!((y, x), (3, 2), "{}", screen(&k));
+    assert!(k.lines()[4].starts_with("   Other"), "{}", screen(&k));
+    k.key(&["esc"]);
+    // a question shortens its keys by whole clauses
+    k.key(&["f2"]);
+    k.wait_text("Rename “Home”", 5.0);
+    assert!(k.text().contains("  enter: ok  ") && !k.text().contains("esc: c"), "{}", screen(&k));
+    k.key(&["esc"]);
+    // the views: the ones that do not fit go without their descriptions
+    k.key(&["f3"]);
+    k.wait_text("Side by side", 5.0);
+    assert!(!k.text().contains("raw |") && !k.text().contains("1 2 3"), "{}", screen(&k));
 }

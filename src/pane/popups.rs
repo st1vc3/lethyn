@@ -14,6 +14,9 @@ use crate::vault::Vault;
 use super::EditorPane;
 use super::draw::{fit_end, fit_input, fit_message};
 
+/// A box over the text is this wide at least, in a pane that has the room.
+const BOX_MIN_W: i32 = 24;
+
 /// The last word and the spaces after it, for alt+backspace in a one-line input.
 pub(super) static LAST_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\S*\s*$").unwrap());
 
@@ -389,25 +392,37 @@ impl EditorPane {
     pub(super) fn draw_picker(&mut self, s: &mut Surface) {
         let Some(sel) = self.picker else { return };
         let t = self.theme.clone();
-        let w = (self.w - 4).min(44);
+        let w = self.box_w(44);
         let (x, y) = ((self.w - w).div_euclid(2), 2);
         let right = Some(x + w - 2);
         self.draw_box(s, x, y, w, ViewMode::ALL.len() as i32 + 3);
-        s.put(x + 2, y + 1, "View", Style::new(t.accent, t.panel).bold(true), right);
+        let end = s.put(x + 2, y + 1, "View", Style::new(t.accent, t.panel).bold(true), right);
         let hint = "1 2 3 · enter";
-        s.put(x + w - 2 - text_width(hint) as i32, y + 1, hint, Style::new(t.faint, t.panel), right);
+        let hx = x + w - 2 - text_width(hint) as i32;
+        if hx >= end + 2 {
+            s.put(hx, y + 1, hint, Style::new(t.faint, t.panel), right);
+        }
         for (i, &m) in ViewMode::ALL.iter().enumerate() {
             let yy = y + 2 + i as i32;
             let st = Style::new(t.foreground, if i == sel { t.panel_highlight } else { t.panel });
             s.fill(x + 1, yy, w - 2, st, ' ');
             s.put(x + 2, yy, &(i + 1).to_string(), st.fg(t.muted), right);
             let end = s.put(x + 4, yy, m.title(), st, right);
-            s.put((x + 18).max(end + 1), yy, m.about(), st.fg(t.muted), Some(x + w - 4));
+            let ax = (x + 18).max(end + 1);
+            if ax + text_width(m.about()) as i32 <= x + w - 4 {
+                s.put(ax, yy, m.about(), st.fg(t.muted), None); // whole, or not in a narrow box
+            }
             if m == self.view {
                 s.put(x + w - 3, yy, "✓", st.fg(t.accent), right);
             }
         }
         self.picker_rect = (x, y + 2, w);
+    }
+
+    /// A box's width: up to `max` columns with room around it, but in a narrow pane at least
+    /// BOX_MIN_W columns, or the whole pane.
+    pub(super) fn box_w(&self, max: i32) -> i32 {
+        (self.w - 4).min(max).max(self.w.min(BOX_MIN_W))
     }
 
     fn draw_box(&self, s: &mut Surface, x: i32, y: i32, w: i32, h: i32) {
@@ -417,7 +432,7 @@ impl EditorPane {
     }
 
     pub(super) fn draw_switcher(&mut self, s: &mut Surface) -> (i32, i32) {
-        let w = (self.w - 4).min(72);
+        let w = self.box_w(72);
         let x = (self.w - w).div_euclid(2);
         let y = 2;
         let n = self.switcher_rows() as i32;
@@ -507,11 +522,12 @@ impl EditorPane {
     pub(super) fn draw_prompt(&mut self, s: &mut Surface) -> Option<(i32, i32)> {
         let t = self.theme.clone();
         let p = self.prompt.as_ref().unwrap();
-        let w = (self.w - 4).min(64);
+        let w = self.box_w(64);
         let (x, y) = ((self.w - w).div_euclid(2), 2);
         self.draw_box(s, x, y, w, 5);
         let right = x + w - 2;
-        s.put_fit(x + 2, y + 1, &p.title, Style::new(t.accent, t.panel).bold(true), right);
+        let title = fit_message(&p.title, (right - x - 2).max(0) as usize); // the name's middle goes first
+        s.put(x + 2, y + 1, &title, Style::new(t.accent, t.panel).bold(true), None);
         if p.notice() {
             s.put_fit(x + 2, y + 2, &p.input, Style::new(t.foreground, t.panel), right);
             let (msg, color) = if p.error.is_empty() {
@@ -519,7 +535,7 @@ impl EditorPane {
             } else {
                 (p.error.as_str(), t.recording)
             };
-            s.put_fit(x + 2, y + 3, msg, Style::new(color, t.panel), right);
+            s.put(x + 2, y + 3, &fit_message(msg, (right - x - 2).max(0) as usize), Style::new(color, t.panel), None);
             return None;
         }
         let (choices, about) = p.choices();
@@ -535,7 +551,7 @@ impl EditorPane {
         } else {
             (p.error.as_str(), t.recording)
         };
-        s.put_fit(x + 2, y + 3, msg, Style::new(color, t.panel), right);
+        s.put(x + 2, y + 3, &fit_message(msg, (right - x - 2).max(0) as usize), Style::new(color, t.panel), None);
         Some((cursor.min(right), y + 2))
     }
 }
