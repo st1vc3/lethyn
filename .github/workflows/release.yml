@@ -2,6 +2,11 @@ name: Release
 
 # Push a tag like v0.2.1 (matching the version in Cargo.toml) to publish a GitHub release with
 # the prebuilt binaries the Homebrew formula installs, the source tarball, and their checksums.
+#
+# Optional secret:
+#   TAP_DEPLOY_KEY  the private half of a deploy key with write access to st1vc3/homebrew-tap
+#     (and nothing else): publish the formula for the release there. Without it the tap is left
+#     alone (packaging/homebrew/README.md has the steps by hand).
 on:
   push:
     tags: ["v*"]
@@ -77,7 +82,11 @@ jobs:
   publish:
     needs: binary
     runs-on: ubuntu-latest
+    # The secret goes only to the step that uses it; the job only knows whether it is set.
+    env:
+      HAS_TAP_KEY: ${{ secrets.TAP_DEPLOY_KEY != '' }}
     steps:
+      - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -88,3 +97,12 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" --generate-notes
+      - name: Update the Homebrew tap
+        if: env.HAS_TAP_KEY == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          packaging/homebrew/update-formula.sh "$version" dist
+          packaging/homebrew/publish-tap.sh "$version"
