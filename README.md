@@ -46,8 +46,8 @@ vim. Type `[[` to link to another note. These keys get you around:
 | `cmd+g` / `cmd+e` | the graph / the file browser (`esc` back) | `ctrl+g` / `ctrl+e` |
 | `ctrl+q` | quit (notes save as you type) | `ctrl+q` |
 
-**Vim mode is on by default.** For a plain editor instead, put this in
-`~/.config/lethyn/lethyn.yml`:
+**Vim mode is on by default.** For a plain editor instead, put this in the settings file,
+`$XDG_CONFIG_HOME/lethyn/lethyn.yml` (`~/.config/lethyn/lethyn.yml` if that isn't set):
 
 ```yaml
 editor:

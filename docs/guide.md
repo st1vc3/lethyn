@@ -210,8 +210,9 @@ type, so the keys never wait for it.
 
 ## Settings
 
-Colours, transparency and a few behaviours are set in `~/.config/lethyn/lethyn.yml` (or
-`$XDG_CONFIG_HOME/lethyn/lethyn.yml`, `--config FILE`, `$LETHYN_CONFIG`). Every setting is optional.
+Colours, transparency and a few behaviours are set in `$XDG_CONFIG_HOME/lethyn/lethyn.yml`, which
+is `~/.config/lethyn/lethyn.yml` when `$XDG_CONFIG_HOME` isn't set (`--config FILE` or
+`$LETHYN_CONFIG` pick another file). Every setting is optional.
 `lethyn --init-config` writes the file with every setting listed at its default, commented out.
 
 ```yaml

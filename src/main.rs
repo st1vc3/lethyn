@@ -61,7 +61,8 @@ struct Args {
     /// demo vault: add N random notes (stress test)
     #[arg(long, default_value_t = 0, value_name = "N")]
     demo_extra: usize,
-    /// settings file (default: ~/.config/lethyn/lethyn.yml, or $LETHYN_CONFIG)
+    /// settings file (default: $LETHYN_CONFIG, else $XDG_CONFIG_HOME/lethyn/lethyn.yml, with
+    /// ~/.config for an unset XDG_CONFIG_HOME)
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,
     /// write a settings file listing every option at its default, then exit

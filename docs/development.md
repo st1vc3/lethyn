@@ -63,7 +63,8 @@ states (code, front matter, tables) and word counts catch up from the lines an e
 `cargo test --release print_long_line_costs -- --ignored --nocapture` prints the cost of a key.
 
 If a note can't be saved (read-only folder, full disk), the editor keeps the text and retries;
-quitting then writes it to `~/.local/state/lethyn/unsaved/` and says where.
+quitting then writes it to `$XDG_STATE_HOME/lethyn/unsaved/` (`~/.local/state/lethyn/unsaved/`
+when that isn't set) and says where.
 
 The end-to-end tests (`tests/e2e.rs`) run the real binary in a fake kitty terminal on a
 pseudo-terminal (`tests/harness/`): it answers the capability queries, receives the graph frames

@@ -38,7 +38,8 @@ class Lethyn < Formula
       or WezTerm (not inside tmux/screen):
         lethyn ~/path/to/vault
       Without a vault it opens a generated demo vault. Hold Esc inside for all keys.
-      Colours and transparency: `lethyn --init-config` writes ~/.config/lethyn/lethyn.yml.
+      Settings: `lethyn --init-config` writes $XDG_CONFIG_HOME/lethyn/lethyn.yml
+      (~/.config/lethyn/lethyn.yml when XDG_CONFIG_HOME isn't set).
     EOS
   end
 

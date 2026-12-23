@@ -133,9 +133,9 @@ With `transparent: true`, exports are still opaque: they're drawn on `colors.bac
 
 ## Settings
 
-`~/.config/lethyn/lethyn.yml` holds colours and behaviour. Create it with `lethyn --init-config`:
-every setting is listed at its default, commented out, so you uncomment what you change.
-Changes apply the next time lethyn starts.
+`$XDG_CONFIG_HOME/lethyn/lethyn.yml` (`~/.config/lethyn/lethyn.yml` by default) holds colours and
+behaviour. Create it with `lethyn --init-config`: every setting is listed at its default, commented
+out, so you uncomment what you change. Changes apply the next time lethyn starts.
 
 - **`transparent: true`** leaves the window background unpainted: the editor, the file browser
   and the graph all show the terminal's own background, so kitty's `background_opacity` and

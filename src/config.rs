@@ -1,4 +1,5 @@
-//! Settings from ~/.config/lethyn/lethyn.yml (colours, transparency, editor, graph, export).
+//! Settings from $XDG_CONFIG_HOME/lethyn/lethyn.yml, ~/.config/lethyn/lethyn.yml when that isn't
+//! set (colours, transparency, editor, graph, export).
 //!
 //! Every setting is optional. Unknown keys and bad values are reported with their place in the
 //! file, so a typo never silently does nothing.
@@ -144,13 +145,17 @@ pub fn expand_user(path: &Path) -> PathBuf {
     }
 }
 
-/// lethyn's folder under an XDG base directory: `$VAR/lethyn`, or `~/<fallback>/lethyn`.
+/// lethyn's folder under an XDG base directory: `$VAR/lethyn`, or `~/<fallback>/lethyn` when the
+/// variable is unset, empty or relative (the XDG spec says to ignore a relative one).
 pub fn xdg_dir(var: &str, fallback: &str) -> PathBuf {
-    let base = match std::env::var(var) {
-        Ok(s) if !s.is_empty() => expand_user(Path::new(&s)),
+    xdg_base(std::env::var(var).ok().as_deref(), fallback).join("lethyn")
+}
+
+fn xdg_base(value: Option<&str>, fallback: &str) -> PathBuf {
+    match value.map(|s| expand_user(Path::new(s))) {
+        Some(p) if p.is_absolute() => p,
         _ => home().join(fallback),
-    };
-    base.join("lethyn")
+    }
 }
 
 pub fn default_path() -> PathBuf {
@@ -603,6 +608,17 @@ mod tests {
 
     fn yaml(s: &str) -> Yaml {
         YamlLoader::load_from_str(s).unwrap().into_iter().next().unwrap_or(Yaml::Null)
+    }
+
+    #[test]
+    fn xdg_folders_follow_the_spec() {
+        assert_eq!(xdg_base(Some("/x/conf"), ".config"), PathBuf::from("/x/conf"));
+        assert_eq!(xdg_base(Some("~/conf"), ".config"), home().join("conf"));
+        // Unset, empty or relative: the spec's default under the home folder.
+        for value in [None, Some(""), Some("conf"), Some("./conf")] {
+            assert_eq!(xdg_base(value, ".config"), home().join(".config"), "{value:?}");
+        }
+        assert_eq!(xdg_base(None, ".local/state"), home().join(".local/state"));
     }
 
     #[test]
