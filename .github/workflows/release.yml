@@ -1,7 +1,7 @@
 name: Release
 
-# Push a tag like v0.2.0 (matching the version in Cargo.toml) to publish a GitHub release with
-# the source tarball the Homebrew formula builds from, prebuilt binaries, and their checksums.
+# Push a tag like v0.2.1 (matching the version in Cargo.toml) to publish a GitHub release with
+# the prebuilt binaries the Homebrew formula installs, the source tarball, and their checksums.
 on:
   push:
     tags: ["v*"]
@@ -37,35 +37,41 @@ jobs:
     strategy:
       matrix:
         include:
-          - { os: macos-latest, target: aarch64-apple-darwin, test: true }
-          - { os: macos-latest, target: x86_64-apple-darwin, test: false }
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, test: true }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, test: true }
+          # One macOS runner builds both Mac binaries (Intel by cross-compiling): macOS runners
+          # are scarce, and a second Mac job could wait in the queue until GitHub dropped it.
+          - { os: macos-latest, name: macos, test: aarch64-apple-darwin,
+              targets: "aarch64-apple-darwin,x86_64-apple-darwin" }
+          - { os: ubuntu-latest, name: linux-x86_64, test: x86_64-unknown-linux-gnu,
+              targets: "x86_64-unknown-linux-gnu" }
+          - { os: ubuntu-24.04-arm, name: linux-aarch64, test: aarch64-unknown-linux-gnu,
+              targets: "aarch64-unknown-linux-gnu" }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
       - name: Fonts
         if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq fonts-dejavu-core
       - name: Test
-        if: matrix.test
-        run: cargo test --locked --release --target ${{ matrix.target }}
-      - name: Build
-        run: cargo build --locked --release --target ${{ matrix.target }}
-      - name: Package
+        run: cargo test --locked --release --target ${{ matrix.test }}
+      - name: Build and package
         shell: bash
         run: |
-          name="lethyn-${GITHUB_REF_NAME#v}-${{ matrix.target }}"
-          mkdir -p "dist/$name"
-          cp "target/${{ matrix.target }}/release/lethyn" README.md LICENSE navigation.md "dist/$name/"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
-          cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          targets="${{ matrix.targets }}"
+          for target in ${targets//,/ }; do
+            cargo build --locked --release --target "$target"
+            name="lethyn-${GITHUB_REF_NAME#v}-$target"
+            mkdir -p "dist/$name"
+            cp "target/$target/release/lethyn" README.md LICENSE navigation.md "dist/$name/"
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+            (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+          done
+          ls dist/*.tar.gz*
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
+          name: ${{ matrix.name }}
           path: dist/*.tar.gz*
 
   publish:
