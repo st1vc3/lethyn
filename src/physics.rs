@@ -1,7 +1,8 @@
 //! Force-directed layout, modelled on d3-force (which is what Obsidian's graph view uses).
 //!
 //! Forces: link springs, many-body repulsion (brute force O(N^2), fine up to a few thousand
-//! nodes), and a weak pull towards the origin that keeps orphans orbiting the main cluster.
+//! nodes), collision (dots never overlap, whatever their size), and a weak pull towards the
+//! origin that keeps orphans orbiting the main cluster.
 
 use std::collections::HashMap;
 
@@ -12,6 +13,8 @@ pub type Vec2 = [f64; 2];
 const BARNES_HUT_FROM: usize = 600;
 /// A cell counts as one far-away mass when its size / distance is below this (d3's theta).
 const THETA: f64 = 0.9;
+/// How much of an overlap between two dots is undone per step (d3's forceCollide strength).
+const COLLIDE: f64 = 0.7;
 
 /// A quadtree over node positions: each cell knows how many nodes it holds and their centre.
 struct QuadTree {
@@ -155,6 +158,8 @@ pub struct Simulation {
     pub pos: Vec<Vec2>,
     pub vel: Vec<Vec2>,
     pub fixed: HashMap<usize, Vec2>,
+    /// each node's radius in world units, which other nodes keep clear of (none: no collision)
+    pub radii: Vec<f64>,
     src: Vec<usize>,
     dst: Vec<usize>,
     bias: Vec<f64>,
@@ -187,6 +192,7 @@ impl Simulation {
             pos,
             vel: vec![[0.0; 2]; n],
             fixed: HashMap::new(),
+            radii: vec![],
             src: vec![],
             dst: vec![],
             bias: vec![],
@@ -300,6 +306,8 @@ impl Simulation {
             }
         }
 
+        collide(pos, vel, &self.radii);
+
         // Gravity towards the origin (forceX/forceY).
         let g = self.gravity * a;
         let keep = 1.0 - self.velocity_decay;
@@ -312,6 +320,55 @@ impl Simulation {
         for (&i, &xy) in &self.fixed {
             pos[i] = xy;
             vel[i] = [0.0; 2];
+        }
+    }
+}
+
+/// Push apart every two nodes closer than their radii add up to, as d3's forceCollide does: from
+/// where they are about to be, the smaller one moving more. Neighbours are found through a grid of
+/// cells as wide as the biggest pair, so this stays linear in the number of nodes.
+fn collide(pos: &[Vec2], vel: &mut [Vec2], r: &[f64]) {
+    if r.len() != pos.len() {
+        return;
+    }
+    let cell = 2.0 * r.iter().copied().fold(0.0, f64::max);
+    if !(cell > 0.0 && cell.is_finite()) {
+        return;
+    }
+    let next: Vec<Vec2> = pos.iter().zip(vel.iter()).map(|(p, v)| [p[0] + v[0], p[1] + v[1]]).collect();
+    let at = |p: Vec2| ((p[0] / cell).floor() as i64, (p[1] / cell).floor() as i64);
+    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    for (i, p) in next.iter().enumerate().filter(|(_, p)| p[0].is_finite() && p[1].is_finite()) {
+        grid.entry(at(*p)).or_default().push(i);
+    }
+    for (&(cx, cy), here) in &grid {
+        for gx in cx - 1..=cx + 1 {
+            for gy in cy - 1..=cy + 1 {
+                let Some(there) = grid.get(&(gx, gy)) else { continue };
+                for &i in here {
+                    for &j in there.iter().filter(|&&j| j > i) {
+                        let reach = r[i] + r[j];
+                        let (mut dx, mut dy) = (next[i][0] - next[j][0], next[i][1] - next[j][1]);
+                        let mut d2 = dx * dx + dy * dy;
+                        if d2 >= reach * reach {
+                            continue;
+                        }
+                        if d2 < 1e-12 {
+                            // on the same spot: part them along a direction that depends on the pair
+                            let angle = (i * 31 + j) as f64;
+                            (dx, dy, d2) = (angle.cos() * 1e-6, angle.sin() * 1e-6, 1e-12);
+                        }
+                        let d = d2.sqrt();
+                        let push = (reach - d) / d * COLLIDE;
+                        let (ri2, rj2) = (r[i] * r[i], r[j] * r[j]);
+                        let wi = rj2 / (ri2 + rj2).max(1e-12);
+                        vel[i][0] += dx * push * wi;
+                        vel[i][1] += dy * push * wi;
+                        vel[j][0] -= dx * push * (1.0 - wi);
+                        vel[j][1] -= dy * push * (1.0 - wi);
+                    }
+                }
+            }
         }
     }
 }
@@ -381,6 +438,34 @@ mod tests {
         let mut same = Simulation::new(3, &[]);
         same.pos = vec![[1.0, 1.0]; 3]; // all on one spot must not blow up the tree
         same.step();
+    }
+
+    #[test]
+    fn big_dots_push_each_other_clear() {
+        // A star of 40 leaves around a hub: their springs pull them in tighter than these dots allow.
+        let edges: Vec<(usize, usize)> = (1..41).map(|i| (0, i)).collect();
+        let mut sim = Simulation::new(41, &edges);
+        sim.radii = (0..41).map(|i| if i == 0 { 30.0 } else { 14.0 }).collect();
+        for _ in 0..600 {
+            sim.step();
+        }
+        for i in 0..41 {
+            for j in i + 1..41 {
+                let d = (sim.pos[i][0] - sim.pos[j][0]).hypot(sim.pos[i][1] - sim.pos[j][1]);
+                let reach = sim.radii[i] + sim.radii[j];
+                assert!(d > reach * 0.95, "nodes {i} and {j} overlap: {d:.1} apart, radii add up to {reach}");
+            }
+        }
+        // Without radii the same graph packs the leaves tighter than that.
+        let mut packed = Simulation::new(41, &edges);
+        for _ in 0..600 {
+            packed.step();
+        }
+        let closest = (1..41)
+            .flat_map(|i| (i + 1..41).map(move |j| (i, j)))
+            .map(|(i, j)| (packed.pos[i][0] - packed.pos[j][0]).hypot(packed.pos[i][1] - packed.pos[j][1]))
+            .fold(f64::INFINITY, f64::min);
+        assert!(closest < 28.0, "{closest}");
     }
 
     #[test]

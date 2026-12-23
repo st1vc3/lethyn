@@ -751,6 +751,8 @@ impl GraphView {
             self.rebuild_edges();
         }
         if self.n() > 0 && self.sim.active() {
+            // The dots keep clear of each other at the size they are drawn, with a small gap that grows with them.
+            self.sim.radii = self.radius_w.iter().map(|r| (r + 0.75) * self.dot_size).collect();
             self.sim.step();
             moving = true;
         }
