@@ -120,6 +120,8 @@ pub fn encode_release(press: &[u8]) -> Option<Vec<u8>> {
 #[derive(Clone)]
 pub struct Image {
     pub keys: HashMap<String, String>,
+    /// the cell (row, column) it is placed at: where the cursor was when it arrived
+    pub at: (u16, u16),
     pub w: usize,
     pub h: usize,
     pub rgba: Vec<u8>,
@@ -328,11 +330,12 @@ impl State {
     }
 
     fn image(&mut self, keys: HashMap<String, String>, w: usize, h: usize, rgba: Vec<u8>, transport: &'static str) {
+        let at = self.parser.screen().cursor_position();
         if keys.get("i").map(String::as_str) == Some("7803") {
-            self.overlay = Some(Image { keys, w, h, rgba });
+            self.overlay = Some(Image { keys, at, w, h, rgba });
             return;
         }
-        self.image = Some(Image { keys, w, h, rgba });
+        self.image = Some(Image { keys, at, w, h, rgba });
         self.graph_shown = true;
         self.frames += 1;
         self.transports.insert(transport);
