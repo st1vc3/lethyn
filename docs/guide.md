@@ -33,6 +33,11 @@ keys here are those of the plain editor; with vim, the app's ctrl keys move to c
 With the mouse you can click nodes or files to open them, drag nodes, pan and zoom the graph,
 select text, double-click a word, and drag either divider to resize the panes.
 
+In a window narrower than 47 columns the editor has the whole width: `ctrl+g` or `ctrl+e` opens the
+graph and the files over it (all but the status bar, which says which has the keys) until `esc`,
+`ctrl+g`/`ctrl+e` again or a click on a note. A box (the switcher, a search, a question) shows over
+the editor instead, and the graph and files come back when it closes.
+
 The editor soft-wraps lines, continues lists when you press enter, and closes `[[` for you. Changes made on disk by other apps (Obsidian
 itself, git) are picked up every 2 s. A clean buffer reloads; a buffer with unsaved edits keeps them.
 
@@ -75,7 +80,9 @@ and `enter`; it starts on the next view, so `F3` `enter` switches.
   marks the line you are on. On the rendered side a click puts the cursor there, `ctrl+click`
   follows a link and a click on a box ticks the task. From 180 columns the graph and files stay
   on the left (drag the divider to share the width); in a narrower window they fold away, and
-  `ctrl+g` or `ctrl+e` opens them over the rendered side until `esc`.
+  `ctrl+g` or `ctrl+e` opens them over the rendered side until `esc` (under 47 columns, over the
+  whole window). A box that the raw side is too narrow for has the window's width while it is
+  open.
 
 `editor: view:` in the settings picks the one lethyn starts in.
 

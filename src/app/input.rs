@@ -168,6 +168,12 @@ impl App {
     /// macro it plays (`@a`) runs here, its keys taking the same way as typed ones. Returns false
     /// to quit.
     pub fn on_key(&mut self, ev: &Event) -> bool {
+        let go_on = self.key_and_macro(ev);
+        self.relayout(); // a box opened or closed: a narrow window's drawer makes way for it
+        go_on
+    }
+
+    fn key_and_macro(&mut self, ev: &Event) -> bool {
         if let (Event::Key(k), Some(v)) = (ev, self.pane.vim.as_mut()) {
             v.typed(k);
         }
@@ -484,9 +490,7 @@ impl App {
         self.graph.focused = focus == Focus::Graph;
         self.files.focused = focus == Focus::Files;
         self.pane.update_completion(&self.vault);
-        if self.pane.view == ViewMode::Split && self.cols > 0 {
-            self.layout(self.cols, self.rows); // a narrow window opens the graph and files as a drawer
-        }
+        self.relayout(); // a narrow window opens the graph and files as a drawer
     }
 
     /// Show Markdown another way; side by side changes the layout.
@@ -496,7 +500,7 @@ impl App {
     }
 
     pub fn region(&self, col: i32, row: i32) -> Region {
-        if self.left_on && (self.left_x..self.left_x + self.graph_cols).contains(&col) {
+        if self.left_on && (self.left_x..self.left_x + self.graph_cols).contains(&col) && row < self.left_h {
             return if row < self.graph_rows {
                 Region::Graph
             } else if row == self.graph_rows {
@@ -505,7 +509,7 @@ impl App {
                 Region::Files
             };
         }
-        if self.left_on && self.left_x == 0 && col == self.graph_cols {
+        if self.left_on && !self.drawer && col == self.graph_cols {
             return Region::Cols;
         }
         match self.pane.preview {
@@ -516,6 +520,11 @@ impl App {
 
     /// col/row: cell under the pointer; gx/gy: pointer in graph render pixels.
     pub fn on_mouse(&mut self, m: Mouse, col: i32, row: i32, gx: i32, gy: i32) {
+        self.mouse(m, col, row, gx, gy);
+        self.relayout();
+    }
+
+    fn mouse(&mut self, m: Mouse, col: i32, row: i32, gx: i32, gy: i32) {
         if m.leave {
             // The pointer left the window: nothing is under it any more (a drag keeps going).
             if self.dragging.is_none() && self.graph.drag.is_none() && !self.pane.dragging {
@@ -548,7 +557,7 @@ impl App {
                     self.split = share;
                 }
             } else if m.motion {
-                self.vsplit = (row as f64 + 0.5) / self.rows.max(1) as f64;
+                self.vsplit = (row as f64 + 0.5) / self.left_h.max(1) as f64;
             } else if !m.press {
                 self.dragging = None;
             }

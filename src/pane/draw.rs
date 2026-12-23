@@ -59,7 +59,7 @@ pub(super) fn styles(t: &Theme) -> HashMap<Kind, Style> {
 
 /// A message cut to `room` cells so that it still reads: a “name” in it loses its middle first
 /// (keeping at least 12 cells of it), then the clauses after its " · " go, last first, and only
-/// then is the end cut off.
+/// then is the end cut off, after a whole word where that keeps most of it.
 pub fn fit_message(msg: &str, room: usize) -> String {
     let mut msg = msg;
     loop {
@@ -75,7 +75,15 @@ pub fn fit_message(msg: &str, room: usize) -> String {
             None => break,
         }
     }
-    fit_end(msg, room)
+    // after the last whole word, when that keeps two thirds of the room (a long path is cut)
+    let cut = fit_width(msg, room.saturating_sub(1));
+    let word_end = if msg[cut..].starts_with(' ') { Some(cut) } else { msg[..cut].rfind(' ') };
+    match word_end {
+        Some(i) if text_width(msg[..i].trim_end()) * 3 >= room.saturating_sub(1) * 2 => {
+            format!("{}…", msg[..i].trim_end())
+        }
+        _ => fit_end(msg, room),
+    }
 }
 
 /// `text` in `room` cells: when it is longer, its start and "…".
@@ -145,7 +153,8 @@ impl EditorPane {
         self.cursor_xy = None;
         self.draw_header(s);
         self.draw_text(s, vault);
-        let cmdline_cursor = self.draw_status(s, vault);
+        // (in a pane too narrow for what the status bar starts with, the cursor stays in it)
+        let cmdline_cursor = self.draw_status(s, vault).map(|(x, y)| (x.clamp(0, (self.w - 1).max(0)), y));
         if self.completion.is_some() {
             self.draw_completion(s, vault);
         }
@@ -201,7 +210,7 @@ impl EditorPane {
     pub fn draw_preview(&mut self, s: &mut Surface, vault: &Vault) {
         let Some((_, w)) = self.preview else { return };
         let t = self.theme.clone();
-        let tw = (w - 6).clamp(8, self.max_width.max(8) as i32) as usize;
+        let tw = (w - 6).clamp(8, self.max_width.max(8) as i32).min(w.max(1)) as usize;
         let tx = (w - tw as i32).div_euclid(2);
         let (rows, _) = self.draw_lines(s, vault, (tx, tw), (self.top.0, 0), true);
         let mark = Style::new(t.accent, t.base());
@@ -353,20 +362,30 @@ impl EditorPane {
             }
             let count = self.search_count();
             if let Some(line) = &v.cmdline {
-                // a search being typed: how many matches it has, at the right
+                // a search being typed: how many matches it has, at the right (shorter, or not
+                // at all, when the line would have too little room)
                 let mut right = self.w - 1;
                 if let Some((count, none)) = &count {
-                    right -= text_width(count) as i32;
-                    s.put(right, y, count, status.fg(if *none { t.recording } else { t.foreground }), None);
-                    right -= 2;
+                    let want = (text_width(line) as i32).clamp(1, 8);
+                    let short = count.split(" · ").next().unwrap_or_default();
+                    let fits = |c: &&str| !c.is_empty() && self.w - 1 - text_width(c) as i32 - 2 - x >= want;
+                    if let Some(count) = [count.as_str(), short].into_iter().find(fits) {
+                        right -= text_width(count) as i32;
+                        s.put(right, y, count, status.fg(if *none { t.recording } else { t.foreground }), None);
+                        right -= 2;
+                    }
                 }
                 let end =
                     s.put(x, y, &fit_input(line, (right - x).max(1) as usize), status.fg(t.foreground), Some(right));
                 return Some((end, y));
             }
             if let Some((count, _)) = &count {
-                // the last search's place in its matches, while the cursor is on one
-                x = s.put(x, y, count, status, None) + 2;
+                // the last search's place in its matches, while the cursor is on one (shorter in
+                // a narrow pane)
+                let short = count.split(" · ").next().unwrap_or_default();
+                if let Some(count) = [count.as_str(), short].into_iter().find(|c| x + (text_width(c) as i32) < self.w) {
+                    x = s.put(x, y, count, status, None) + 2;
+                }
             }
             let pending = vim::pending(v);
             if !pending.is_empty() {

@@ -357,6 +357,12 @@ impl EditorPane {
             Some(lit) => (count_text(&lit.matches, lit.current, f.round), lit.matches.spans.is_empty()),
             None => (String::new(), false),
         };
+        // in a narrow pane the count goes shorter ("· from the top" first), then away, before the
+        // query has too little room
+        let room_for = |c: &str| self.w - 1 - text_width(c) as i32 - 2 - x;
+        let want = (text_width(&f.query) as i32).clamp(1, 8);
+        let short = count.split(" · ").next().unwrap_or_default().to_string();
+        let count = [count.clone(), short, String::new()].into_iter().find(|c| room_for(c) >= want).unwrap_or_default();
         let rx = self.w - 1 - text_width(&count) as i32;
         s.put(rx, y, &count, status.fg(if none { t.recording } else { t.foreground }), None);
         let room = (rx - 2 - x).max(1) as usize;

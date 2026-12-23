@@ -311,6 +311,11 @@ impl EditorPane {
         }
     }
 
+    /// A box is open over the text: the switcher, the text search, a question, the views.
+    pub fn popup_open(&self) -> bool {
+        self.prompt.is_some() || self.switcher.is_some() || self.picker.is_some() || self.grep.is_some()
+    }
+
     pub fn dirty(&self) -> bool {
         !self.doc.text_is(&self.saved_text)
     }
@@ -365,7 +370,8 @@ impl EditorPane {
     }
 
     pub fn text_w(&self) -> usize {
-        (self.w - 6).clamp(8, self.max_width.max(8) as i32) as usize
+        // at least 8 cells, but never wider than the pane
+        (self.w - 6).clamp(8, self.max_width.max(8) as i32).min(self.w.max(1)) as usize
     }
 
     pub fn text_x(&self) -> i32 {
@@ -1352,6 +1358,10 @@ mod tests {
         assert_eq!(fit_message(msg, 58), "Changed on disk: that version is “Home (confl…-22 110013)”");
         assert_eq!(fit_message(msg, 40), "Changed on disk: that version is “Home…");
         assert_eq!(fit_message("Saved /a/long/path/to/a/file.png", 12), "Saved /a/lo…");
+        // the end cut after a whole word, where that keeps most of the room
+        assert_eq!(fit_message("“Home” is UTF-8 already", 18), "“Home” is UTF-8…");
+        assert_eq!(fit_message("hold Esc for all keys", 17), "hold Esc for all…");
+        assert_eq!(fit_message("hold Esc for all keys", 18), "hold Esc for all…");
         assert_eq!(fit_message("Created “日本語のとても長い名前のノート”", 30), "Created “日本語のと…のノート”");
         assert_eq!(fit_input("a long query", 20), "a long query");
         assert_eq!(fit_input("a long query", 8), "…g query");

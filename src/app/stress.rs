@@ -180,7 +180,9 @@ fn run(seed: u32, vim: bool, events: usize) {
                 let text = ["x\ny", "[[Pasted]]", "", "日本\n\n", "  - [ ] task\n"][rng.randbelow(5)];
                 app.on_event(&Event::Paste(text.into()));
             }
-            85..88 => app.layout(rng.randint(1, 200) as i32, rng.randint(1, 60) as i32),
+            85..87 => app.layout(rng.randint(1, 200) as i32, rng.randint(1, 60) as i32),
+            // about as wide as the graph and files beside the editor need, or narrower
+            87 => app.layout(rng.randint(14, 64) as i32, rng.randint(6, 30) as i32),
             88..91 => {
                 // Someone else edits, creates or deletes notes on disk.
                 let name = ["Home", "Other", "Notes/Idea", "Fresh"][rng.randbelow(4)];
@@ -200,7 +202,8 @@ fn run(seed: u32, vim: bool, events: usize) {
                 app.graph.update(1.0 / 60.0);
             }
         }
-        app.draw_text();
+        let (surfaces, cur) = app.draw_text();
+        check_surfaces(&app, &surfaces, cur, &format!("seed {seed} step {step}"));
         if step % 50 == 0 {
             app.graph.render();
             app.sheet_image(200, 120, 1.0);
@@ -211,6 +214,38 @@ fn run(seed: u32, vim: bool, events: usize) {
             r < doc.lines.len() && doc.lines[r].is_char_boundary(c),
             "seed {seed} step {step}: cursor {:?}",
             doc.cur
+        );
+    }
+}
+
+/// What is drawn is inside the window, and no two surfaces overlap (where they did, the rows of
+/// one would be drawn over the other's whenever one of them changed). Not checked in windows too
+/// small to lay out.
+fn check_surfaces(app: &App, surfaces: &[crate::screen::Surface], cur: Option<(i32, i32)>, at: &str) {
+    if app.cols < 10 || app.rows < 6 {
+        return;
+    }
+    let rects: Vec<_> = surfaces.iter().filter(|s| s.w > 0 && s.h > 0).map(|s| (s.x0, s.y0, s.w, s.h)).collect();
+    for &(x, y, w, h) in &rects {
+        assert!(
+            x >= 0 && y >= 0 && x + w <= app.cols && y + h <= app.rows,
+            "{at}: {rects:?} in {}x{}",
+            app.cols,
+            app.rows
+        );
+    }
+    for (i, a) in rects.iter().enumerate() {
+        for b in &rects[i + 1..] {
+            let apart = a.0 + a.2 <= b.0 || b.0 + b.2 <= a.0 || a.1 + a.3 <= b.1 || b.1 + b.3 <= a.1;
+            assert!(apart, "{at}: {a:?} overlaps {b:?} in {}x{}", app.cols, app.rows);
+        }
+    }
+    if let Some((x, y)) = cur {
+        assert!(
+            (0..app.cols).contains(&x) && (0..app.rows).contains(&y),
+            "{at}: cursor {x},{y} in {}x{}",
+            app.cols,
+            app.rows
         );
     }
 }

@@ -210,7 +210,7 @@ impl EditorPane {
 
     /// The popup's x and width, and its list's layout (see `columns`).
     fn grep_geometry(&self) -> (i32, i32, (bool, usize, usize)) {
-        let w = (self.w - 4).min(100);
+        let w = self.box_w(100);
         let sr = self.grep.as_ref().map(|g| &g.search);
         let (widest, last) = sr.map_or((0, 0), |s| (s.widest, s.last_line));
         (w, (self.w - w).div_euclid(2), columns((w - 6).max(0) as usize, widest, (last + 1).to_string().len()))

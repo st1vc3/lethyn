@@ -140,6 +140,8 @@ struct State {
     parser: vt100::Parser,
     raw: Vec<u8>,
     image: Option<Image>,
+    /// the graph's latest frame is placed and not taken down since
+    graph_shown: bool,
     /// the cheatsheet image (id 7803), while it is shown
     overlay: Option<Image>,
     key_events: bool,
@@ -285,6 +287,14 @@ impl State {
             if get("i") == Some("7803") {
                 self.overlay = None;
             }
+            if get("i").is_some()
+                && self.image.as_ref().is_some_and(|im| im.keys.get("i").map(String::as_str) == get("i"))
+            {
+                self.graph_shown = false; // the graph's latest frame was taken down
+            }
+            if get("d") == Some("A") {
+                self.graph_shown = false;
+            }
             return;
         }
         if get("a") == Some("q") {
@@ -324,6 +334,7 @@ impl State {
             return;
         }
         self.image = Some(Image { keys, w, h, rgba }); // keep only the latest frame
+        self.graph_shown = true;
         self.frames += 1;
         self.transports.insert(transport);
     }
@@ -377,6 +388,7 @@ impl FakeKitty {
             parser: vt100::Parser::new(nz(o.rows), nz(o.cols), 0),
             raw: vec![],
             image: None,
+            graph_shown: false,
             overlay: None,
             key_events: o.key_events,
             frames: 0,
@@ -568,6 +580,11 @@ impl FakeKitty {
 
     pub fn has_image(&self) -> bool {
         self.state.lock().unwrap().image.is_some()
+    }
+
+    /// Whether the graph is on the screen: its latest frame placed and not taken down since.
+    pub fn graph_shown(&self) -> bool {
+        self.state.lock().unwrap().graph_shown
     }
 
     pub fn frames(&self) -> usize {

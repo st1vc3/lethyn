@@ -57,6 +57,8 @@ const MIN_GRAPH_COLS: i32 = 16;
 const MIN_EDITOR_COLS: i32 = 30;
 const MIN_GRAPH_ROWS: i32 = 4;
 const MIN_FILES_ROWS: i32 = 4;
+/// Narrower than this, the editor has the window and the graph and files are a drawer over it.
+const NARROW_COLS: i32 = MIN_GRAPH_COLS + 1 + MIN_EDITOR_COLS;
 /// Side by side keeps the graph and files from this many columns on.
 const SPLIT_WIDE_COLS: i32 = 180;
 
@@ -123,10 +125,15 @@ pub struct App {
     pub rows: i32,
     pub graph_cols: i32,
     pub graph_rows: i32,
-    /// where the left column (graph above files) is, and whether it shows: side by side in a
-    /// narrow window, it is a drawer over the rendered side while the graph or files have focus
+    /// where the left column (graph above files) is, and whether it shows: in a narrow window it
+    /// is a drawer over the editor (or, side by side, over the rendered side) while the graph or
+    /// files have focus
     pub left_x: i32,
     pub left_on: bool,
+    /// the left column's height (a narrow window's drawer leaves the status bar)
+    pub left_h: i32,
+    /// the left column opens over the editor rather than beside it
+    pub drawer: bool,
     /// a divider being dragged
     pub dragging: Option<Region>,
     pub pointer: &'static str,
@@ -190,6 +197,8 @@ impl App {
             graph_rows: 0,
             left_x: 0,
             left_on: true,
+            left_h: 0,
+            drawer: false,
             dragging: None,
             pointer: "",
             clipboard_out: vec![],
@@ -240,24 +249,37 @@ impl App {
     // --- layout --------------------------------------------------------------------------
     pub fn layout(&mut self, cols: i32, rows: i32) {
         (self.cols, self.rows) = (cols, rows);
-        let r = (rows as f64 * self.vsplit).round_ties_even() as i32;
-        self.graph_rows = r.max(MIN_GRAPH_ROWS).min(rows - MIN_FILES_ROWS).max(1);
         let split = self.pane.view == ViewMode::Split;
-        if split && cols < SPLIT_WIDE_COLS {
-            // Raw and rendered share the window; the graph and files open over the rendered side.
+        let narrow = cols < NARROW_COLS;
+        // A narrow window keeps its status bar below the drawer: it says which pane has the keys.
+        self.left_h = if narrow { (rows - 1).max(1) } else { rows };
+        let r = (self.left_h as f64 * self.vsplit).round_ties_even() as i32;
+        self.graph_rows = r.max(MIN_GRAPH_ROWS).min(self.left_h - MIN_FILES_ROWS).max(1);
+        if narrow || (split && cols < SPLIT_WIDE_COLS) {
+            // The graph and files open as a drawer while one of them has the keys: over the whole
+            // window when it is narrow, over the rendered side when raw and rendered share it.
             let raw = ((cols - 1) / 2).max(1);
             let right = (raw + 1, (cols - raw - 1).max(1));
-            let drawer = matches!(self.focus, Focus::Graph | Focus::Files);
-            self.pane.resize(0, raw, rows);
-            (self.left_x, self.left_on, self.graph_cols) = (right.0, drawer, right.1);
-            self.pane.preview = (!drawer).then_some(right);
+            // A box (the switcher, a search, a question) wants the editor in view, and room: when
+            // the raw side is too narrow for it, the editor has the window while it is open.
+            let boxed = self.pane.popup_open() && (narrow || raw < MIN_EDITOR_COLS);
+            let drawer = matches!(self.focus, Focus::Graph | Focus::Files) && !boxed;
+            (self.left_x, self.graph_cols) = if narrow { (0, cols) } else { right };
+            (self.left_on, self.drawer) = (drawer, true);
+            if !split || boxed || (narrow && drawer) {
+                self.pane.resize(0, cols, rows);
+                self.pane.preview = None;
+            } else {
+                self.pane.resize(0, raw, rows);
+                self.pane.preview = (!drawer).then_some(right);
+            }
             return;
         }
         let share = if split { self.side_split } else { self.split };
         let g = (cols as f64 * share).round_ties_even() as i32; // Python's round()
         let g = g.min(cols - 1 - MIN_EDITOR_COLS).max(MIN_GRAPH_COLS);
         self.graph_cols = g.min(cols - 2).max(1);
-        (self.left_x, self.left_on) = (0, true);
+        (self.left_x, self.left_on, self.drawer) = (0, true, false);
         let (x, w) = (self.graph_cols + 1, cols - self.graph_cols - 1);
         if split {
             let raw = (w - 1) / 2;
@@ -266,6 +288,13 @@ impl App {
         } else {
             self.pane.resize(x, w, rows);
             self.pane.preview = None;
+        }
+    }
+
+    /// Lay the window out again for what changed in it (the pane with the keys, a box opened).
+    pub fn relayout(&mut self) {
+        if self.cols > 0 {
+            self.layout(self.cols, self.rows);
         }
     }
 
@@ -705,8 +734,7 @@ impl App {
             self.encoding -= 1;
             match result {
                 Ok(path) => {
-                    let p = &self.pane;
-                    if p.prompt.is_none() && p.switcher.is_none() && p.picker.is_none() && p.grep.is_none() {
+                    if !self.pane.popup_open() {
                         self.pane.open_notice(PromptKind::Saved(path.clone()), "GIF saved", &short(&path));
                     } else {
                         self.pane.flash(&format!("Saved {}", short(&path)));
@@ -758,6 +786,7 @@ impl App {
         let peek = self.peek_key();
         self.graph.set_peek(peek);
         self.pane.grep_step(&self.vault); // a search in a big vault goes on a step a frame
+        self.relayout(); // a notice may have opened
     }
 
     /// Seconds until the next timer is due.
@@ -791,7 +820,7 @@ impl App {
         let blank = Style::new(t.foreground, t.base());
         let line = Style::new(t.divider, t.base());
         let mut out = vec![];
-        if self.left_on && self.left_x == 0 {
+        if self.left_on && !self.drawer {
             let mut divider = Surface::new(self.graph_cols, 0, 1, self.rows, blank);
             let line = if self.dragging == Some(Region::Cols) { line.fg(t.accent) } else { line };
             for y in 0..self.rows {
@@ -799,10 +828,10 @@ impl App {
             }
             out.push(divider);
         }
-        if self.pane.view == ViewMode::Split {
+        if self.pane.view == ViewMode::Split && self.pane.x0 + self.pane.w < self.cols {
             // between raw and rendered, or the drawer over the rendered side
             let mut divider = Surface::new(self.pane.x0 + self.pane.w, 0, 1, self.rows, blank);
-            let drawer = self.left_on && self.left_x > 0;
+            let drawer = self.left_on && self.drawer;
             for y in 0..self.rows - 1 {
                 divider.put(0, y, if drawer && y == self.graph_rows { "├" } else { "│" }, line, None);
             }
@@ -811,8 +840,8 @@ impl App {
             out.push(divider);
         }
         if self.left_on {
-            let mut files =
-                Surface::new(self.left_x, self.graph_rows, self.graph_cols, self.rows - self.graph_rows, blank);
+            let h = self.left_h - self.graph_rows;
+            let mut files = Surface::new(self.left_x, self.graph_rows, self.graph_cols, h, blank);
             self.files.draw(&mut files, &self.vault, &t, self.dragging == Some(Region::Rows));
             out.push(files);
         }
@@ -822,8 +851,14 @@ impl App {
             out.push(preview);
         }
         let mut pane = Surface::new(self.pane.x0, 0, self.pane.w, self.rows, blank);
-        let cur = self.pane.draw(&mut pane, &self.vault).map(|(x, y)| (x + self.pane.x0, y));
-        out.push(pane);
+        let mut cur = self.pane.draw(&mut pane, &self.vault).map(|(x, y)| (x + self.pane.x0, y));
+        if self.left_on && self.drawer && self.left_x == self.pane.x0 {
+            // the drawer is over the editor: its status bar shows below
+            out.push(pane.rows_from(self.left_h));
+            cur = cur.filter(|&(_, y)| y >= self.left_h);
+        } else {
+            out.push(pane);
+        }
         (out, cur)
     }
 }
@@ -1393,6 +1428,110 @@ mod tests {
         assert_eq!(app.region(56, 5), Region::Cols);
         app.set_view(ViewMode::Raw);
         assert_eq!((app.graph_cols, app.pane.w, app.pane.preview), (100, 99, None));
+    }
+
+    /// Where each surface `draw_text` makes is: (x, y, w, h).
+    fn surfaces(app: &mut App) -> Vec<(i32, i32, i32, i32)> {
+        app.draw_text().0.iter().map(|s| (s.x0, s.y0, s.w, s.h)).collect()
+    }
+
+    #[test]
+    fn a_narrow_window_gives_the_editor_the_width_and_the_graph_and_files_a_drawer() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = make_app(d.path(), &[("Home", "[[Other]]"), ("Other", "")]);
+        app.layout(46, 12); // too narrow for 16 columns beside 30
+        assert_eq!((app.pane.x0, app.pane.w, app.left_on, app.drawer), (0, 46, false, true));
+        assert_eq!((app.region(3, 3), app.region(16, 3)), (Region::Editor, Region::Editor));
+        assert_eq!(surfaces(&mut app), [(0, 0, 46, 12)]);
+        // the graph and files open over the editor, all but its status bar
+        key(&mut app, "ctrl+e");
+        assert_eq!((app.left_on, app.left_x, app.graph_cols, app.left_h, app.pane.w), (true, 0, 46, 11, 46));
+        let gr = app.graph_rows;
+        assert_eq!(gr, 6);
+        assert_eq!(
+            (app.region(3, 2), app.region(45, gr), app.region(45, 9)),
+            (Region::Graph, Region::Rows, Region::Files)
+        );
+        assert_eq!(app.region(3, 11), Region::Editor);
+        let (out, cur) = app.draw_text();
+        let at: Vec<_> = out.iter().map(|s| (s.x0, s.y0, s.w, s.h)).collect();
+        assert_eq!(at, [(0, gr, 46, 11 - gr), (0, 11, 46, 1)]); // no divider; the status bar
+        assert!(out[1].row_text(0).contains(" FILES "), "{}", out[1].row_text(0));
+        assert_eq!(cur, None);
+        // esc closes it, ctrl+g opens it on the graph, ctrl+g again closes it
+        key(&mut app, "esc");
+        assert!(!app.left_on && app.focus == Focus::Editor);
+        key(&mut app, "ctrl+g");
+        assert!(app.left_on && app.focus == Focus::Graph);
+        key(&mut app, "ctrl+g");
+        assert!(!app.left_on);
+        // a box (here a rename from the files) is over the editor, the drawer out of its way
+        key(&mut app, "ctrl+e");
+        key(&mut app, "r");
+        assert!(app.pane.prompt.is_some() && app.focus == Focus::Files && !app.left_on);
+        assert_eq!(surfaces(&mut app), [(0, 0, 46, 12)]);
+        key(&mut app, "esc");
+        assert!(app.pane.prompt.is_none() && app.left_on);
+        // a click on a note opens it, and the editor has the window again
+        let row = app.graph_rows + 1 + app.files.rows.iter().position(|r| r.key == "Other").unwrap() as i32;
+        app.on_mouse(mouse(0, true, false), 5, row, 0, 0);
+        app.on_mouse(mouse(0, false, false), 5, row, 0, 0);
+        assert_eq!(app.pane.note.as_deref(), Some("Other"));
+        assert!(!app.left_on && app.focus == Focus::Editor);
+        // one column more: beside each other again
+        app.layout(47, 12);
+        assert_eq!((app.left_on, app.drawer, app.graph_cols, app.left_h), (true, false, 16, 12));
+        assert_eq!((app.pane.x0, app.pane.w), (17, 30));
+    }
+
+    #[test]
+    fn the_drawer_divider_resizes_within_the_drawer() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = make_app(d.path(), &[("Home", "")]);
+        app.layout(40, 21);
+        key(&mut app, "ctrl+e");
+        let gr = app.graph_rows;
+        assert_eq!(gr, 11); // of the 20 rows above the status bar
+        app.on_mouse(mouse(0, true, false), 3, gr, 0, 0);
+        app.on_mouse(mouse(0, true, true), 3, 6, 0, 0);
+        app.on_mouse(mouse(0, false, false), 3, 6, 0, 0);
+        assert_eq!(app.graph_rows, 6);
+        app.on_mouse(mouse(0, true, true), 39, 5, 0, 0); // no column divider to drag
+        assert_eq!((app.graph_cols, app.dragging), (40, None));
+    }
+
+    #[test]
+    fn side_by_side_in_a_narrow_window() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = make_app(d.path(), &[("Home", "")]);
+        app.set_view(ViewMode::Split);
+        app.layout(40, 12);
+        assert_eq!((app.pane.x0, app.pane.w, app.pane.preview, app.left_on), (0, 19, Some((20, 20)), false));
+        assert_eq!(surfaces(&mut app), [(19, 0, 1, 12), (20, 0, 20, 12), (0, 0, 19, 12)]);
+        // the drawer is over both sides; the status bar below it runs the window's width
+        key(&mut app, "ctrl+e");
+        assert_eq!((app.left_x, app.graph_cols, app.left_h), (0, 40, 11));
+        assert_eq!((app.pane.x0, app.pane.w, app.pane.preview), (0, 40, None));
+        assert_eq!(surfaces(&mut app), [(0, app.graph_rows, 40, 11 - app.graph_rows), (0, 11, 40, 1)]);
+        key(&mut app, "esc");
+        assert_eq!((app.pane.w, app.pane.preview), (19, Some((20, 20))));
+        // a box has the window's width while it is open
+        key(&mut app, "ctrl+p");
+        assert_eq!((app.pane.w, app.pane.preview), (40, None));
+        key(&mut app, "esc");
+        assert_eq!((app.pane.w, app.pane.preview), (19, Some((20, 20))));
+        // wider, the raw side is still too narrow for a box, the drawer is over the rendered side
+        app.layout(56, 14);
+        key(&mut app, "ctrl+e");
+        assert_eq!((app.left_x, app.graph_cols, app.left_h, app.pane.w), (28, 28, 14, 27));
+        key(&mut app, "r");
+        assert_eq!((app.left_on, app.pane.w, app.pane.preview), (false, 56, None));
+        key(&mut app, "esc");
+        assert_eq!((app.left_on, app.pane.w, app.pane.preview), (true, 27, None));
+        // and with room for a box on the raw side, the drawer stays beside it
+        app.layout(61, 14);
+        key(&mut app, "r");
+        assert_eq!((app.left_on, app.pane.w), (true, 30));
     }
 
     #[test]
