@@ -131,7 +131,6 @@ impl Search {
                 (self.next, self.pos, self.line) = (self.next + 1, 0, 0);
                 continue;
             }
-            // whole lines, about `left` bytes of them
             let from = self.pos;
             let end = from.saturating_add(left).min(text.len());
             let end = text.as_bytes()[end..].iter().position(|&b| b == b'\n').map_or(text.len(), |i| end + i);
@@ -163,8 +162,6 @@ impl Search {
     /// the lines. Returns true when MAX_HITS were found and there is another.
     fn search_lines(&mut self, id: &str, chunk: &str) -> bool {
         let needle = self.needle.clone();
-        // Ignoring case, the chunk is searched lowercased when that keeps its characters where
-        // they are (else line by line: a line that lowercasing changes is searched as it is).
         let folded = if self.exact {
             None
         } else if chunk.is_ascii() {
@@ -174,11 +171,10 @@ impl Search {
         };
         let per_line = !self.exact && folded.is_none();
         let hay = folded.as_deref().unwrap_or(chunk);
-        let mut at = 0; // where the next line starts in the chunk
-        let mut counted = 0; // newlines counted up to here
+        let mut at = 0;
+        let mut counted = 0;
         let mut line = self.line;
         while at <= chunk.len() {
-            // the next line with a match
             let (ls, le, matches) = if per_line {
                 let le = chunk[at..].find('\n').map_or(chunk.len(), |i| at + i);
                 let found = line_matches(&chunk[at..le], &needle);
@@ -249,7 +245,6 @@ fn line_matches(line: &str, needle: &str) -> Vec<(usize, usize)> {
     if low.chars().count() != line.chars().count() {
         return all_matches(line, needle);
     }
-    // the same characters, of other lengths: from character counts back to bytes in `line`
     let starts: Vec<usize> = line.char_indices().map(|(i, _)| i).chain([line.len()]).collect();
     let chars_before = |i: usize| low[..i].chars().count();
     all_matches(&low, needle).into_iter().map(|(a, b)| (starts[chars_before(a)], starts[chars_before(b)])).collect()
@@ -310,7 +305,6 @@ mod tests {
         assert_eq!(search(&v, "apple", None).hits.len(), 3);
         assert_eq!(search(&v, "Apple", None).hits.iter().map(|h| h.line).collect::<Vec<_>>(), [0]);
         assert_eq!(search(&v, "PPL", None).hits.iter().map(|h| h.line).collect::<Vec<_>>(), [2]);
-        // plain text, not a pattern
         let (_d, v) = vault(&[("n", "a.b\naxb\n(x)*")]);
         assert_eq!(search(&v, "a.b", None).hits.len(), 1);
         assert_eq!(search(&v, "(x)*", None).hits.len(), 1);
@@ -322,7 +316,6 @@ mod tests {
         let (_d, v) = vault(&[("n", "Straße ÉTÉ été\nİstanbul été\nKelvin \u{212a}m\nȺb été")]);
         let s = search(&v, "été", None);
         let got: Vec<_> = s.hits.iter().map(|h| (h.line, h.col, h.snippet.marks.clone())).collect();
-        // İ lowercases to two characters: that line is searched as it is (as vim does)
         assert_eq!(got, [(0, 8, vec![(8, 13), (14, 19)]), (1, 10, vec![(10, 15)]), (3, 4, vec![(4, 9)])]);
         assert_eq!(s.hits[0].snippet.text, "Straße ÉTÉ été");
         assert_eq!(search(&v, "km", None).hits.iter().map(|h| (h.line, h.col)).collect::<Vec<_>>(), [(2, 7)]);
@@ -353,7 +346,7 @@ mod tests {
         assert_eq!(sn.text.chars().count(), BEFORE + AFTER);
         assert_eq!(sn.text.find("needle"), Some(BEFORE * 2));
         assert_eq!(sn.marks[0], (BEFORE * 2, BEFORE * 2 + 6));
-        assert_eq!(sn.marks.len(), 1 + (AFTER - 6) / 9 + 1); // the last one cut at the end
+        assert_eq!(sn.marks.len(), 1 + (AFTER - 6) / 9 + 1);
         assert!(sn.marks.iter().all(|&(a, b)| a < b && b <= sn.text.len()));
     }
 

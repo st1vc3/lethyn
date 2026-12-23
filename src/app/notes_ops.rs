@@ -50,7 +50,7 @@ impl App {
     /// The answer to a prompt. On success the prompt closes; on failure it shows why.
     pub(super) fn answer(&mut self, kind: PromptKind, input: &str) {
         if !matches!(kind, PromptKind::Utf8 { .. }) {
-            self.save(); // file operations work on what is on disk
+            self.save();
         }
         let result: std::io::Result<String> = match kind {
             PromptKind::Utf8 { .. } => self.save_as_utf8(),
@@ -132,7 +132,6 @@ impl App {
                 self.graph.set_active(Some(new));
             }
         }
-        // The open note's own links may have been rewritten on disk.
         if let Some(note) = self.pane.note.clone()
             && let Some(text) = self.vault.notes.get(&note).map(|n| n.text.clone())
             && text != self.pane.doc.text()
@@ -154,6 +153,6 @@ fn open_file(path: &std::path::Path) -> std::io::Result<()> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()?;
-    std::thread::spawn(move || child.wait()); // no zombie left behind
+    std::thread::spawn(move || child.wait());
     Ok(())
 }

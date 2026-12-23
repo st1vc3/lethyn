@@ -70,8 +70,6 @@ fn line(x0: f64, y0: f64, x1: f64, y1: f64) -> Option<Path> {
     pb.finish()
 }
 
-// --- fonts -----------------------------------------------------------------------------------
-
 struct Face {
     face: rustybuzz::Face<'static>,
     upem: f32,
@@ -102,10 +100,7 @@ const EMOJI: &[&str] = &["Apple Color Emoji", "Noto Color Emoji"];
 
 fn load_face(db: &mut fontdb::Database, family: &str) -> Option<Face> {
     let id = db.query(&fontdb::Query { families: &[fontdb::Family::Name(family)], ..Default::default() })?;
-    // Font files are mapped, not read: the emoji font alone is ~200 MB, and only the glyphs drawn
-    // are ever paged in. Safety: system font files are not modified while we run.
     let (data, index) = unsafe { db.make_shared_face_data(id) }?;
-    // Fonts live for the whole process; leaking keeps the shaping faces borrow-free.
     let data: &'static [u8] = (*Box::leak(Box::new(data))).as_ref().as_ref();
     let face = rustybuzz::Face::from_slice(data, index)?;
     let upem = face.units_per_em() as f32;
@@ -119,7 +114,6 @@ fn fonts() -> &'static Fonts {
         db.load_system_fonts();
         let mut faces: Vec<Face> = FAMILIES.iter().find_map(|f| load_face(&mut db, f)).into_iter().collect();
         if faces.is_empty() {
-            // Any sans-serif the system has.
             let id = db.query(&fontdb::Query { families: &[fontdb::Family::SansSerif], ..Default::default() });
             let name = id.and_then(|id| db.face(id)).and_then(|f| f.families.first().map(|(n, _)| n.clone()));
             faces.extend(name.and_then(|n| load_face(&mut db, &n)));
@@ -187,8 +181,6 @@ fn shape_with(text: &str, features: &[rustybuzz::Feature], join_spaces: bool) ->
         return Layout { glyphs, advance: 0.0 };
     }
     let emoji = fonts().emoji;
-    // Runs of characters that the same face covers: the emoji font for emoji, else the first
-    // face that has the glyph.
     let face_for = |c: char, next: Option<char>| {
         if let Some(e) = emoji.filter(|&e| emoji_presentation(c, next) && faces[e].face.glyph_index(c).is_some()) {
             return e;
@@ -200,7 +192,6 @@ fn shape_with(text: &str, features: &[rustybuzz::Feature], join_spaces: bool) ->
     while let Some(c) = chars.next() {
         let f = face_for(c, chars.peek().copied());
         match runs.last_mut() {
-            // Spaces join the run before them, except an emoji's: the emoji font's space is wide.
             Some((g, s))
                 if *g == f
                     || (join_spaces && c.is_whitespace() && Some(*g) != emoji)
@@ -245,8 +236,6 @@ impl rustybuzz::ttf_parser::OutlineBuilder for PathSink {
     }
 }
 
-// --- blur ------------------------------------------------------------------------------------
-
 /// Three box blurs approximate a Gaussian of this sigma (in place, on an alpha mask).
 fn blur(mask: &mut [u8], w: usize, h: usize, sigma: f64) {
     let ideal = (12.0 * sigma * sigma / 3.0 + 1.0).sqrt();
@@ -282,7 +271,7 @@ fn blur_rgba(data: &mut [u8], w: usize, h: usize, sigma: f64) {
 /// A rectangle with rounded corners.
 pub fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     let r = r.min(w / 2.0).min(h / 2.0);
-    let k = r * 0.447_715; // cubic approximation of a quarter circle (1 - 0.552)
+    let k = r * 0.447_715;
     let mut pb = PathBuilder::new();
     pb.move_to(x + r, y);
     pb.line_to(x + w - r, y);
@@ -363,7 +352,7 @@ fn decode_png(data: &[u8]) -> Option<Pixmap> {
             buf[..info.buffer_size()].chunks(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect()
         }
         png::ColorType::Grayscale => buf[..info.buffer_size()].iter().flat_map(|&g| [g, g, g, 255]).collect(),
-        png::ColorType::Indexed => return None, // expanded above
+        png::ColorType::Indexed => return None,
     };
     let mut pm = Pixmap::new(info.width, info.height)?;
     for (dst, src) in pm.pixels_mut().iter_mut().zip(rgba.chunks(4)) {
@@ -389,8 +378,6 @@ struct ColorGlyph {
 
 /// Glyph masks are cached per size and horizontal subpixel position (quarters of a pixel).
 const SUBPIXELS: f64 = 4.0;
-
-// --- renderer --------------------------------------------------------------------------------
 
 pub struct Renderer {
     theme: Arc<Theme>,
@@ -459,7 +446,7 @@ impl Renderer {
 
     fn glyph_mask(&mut self, fi: usize, gid: u16, size_q: u32, sub: u8) -> Option<&GlyphMask> {
         if self.masks.len() > 8000 {
-            self.masks.clear(); // sizes change while zooming; start over rather than grow forever
+            self.masks.clear();
         }
         let outlines = &mut self.outlines;
         self.masks
@@ -477,7 +464,6 @@ impl Renderer {
                 let px = size_q as f64 / 4.0;
                 let s = (px / face.upem as f64) as f32;
                 let dx = (sub as f64 / SUBPIXELS) as f32;
-                // Skia boosts the contrast of small text; a hairline outline gives glyphs the same weight.
                 let embolden = (px * 0.015) as f32;
                 let b = path.bounds();
                 let pad = 1.0 + embolden;
@@ -505,7 +491,6 @@ impl Renderer {
             .entry((gid, size_q))
             .or_insert_with(|| {
                 let px = size_q as f64 / 4.0;
-                // The smallest strike at least this big (the largest when none is), scaled down.
                 let ppem = (px.ceil() as u16).max(1);
                 let img = fonts().faces[fi].face.glyph_raster_image(rustybuzz::ttf_parser::GlyphId(gid), ppem)?;
                 if img.format != rustybuzz::ttf_parser::RasterImageFormat::PNG {
@@ -532,7 +517,6 @@ impl Renderer {
         let size_q = (px * 4.0).round().max(1.0) as u32;
         let glyphs = self.layout(text).glyphs.clone();
         for (fi, gid, gx, gy) in glyphs {
-            // Subpixel positions along the baseline, whole pixels across it (like Skia).
             let pen = x + gx as f64 * px;
             let mut xi = pen.floor();
             let mut sub = ((pen - xi) * SUBPIXELS).round() as u8;
@@ -543,7 +527,6 @@ impl Renderer {
             if Some(fi) == fonts().emoji
                 && let Some(g) = self.color_glyph(fi, gid, size_q)
             {
-                // Emoji keep their own colours; only the text's opacity applies (labels fade).
                 let paint = PixmapPaint { opacity: c.alpha(), ..PixmapPaint::default() };
                 pm.draw_pixmap(xi as i32 + g.left, yi + g.top, g.pixmap.as_ref(), &paint, Transform::identity(), None);
             } else if let Some(g) = self.glyph_mask(fi, gid, size_q, sub) {
@@ -601,7 +584,7 @@ impl Renderer {
         self.pixmap = Some(pm);
         let pm = self.pixmap.as_ref().unwrap();
         if !t.transparent {
-            return pm.data(); // premultiplied == straight when everything is opaque
+            return pm.data();
         }
         self.out.clear();
         for p in pm.pixels() {
@@ -614,9 +597,7 @@ impl Renderer {
     fn draw(&mut self, pm: &mut Pixmap, dpr: f64, f: &Frame, hud_rgb: Rgb) {
         let (width, height) = (pm.width() as f64, pm.height() as f64);
 
-        // --- edges -------------------------------------------------------------------------
         if !f.edges.is_empty() {
-            // One paint per (colour, width), drawn in order of alpha; see raster.rs.
             let mut batches: Vec<(Rgba, f64, Vec<[f64; 4]>)> = vec![];
             let mut index: HashMap<[u64; 5], usize> = HashMap::new();
             for (s, col, w) in &f.edges {
@@ -646,7 +627,6 @@ impl Renderer {
             pm.stroke_path(&path, &paint(color(*col, None)), &stroke, Transform::identity(), None);
         }
 
-        // --- nodes -------------------------------------------------------------------------
         for &i in &f.order {
             let (r, rgba) = (f.nodes_r[i], f.nodes_rgba[i]);
             if r <= 0.05 || rgba[3] < 1.0 {
@@ -676,13 +656,11 @@ impl Renderer {
             pm.stroke_path(&path, &paint(color(col, None)), &stroke, Transform::identity(), None);
         }
 
-        // --- labels ------------------------------------------------------------------------
         for (s, cx, y, px, col) in &f.labels {
             let w = self.text_width(s, *px);
             self.draw_text(pm, s, cx - w / 2.0, *y, *px, color(*col, None));
         }
 
-        // --- HUD ---------------------------------------------------------------------------
         for (text, x, y, px, title) in self.hud_layout(f, width, height, dpr) {
             let c = rgb_f(if title { f.title_rgb } else { hud_rgb });
             self.draw_text(pm, text, x, y, px, color([c[0], c[1], c[2], 255.0], None));
@@ -699,8 +677,6 @@ impl Renderer {
     ) -> Vec<(&'f str, f64, f64, f64, bool)> {
         let (hud, title, pad) = (11.0 * dpr, 12.0 * dpr, 10.0 * dpr);
         let room = width - 2.0 * pad;
-        // In a narrow graph a text shows in full, or its first part ("Home", "34 notes"), or not
-        // at all: the focused note's on the right first, the counts in what is left of the row.
         let first = |s: &'f str| s.split(" · ").next().unwrap_or(s).trim_end();
         let mut pick = |s: &'f str, room: f64| {
             [s, first(s)]
@@ -782,19 +758,17 @@ mod tests {
 
     #[test]
     fn emoji_sequences_are_one_colour_glyph_and_symbols_stay_text() {
-        let Some(e) = fonts().emoji else { return }; // no emoji font installed (e.g. a bare Linux machine)
+        let Some(e) = fonts().emoji else { return };
         let faces = |text: &str| shape(text).glyphs.iter().map(|g| g.0).collect::<Vec<_>>();
         for seq in ["🚀", "👩\u{200d}💻", "🇯🇵", "👍🏽", "❤\u{fe0f}"] {
             assert_eq!(faces(seq), vec![e], "{seq:?}");
         }
-        // text-style symbols, and the spaces around an emoji, stay with the text fonts
         assert!(faces("★ → ☺").iter().all(|&f| f != e));
         let rocket = faces("a 🚀 b");
         assert_eq!(rocket.iter().filter(|&&f| f == e).count(), 1, "{rocket:?}");
         let mut r = Renderer::new(Arc::new(Theme::default()));
         let one = r.text_width("🚀", 20.0);
         assert!((r.text_width("👩\u{200d}💻", 20.0) - one).abs() < 1.0);
-        // drawn in its own colours, not the label colour (a grey)
         let f =
             Frame { labels: vec![("🚀".into(), 30.0, 40.0, 30.0, [160.0, 160.0, 160.0, 255.0])], ..Frame::default() };
         let px = r.render(60, 60, 1.0, &f).to_vec();

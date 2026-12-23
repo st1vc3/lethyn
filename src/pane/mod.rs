@@ -192,20 +192,18 @@ impl EditorPane {
         }
     }
 
-    // --- document ----------------------------------------------------------------------
     pub fn load(&mut self, note: &str, text: &str) {
         if let Some(old) = self.note.replace(note.into()) {
             self.marks.insert(old, std::mem::take(&mut self.doc.marks));
         }
         self.doc = Document::new(text);
-        self.doc.marks = self.marks.remove(note).unwrap_or_default(); // (clamped to the text when used)
+        self.doc.marks = self.marks.remove(note).unwrap_or_default();
         self.doc_id += 1;
         self.saved_text = text.into();
         (self.top, self.follow) = ((0, 0), true);
         (self.completion, self.dismissed) = (None, None);
         (self.find, self.typing) = (None, None);
         if text.starts_with("# ") {
-            // land below the title, like a fresh Obsidian tab
             self.doc.move_to((2.min(self.doc.lines.len() - 1), 0), false);
             self.doc.end(false, 1 << 30);
         }
@@ -342,7 +340,6 @@ impl EditorPane {
     pub fn text_for_links(&self) -> String {
         let Some(comp) = &self.completion else { return self.doc.text() };
         let (r, c) = comp.start;
-        // The popup belongs to the line it was opened on; anything else is not a link being typed.
         let valid = self
             .doc
             .lines
@@ -361,7 +358,6 @@ impl EditorPane {
         lines.join("\n")
     }
 
-    // --- geometry ------------------------------------------------------------------------
     pub fn resize(&mut self, x0: i32, width: i32, height: i32) {
         if (x0, width, height) != (self.x0, self.w, self.h) {
             (self.x0, self.w, self.h) = (x0, width, height);
@@ -370,7 +366,6 @@ impl EditorPane {
     }
 
     pub fn text_w(&self) -> usize {
-        // at least 8 cells, but never wider than the pane
         (self.w - 6).clamp(8, self.max_width.max(8) as i32).min(self.w.max(1)) as usize
     }
 
@@ -379,7 +374,7 @@ impl EditorPane {
     }
 
     pub fn text_rows(&self) -> usize {
-        (self.h - 3).max(1) as usize // header, spacer, status
+        (self.h - 3).max(1) as usize
     }
 
     /// How many words the note has.
@@ -408,7 +403,6 @@ impl EditorPane {
     /// The block states (code, front matter, tables...) and tables of the lines, up to date.
     fn blocks(&self) -> std::cell::RefMut<'_, Blocks> {
         let mut b = self.states.borrow_mut();
-        // Keyed by the document too: every newly opened note starts again at no splices.
         let (id, splices, blocks) = &mut *b;
         if (*id, *splices) != (self.doc_id, self.doc.splices) {
             match self.doc.changed_since(*splices).filter(|_| *id == self.doc_id) {
@@ -463,7 +457,6 @@ impl EditorPane {
     }
 
     fn rows_of(&self, li: usize) -> usize {
-        // a line's source needs no highlighting to be laid out
         if self.revealed(li) {
             return wrap(&self.doc.lines[li], self.text_w()).len();
         }
@@ -491,7 +484,6 @@ impl EditorPane {
     /// The row `n` rows down (up when negative) from `(li, sub)`, and how many it went.
     fn advance_by(&self, (mut li, mut sub): (usize, usize), n: isize) -> ((usize, usize), isize) {
         let lines = self.doc.lines.len();
-        // A position from before the text changed (e.g. reloaded shorter) starts at its line's top.
         if li >= lines {
             (li, sub) = (lines - 1, 0);
         }
@@ -499,7 +491,6 @@ impl EditorPane {
             sub = 0;
         }
         let mut went = 0;
-        // going down asks for the rows of a line only as far as it goes
         let ahead = |li: usize, k: usize| self.rows_until(li, &|s| s.len() > k + n.unsigned_abs());
         let (mut starts, mut done) = ahead(li, sub + 1);
         while went < n {
@@ -555,8 +546,6 @@ impl EditorPane {
     fn clamp_top(&mut self) {
         let r = self.doc.lines.len() - 1;
         let third = (self.text_rows() / 3) as isize;
-        // the end shows a third of the way down at most; going down from the top tells (and
-        // wraps a long line only as far as the screen shows it)
         if self.top.0 > r || self.advance_by(self.top, third).1 < third {
             let last = (r, self.rows_of(r) - 1);
             self.top = self.top.min(self.advance(last, -third));
@@ -603,19 +592,16 @@ impl EditorPane {
         (self.doc.cur, self.doc.anchor) = (cur, anchor);
     }
 
-    // --- input ---------------------------------------------------------------------------
-
     /// Editing keys. Returns what the app should do: copy to the clipboard, or a vim command.
     pub fn on_key(&mut self, vault: &Vault, ev: &Event) -> Vec<Out> {
         self.follow = true;
-        self.last_click = NO_CLICK; // a key between two clicks: not a double-click
+        self.last_click = NO_CLICK;
         let key = match ev {
             Event::Paste(text) if self.vim.as_ref().is_some_and(|v| v.mode == Mode::Replace) => {
                 self.vim.as_mut().unwrap().paste(&mut self.doc, text);
                 return vec![];
             }
             Event::Paste(text) => {
-                // a link's name is one line: lines pasted into one keep the link whole
                 let text = if self.open_link().is_some() && text.contains(['\n', '\r']) {
                     text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
                 } else {
@@ -629,7 +615,6 @@ impl EditorPane {
             _ => return vec![],
         };
         if self.vim.as_ref().is_some_and(|v| v.mode == Mode::Replace && v.cmdline.is_none()) {
-            // vim's replace mode: the keys that move the cursor in insert mode move it here too
             let from = self.doc.cur;
             if self.move_key(key, false) {
                 self.vim.as_mut().unwrap().replace_moved(&mut self.doc, from);
@@ -660,7 +645,7 @@ impl EditorPane {
         if key == "esc"
             && let Some(v) = self.vim.as_mut()
         {
-            v.leave_insert(&mut self.doc); // insert -> normal
+            v.leave_insert(&mut self.doc);
             self.completion = None;
             return vec![];
         }
@@ -668,9 +653,7 @@ impl EditorPane {
             && let Some((_, end)) = self.open_link()
         {
             match key {
-                // a name has no brackets: `[[` in a link would only nest it
                 "[" => return vec![],
-                // the link is done (nothing to complete, or an alias or heading closed the popup): step out
                 "enter" => {
                     self.doc.move_to((self.doc.cur.0, end + 2), false);
                     self.update_completion(vault);
@@ -721,7 +704,7 @@ impl EditorPane {
                 let mut text = doc.selected_text();
                 if !had_selection {
                     let r = doc.cur.0;
-                    text = format!("{}\n", doc.lines[r]); // no selection: whole line, like most editors
+                    text = format!("{}\n", doc.lines[r]);
                     if key == "ctrl+x" {
                         let end = if r + 1 < doc.lines.len() { (r + 1, 0) } else { (r, doc.lines[r].len()) };
                         doc.replace((r, 0), end, "", EditKind::Other);
@@ -781,7 +764,7 @@ impl EditorPane {
     /// A key in vim's normal, visual or command-line mode.
     fn vim_key(&mut self, vault: &Vault, key: &str) -> Vec<Out> {
         if matches!(key, "ctrl+e" | "ctrl+y") && self.vim.as_ref().is_some_and(|v| v.cmdline.is_none()) {
-            self.scroll(if key == "ctrl+e" { 1 } else { -1 }); // the view moves, the cursor stays
+            self.scroll(if key == "ctrl+e" { 1 } else { -1 });
             return vec![];
         }
         let page = self.text_rows();
@@ -818,7 +801,7 @@ impl EditorPane {
             return None;
         }
         if m.wheel != 0 {
-            self.last_click = NO_CLICK; // other text is under the mouse now
+            self.last_click = NO_CLICK;
             self.scroll(-3 * m.wheel as isize);
             return None;
         }
@@ -870,7 +853,6 @@ impl EditorPane {
                 self.toggle_task(task);
                 return None;
             }
-            // By cell: the first click shows the line's source, which moves the text under the mouse.
             if now - self.last_click.0 < 0.35 && self.last_click.1 == (col, row) {
                 self.doc.select_word(self.last_click.2);
                 self.last_click = NO_CLICK;
@@ -922,10 +904,10 @@ impl EditorPane {
             return None;
         }
         if self.picker.is_some() && m.press && !m.motion {
-            self.picker = None; // a click elsewhere closes it
+            self.picker = None;
         }
         if self.grep.is_some() && m.press && !m.motion {
-            self.close_grep(); // a click elsewhere closes it
+            self.close_grep();
             return None;
         }
         if self.switcher.is_some() || self.prompt.is_some() || self.picker.is_some() {
@@ -1061,8 +1043,6 @@ mod tests {
         Mouse::new(0, 0, 0, true, false, 0)
     }
 
-    // --- keys --------------------------------------------------------------------------
-
     #[test]
     fn live_preview_renders_all_but_the_cursor_line() {
         let (_d, v) = vault();
@@ -1070,8 +1050,8 @@ mod tests {
         p.view = ViewMode::Live;
         let s = draw(&mut p, &v);
         assert!(s.row_text(2).contains("**a** [[Home]]") && s.row_text(3).contains("b Home"));
-        assert_eq!(p.pos_at(p.text_x() + 2, 3), (1, 8)); // the rendered link's H, in the source
-        p.focused = false; // the graph or the files have the keyboard
+        assert_eq!(p.pos_at(p.text_x() + 2, 3), (1, 8));
+        p.focused = false;
         let s = draw(&mut p, &v);
         assert!(s.row_text(2).contains("a Home"));
     }
@@ -1094,7 +1074,7 @@ mod tests {
         p.view = ViewMode::Live;
         let s = draw(&mut p, &v);
         assert_eq!([s.row_text(3).trim(), s.row_text(4).trim(), s.row_text(5).trim()], ["a │ b", "──┼──", "c │ 1"]);
-        p.doc.move_to((3, 0), false); // on one row: the whole table shows its source
+        p.doc.move_to((3, 0), false);
         let s = draw(&mut p, &v);
         assert_eq!([s.row_text(3).trim(), s.row_text(5).trim()], ["| a | b |", "| **c** | 1 |"]);
     }
@@ -1105,9 +1085,9 @@ mod tests {
         let mut p = pane_sized(&v, "x\n[[Home|abcdefghij]]", (0, 0), 20, 10);
         p.view = ViewMode::Live;
         assert_eq!(p.text_w(), 14);
-        assert_eq!(p.rows_of(1), 1); // "abcdefghij"
+        assert_eq!(p.rows_of(1), 1);
         p.doc.move_to((1, 0), false);
-        assert_eq!(p.rows_of(1), 2); // its 19-character source
+        assert_eq!(p.rows_of(1), 2);
     }
 
     #[test]
@@ -1138,7 +1118,7 @@ mod tests {
     fn motion_keys() {
         let (_d, v) = vault();
         for (k, cur, expect) in [
-            ("home", (0, 6), (0, 2)), // smart home: first non-blank
+            ("home", (0, 6), (0, 2)),
             ("end", (0, 0), (0, 9)),
             ("ctrl+home", (1, 3), (0, 0)),
             ("ctrl+end", (0, 0), (1, 4)),
@@ -1244,8 +1224,6 @@ mod tests {
         assert!(p.doc.text() == "ab" && !p.follow);
     }
 
-    // --- completion --------------------------------------------------------------------
-
     #[test]
     fn completion_navigation_and_ambiguous_names_link_by_path() {
         let (_d, v) = vault();
@@ -1253,7 +1231,7 @@ mod tests {
         typed(&mut p, &v, "[[dune");
         assert_eq!(p.completion.as_ref().unwrap().items[..2], ["Books/Dune", "Notes/Dune"]);
         keys(&mut p, &v, &["down", "enter"]);
-        assert_eq!(p.doc.text(), "[[Notes/Dune]]"); // two notes named Dune: the path disambiguates
+        assert_eq!(p.doc.text(), "[[Notes/Dune]]");
     }
 
     #[test]
@@ -1264,7 +1242,7 @@ mod tests {
         keys(&mut p, &v, &["esc"]);
         assert!(p.completion.is_none());
         typed(&mut p, &v, "m");
-        assert!(p.completion.is_none()); // same link: stays dismissed
+        assert!(p.completion.is_none());
         keys(&mut p, &v, &["end", " "]);
         typed(&mut p, &v, "[[cri");
         assert!(p.completion.is_some());
@@ -1318,10 +1296,9 @@ mod tests {
             assert!(p.completion.is_none(), "{typing}");
             keys(&mut p, &v, &["enter"]);
             assert_eq!((p.doc.text().as_str(), p.doc.cur), (file, (0, file.len())), "{typing}");
-            keys(&mut p, &v, &["enter"]); // out of the link, enter is a new line again
+            keys(&mut p, &v, &["enter"]);
             assert_eq!(p.doc.lines.len(), 2);
         }
-        // the popup takes enter while it has something to take
         let mut p = pane(&v, "", (0, 0));
         typed(&mut p, &v, "[[crim");
         keys(&mut p, &v, &["enter"]);
@@ -1337,7 +1314,6 @@ mod tests {
         assert_eq!(p.completion.as_ref().unwrap().start, (0, 2));
         p.on_key(&v, &Event::Paste("one\n  two \r\n\nthree\n".into()));
         assert_eq!((p.doc.text().as_str(), p.doc.cur), ("[[one two three]]", (0, 15)));
-        // outside a link, a paste keeps its lines and brackets work as ever
         let mut p = pane(&v, "", (0, 0));
         p.on_key(&v, &Event::Paste("a\nb [".into()));
         typed(&mut p, &v, "[");
@@ -1358,7 +1334,6 @@ mod tests {
         assert_eq!(fit_message(msg, 58), "Changed on disk: that version is “Home (confl…-22 110013)”");
         assert_eq!(fit_message(msg, 40), "Changed on disk: that version is “Home…");
         assert_eq!(fit_message("Saved /a/long/path/to/a/file.png", 12), "Saved /a/lo…");
-        // the end cut after a whole word, where that keeps most of the room
         assert_eq!(fit_message("“Home” is UTF-8 already", 18), "“Home” is UTF-8…");
         assert_eq!(fit_message("hold Esc for all keys", 17), "hold Esc for all…");
         assert_eq!(fit_message("hold Esc for all keys", 18), "hold Esc for all…");
@@ -1367,7 +1342,6 @@ mod tests {
         assert_eq!(fit_input("a long query", 8), "…g query");
         assert_eq!(fit_input("日本語のノート", 6), "…ート");
 
-        // in a 60-column pane, the status bar shows it whole but for the name's middle
         let (_d, v) = vault();
         let mut p = pane_sized(&v, "", (0, 0), 60, 20);
         p.flash(msg);
@@ -1380,8 +1354,6 @@ mod tests {
             "{status}"
         );
     }
-
-    // --- switcher ----------------------------------------------------------------------
 
     fn sw_keys(p: &mut EditorPane, v: &Vault, ks: &[&str]) {
         for k in ks {
@@ -1406,7 +1378,7 @@ mod tests {
         sw_keys(&mut p, &v, &["tab", "down", "shift+tab"]);
         assert_eq!(p.switcher.as_ref().unwrap().sel, 1);
         sw_keys(&mut p, &v, &["up", "up"]);
-        assert_eq!(p.switcher.as_ref().unwrap().sel, n - 1); // wraps around
+        assert_eq!(p.switcher.as_ref().unwrap().sel, n - 1);
         assert_eq!(p.switcher_key(&v, &key("esc")), None);
         assert!(p.switcher.is_none());
     }
@@ -1439,11 +1411,9 @@ mod tests {
         p.open_switcher(&v, false);
         draw(&mut p, &v);
         let h = p.h;
-        click(&mut p, &v, 0, h - 2, plain()); // outside the box closes it
+        click(&mut p, &v, 0, h - 2, plain());
         assert!(p.switcher.is_none());
     }
-
-    // --- mouse -------------------------------------------------------------------------
 
     #[test]
     fn wheel_scrolls_without_moving_the_cursor() {
@@ -1594,9 +1564,9 @@ mod tests {
         }
         p.prompt.as_mut().unwrap().error = "taken".into();
         p.prompt_key(&key("d"));
-        assert!(p.prompt.as_ref().unwrap().error.is_empty()); // typing clears the error
+        assert!(p.prompt.as_ref().unwrap().error.is_empty());
         assert_eq!(p.prompt_key(&key("enter")), Some((PromptKind::NewFolder(String::new()), "Acd".into())));
-        assert!(p.prompt.is_some()); // the app closes it once the folder exists
+        assert!(p.prompt.is_some());
         let s = draw(&mut p, &v);
         assert!((0..20).any(|y| s.row_text(y).contains("› Acd")));
         p.prompt_key(&key("esc"));
@@ -1622,16 +1592,16 @@ mod tests {
         let (_d, v) = vault();
         let mut p = vim_pane("hello");
         assert!(draw(&mut p, &v).row_text(19).contains(" NORMAL "));
-        assert_eq!(p.cursor_shape(), 2); // block
+        assert_eq!(p.cursor_shape(), 2);
         keys(&mut p, &v, &["i"]);
         assert!(draw(&mut p, &v).row_text(19).contains(" INSERT "));
-        assert_eq!(p.cursor_shape(), 5); // bar
+        assert_eq!(p.cursor_shape(), 5);
         keys(&mut p, &v, &["esc", "v", "l"]);
         assert!(draw(&mut p, &v).row_text(19).contains(" VISUAL "));
         let s = draw(&mut p, &v);
         let tx = p.text_x() as usize;
         let sel = s.rows[2][tx..tx + 3].iter().filter(|(_, st)| st.bg == Theme::default().selection).count();
-        assert_eq!(sel, 2); // visual mode covers the character under the cursor too
+        assert_eq!(sel, 2);
         keys(&mut p, &v, &["esc", ":", "w"]);
         let s = draw(&mut p, &v);
         let status = s.row_text(19);
@@ -1640,14 +1610,14 @@ mod tests {
         keys(&mut p, &v, &["esc", "q", "a", "R"]);
         let status = draw(&mut p, &v).row_text(19);
         assert!(status.contains(" REPLACE  recording @a "), "{status:?}");
-        assert_eq!(p.cursor_shape(), 3); // underline
+        assert_eq!(p.cursor_shape(), 3);
     }
 
     #[test]
     fn vim_normal_mode_types_nothing_and_autocomplete_waits_for_insert() {
         let (_d, v) = vault();
         let mut p = vim_pane("");
-        typed(&mut p, &v, "[["); // normal mode: commands, not text
+        typed(&mut p, &v, "[[");
         assert!(p.doc.text().is_empty() && p.completion.is_none());
         keys(&mut p, &v, &["i"]);
         typed(&mut p, &v, "[[cri");
@@ -1686,7 +1656,7 @@ mod tests {
         p.doc.move_to((3, 10), true);
         let s = draw(&mut p, &v);
         assert_eq!(s.row_text(3).trim(), "code");
-        assert!((0..20).filter(|&y| s.row_text(y).contains("word")).count() > 1); // soft-wrapped
+        assert!((0..20).filter(|&y| s.row_text(y).contains("word")).count() > 1);
         let selected: Vec<_> = s.rows[3].iter().filter(|(ch, _)| *ch == 'c').map(|(_, st)| st.bg).collect();
         assert!(!selected.is_empty() && selected[0] != s.rows[3][0].1.bg);
     }
@@ -1701,10 +1671,10 @@ mod tests {
         let s = draw(&mut p, &v);
         let bgs: Vec<_> = s.rows.iter().flatten().map(|(_, st)| st.bg).collect();
         assert!(bgs.contains(&None) && !bgs.contains(&Some(Theme::default().background)));
-        assert_eq!(s.rows[9][0].1.bg, None); // status bar: "none" = the window background
+        assert_eq!(s.rows[9][0].1.bg, None);
         let y = (0..10).find(|&y| s.row_text(y).contains("and [[x]]")).unwrap();
         let code = s.rows[y].iter().find(|(ch, _)| *ch == 'c').unwrap().1;
-        assert_eq!(code.bg, Theme::default().code_background); // highlights keep their colour
+        assert_eq!(code.bg, Theme::default().code_background);
     }
 
     #[test]
@@ -1731,36 +1701,33 @@ mod tests {
         p.open_find(&v);
         assert!(draw(&mut p, &v).row_text(19).contains(" FIND "));
         find_keys(&mut p, &v, &["f", "o", "o"]);
-        assert_eq!(p.doc.cur, (1, 4)); // the next match from where the find began
+        assert_eq!(p.doc.cur, (1, 4));
         find_keys(&mut p, &v, &["down", "down"]);
         let s = draw(&mut p, &v);
         assert_eq!(p.doc.cur, (0, 0));
         assert!(s.row_text(19).contains("1 of 3 · from the top"), "{}", s.row_text(19));
         find_keys(&mut p, &v, &["up"]);
         assert!(draw(&mut p, &v).row_text(19).contains("3 of 3 · from the bottom"));
-        find_keys(&mut p, &v, &["shift+enter"]); // the one before, and close
+        find_keys(&mut p, &v, &["shift+enter"]);
         assert_eq!((p.doc.cur, p.find.is_none()), ((1, 4), true));
-        // again, with the last search selected: typing replaces it, backspace clears it
         p.open_find(&v);
         assert_eq!((p.find.as_ref().unwrap().query.as_str(), p.doc.cur), ("foo", (2, 5)));
         find_keys(&mut p, &v, &["b"]);
         assert_eq!((p.find.as_ref().unwrap().query.as_str(), p.doc.cur), ("b", (1, 0)));
-        find_keys(&mut p, &v, &["esc"]); // back where it began
+        find_keys(&mut p, &v, &["esc"]);
         assert_eq!((p.doc.cur, p.find.is_none()), ((1, 4), true));
         p.open_find(&v);
         find_keys(&mut p, &v, &["backspace"]);
         assert_eq!(p.find.as_ref().unwrap().query, "");
-        find_keys(&mut p, &v, &["ctrl+f"]); // empty: the last search again
+        find_keys(&mut p, &v, &["ctrl+f"]);
         assert_eq!(p.find.as_ref().unwrap().query, "foo");
-        find_keys(&mut p, &v, &["z", "enter"]); // nothing found: the cursor stays
+        find_keys(&mut p, &v, &["z", "enter"]);
         assert_eq!((p.doc.cur, p.message.as_str()), ((1, 4), "Not found: z"));
-        // a selection comes back with esc
         p.doc.move_to((0, 0), false);
         p.doc.move_to((0, 3), true);
         p.open_find(&v);
         find_keys(&mut p, &v, &["o", "n", "e", "esc"]);
         assert_eq!(p.doc.selection(), Some(((0, 0), (0, 3))));
-        // a paste takes the place of the last search, its first line
         p.open_find(&v);
         p.find_key(&Event::Paste("bar\r\nmore".into()));
         assert_eq!((p.find.as_ref().unwrap().query.as_str(), p.doc.cur), ("bar", (1, 0)));
@@ -1798,7 +1765,7 @@ mod tests {
             p.on_key(&v, &key(k));
         }
         let s = draw(&mut p, &v);
-        assert_eq!(p.doc.cur, (0, 0)); // the cursor waits for enter
+        assert_eq!(p.doc.cur, (0, 0));
         assert!(p.top.0 > 100 && (2..19).any(|y| s.row_text(y).contains("line 150")));
         assert!(s.row_text(19).contains("1 of 1"));
         p.on_key(&v, &key("esc"));
@@ -1810,7 +1777,7 @@ mod tests {
         let s = draw(&mut p, &v);
         assert_eq!(p.doc.cur, (150, 5));
         assert!(s.row_text(19).contains("/150 1 of 1"), "{}", s.row_text(19));
-        p.on_key(&v, &key("x")); // an edit puts the matches out
+        p.on_key(&v, &key("x"));
         assert!(!draw(&mut p, &v).row_text(19).contains("/150"));
     }
 
@@ -1831,12 +1798,12 @@ mod tests {
         }
         assert!(draw(&mut p, &v).row_text(23).contains("1 of 1") && p.doc.cur == (99_999, 0));
         crate::editor::READ.set(0);
-        find_keys(&mut p, &v, &[" ", "h"]); // only the line found is read again
+        find_keys(&mut p, &v, &[" ", "h"]);
         let read = crate::editor::READ.get();
         assert!(read < 20_000, "read {read}");
         assert_eq!(p.doc.cur, (99_999, 0));
 
-        let line = "the quick brown fox jumps. ".repeat(40_000); // a megabyte
+        let line = "the quick brown fox jumps. ".repeat(40_000);
         let mut p = pane_sized(&v, &format!("# Long\n\n{line}\n\nend fox"), (2, line.len() / 2), 80, 24);
         p.open_find(&v);
         for c in ["f", "o", "x"] {
@@ -1851,7 +1818,7 @@ mod tests {
         let lit = (2..23).filter(|&y| s.rows[y as usize].iter().any(|c| c.1.bg == t.search_match)).count();
         assert!(lit > 15, "matches on {lit} rows");
         crate::editor::READ.set(0);
-        draw(&mut p, &v); // drawing reads what shows
+        draw(&mut p, &v);
         assert!(crate::editor::READ.get() < 50_000, "{}", crate::editor::READ.get());
     }
 }

@@ -47,7 +47,6 @@ impl Coverage {
         }
         let (ux, uy) = (dx / len, dy / len);
         let hw = width / 2.0;
-        // Pixels within half a pixel of the band can be partly covered.
         let reach = hw + 0.5;
         let ymin = (y0.min(y1) - reach - 1.0).floor().max(0.0) as usize;
         let ymax = ((y0.max(y1) + reach + 1.0).ceil().max(0.0) as usize).min(self.h);
@@ -59,7 +58,6 @@ impl Coverage {
         let (mut dx0, mut dy0, mut dx1, mut dy1) = (usize::MAX, usize::MAX, 0, 0);
         for y in ymin..ymax {
             let py = y as f64 + 0.5 - y0;
-            // Distance across the line: -uy * px + ux * py; along it: ux * px + uy * py.
             let Some((a0, a1)) = solve(-uy, ux * py, -reach, reach) else { continue };
             let Some((b0, b1)) = solve(ux, uy * py, -0.5, len + 0.5) else { continue };
             let from = (a0.max(b0) + x0 - 0.5).floor().max(xlo);
@@ -140,7 +138,6 @@ pub fn disc(pm: &mut Pixmap, cx: f64, cy: f64, r: f64, color: Color) {
         let dy = y as f64 + 0.5 - cy;
         for x in x0 as usize..x1 as usize {
             let dx = x as f64 + 0.5 - cx;
-            // Coverage falls off over the pixel on the rim; tiny discs keep their area.
             let k = ((r + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0).min(r * r * std::f64::consts::PI) * 255.0
                 + 0.5) as u32;
             if k == 0 {
@@ -170,7 +167,7 @@ mod tests {
     #[test]
     fn horizontal_line_covers_its_rows_fully_and_nothing_else() {
         let mut c = cov(20, 10);
-        c.segment(2.0, 5.0, 18.0, 5.0, 2.0); // rows 4 and 5, columns 2..18
+        c.segment(2.0, 5.0, 18.0, 5.0, 2.0);
         for y in 0..10 {
             for x in 0..20 {
                 let v = c.data[y * 20 + x];
@@ -187,7 +184,7 @@ mod tests {
         let total: f64 = c.data.iter().map(|&v| v as f64 / 255.0).sum();
         let expected = 30.0 * 2f64.sqrt() * 1.5;
         assert!((total / expected - 1.0).abs() < 0.05, "{total} vs {expected}");
-        assert!(c.data.iter().any(|&v| v > 0 && v < 255)); // anti-aliased
+        assert!(c.data.iter().any(|&v| v > 0 && v < 255));
     }
 
     #[test]
@@ -199,7 +196,7 @@ mod tests {
         assert!((total / expected - 1.0).abs() < 0.03, "{total} vs {expected}");
         assert_eq!(pm.data()[(20 * 40 + 20) * 4 + 3], 255);
         assert!(pm.data().chunks(4).any(|p| p[3] > 0 && p[3] < 255));
-        disc(&mut pm, -50.0, f64::NAN, 3.0, Color::WHITE); // off-screen and invalid: nothing
+        disc(&mut pm, -50.0, f64::NAN, 3.0, Color::WHITE);
     }
 
     #[test]
@@ -212,7 +209,7 @@ mod tests {
         c.segment(f64::NAN, 0.0, 5.0, 5.0, 1.0);
         let mut pm = Pixmap::new(20, 20).unwrap();
         c.paint(&mut pm, Color::from_rgba8(255, 0, 0, 255));
-        assert!(c.data.iter().all(|&v| v == 0)); // cleared for the next batch
+        assert!(c.data.iter().all(|&v| v == 0));
         assert_eq!(pm.data()[(9 * 20 + 9) * 4], 255);
         assert_eq!(pm.data()[(2 * 20 + 2) * 4], 0);
     }

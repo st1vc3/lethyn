@@ -206,7 +206,6 @@ fn interactive(vault: Vault, args: &Args, cfg: Config) -> Result<(), Fail> {
         TransportArg::Auto if caps.shm => Transport::Shm,
         TransportArg::Auto => Transport::Direct,
     };
-    // Whatever goes wrong in the loop, the note is saved and the terminal restored.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         main_loop(&mut app, &term, caps, transport, args, fps)
     }));
@@ -246,7 +245,6 @@ fn main_loop(
     let mut diff = ScreenDiff::default();
     let mut size = measure(term, caps.pixel_size)?;
 
-    // SIGWINCH (and SIGTERM/SIGHUP) -> self-pipe, so poll() wakes up.
     let (mut sig_r, sig_w) = UnixStream::pair()?;
     sig_r.set_nonblocking(true)?;
     for sig in [signal_hook::consts::SIGWINCH, signal_hook::consts::SIGTERM, signal_hook::consts::SIGHUP] {
@@ -257,11 +255,10 @@ fn main_loop(
         unsafe { signal_hook::low_level::register(sig, || STOP.store(true, Ordering::Relaxed)) }?;
     }
 
-    let input_log = std::env::var_os("LETHYN_INPUT_LOG"); // debugging aid: raw input bytes
+    let input_log = std::env::var_os("LETHYN_INPUT_LOG");
     let relayout = |app: &mut App, size: &mut TermSize| -> Result<(), Fail> {
         *size = measure(term, caps.pixel_size)?;
         app.layout(size.cols as i32, size.rows as i32);
-        // Scale the graph's text and strokes with the terminal font (a ~17px cell is 1x).
         let dpr = if args.dpr > 0.0 { args.dpr } else { (size.cell_h() / 17.0).clamp(1.0, 4.0) };
         let w = (app.graph_cols as f64 * size.cell_w() * render_scale).round() as u32;
         let h = (app.graph_rows as f64 * size.cell_h() * render_scale).round() as u32;
@@ -273,7 +270,6 @@ fn main_loop(
             let (col, row) = ((m.x as f64 / size.cell_w()) as i32, (m.y as f64 / size.cell_h()) as i32);
             (col, row, (m.x as f64 * render_scale).round() as i32, (m.y as f64 * render_scale).round() as i32)
         } else {
-            // cell coordinates: aim at the centre of the cell
             let gx = ((m.x as f64 + 0.5) * size.cell_w() * render_scale).round() as i32;
             let gy = ((m.y as f64 + 0.5) * size.cell_h() * render_scale).round() as i32;
             (m.x, m.y, gx, gy)
@@ -283,9 +279,9 @@ fn main_loop(
     app.key_events = caps.key_events;
     relayout(app, &mut size)?;
     term.mouse(true);
-    let mut cursor_shape = 5; // blinking bar cursor, like a GUI editor (a block in vim's normal mode)
+    let mut cursor_shape = 5;
     term.write(b"\x1b[5 q");
-    let mut overlay = false; // the cheatsheet image is up
+    let mut overlay = false;
     let frame_dt = 1.0 / fps;
     let mut last_frame = clock::now() - frame_dt;
     let mut last_split = (app.graph_cols, app.graph_rows, app.left_x, app.left_on);
@@ -297,8 +293,6 @@ fn main_loop(
             wait = wait.min((last_frame + frame_dt - clock::now()).max(0.0));
         }
         let (data, signalled) = term.read(Some(wait.max(0.0)), &[sig_r.as_fd()]);
-        // Asked to stop (hangup, terminate): first take in what was typed just before, so the
-        // save on the way out has it.
         let stop = signalled && STOP.load(Ordering::Relaxed);
         if signalled && !stop {
             let mut buf = [0u8; 1024];
@@ -318,7 +312,6 @@ fn main_loop(
             for ev in events {
                 if let Event::Mouse(m) = ev {
                     let (col, row, gx, gy) = cell_of(&m, &size);
-                    // graph pixels are from the left column's corner
                     let gx = gx - (app.left_x as f64 * size.cell_w() * render_scale).round() as i32;
                     app.on_mouse(m, col, row, gx, gy);
                     let shape = app.pointer_shape(col, row);
@@ -335,28 +328,26 @@ fn main_loop(
         if stop {
             return Ok(());
         }
-        app.tick(); // (a notice it opens may close a narrow window's drawer)
+        app.tick();
         if (app.graph_cols, app.graph_rows, app.left_x, app.left_on) != last_split {
             if !app.left_on {
-                pending_clear = true; // a narrow window folded the graph away
+                pending_clear = true;
             }
             last_split = (app.graph_cols, app.graph_rows, app.left_x, app.left_on);
             relayout(app, &mut size)?;
             full = true;
         }
-        moving = app.left_on && (moving || app.graph.wake || app.files.animating()); // folded away: idle
+        moving = app.left_on && (moving || app.graph.wake || app.files.animating());
         if !app.pane.message.is_empty() && clock::now() - app.pane.message_t > 4.0 {
             app.pane.message.clear();
         }
 
-        // The text side is redrawn on every wake-up; row diffing keeps the output small.
         let now = clock::now();
         let mut out = b"\x1b[?2026h".to_vec();
         if full {
             out.extend_from_slice(b"\x1b[2J");
             diff.invalidate();
         }
-        // Behind the cheatsheet the graph holds still, blurred.
         let sheet = app.sheet != Sheet::Closed;
         let sheet_changed = sheet != overlay;
         if sheet_changed {
@@ -365,7 +356,6 @@ fn main_loop(
         if std::mem::take(&mut pending_clear) {
             out.extend(canvas.clear());
         }
-        // A folded-away graph is neither drawn nor moved.
         if app.left_on && (full || sheet_changed || (!sheet && moving && now - last_frame >= frame_dt)) {
             let dt = (now - last_frame).min(0.1);
             if !sheet {
@@ -423,7 +413,6 @@ fn snapshot(vault: Vault, args: &Args, cfg: &Config, out: &Path) -> Result<(), F
     view.color_groups = cfg.color_folders && !args.no_groups;
     view.dot_size = cfg.dot_size;
     if ext.as_deref() == Some("gif") {
-        // The layout unfolding from its initial spiral, as an animation.
         let mut rec = Recorder::new(0.0, 30, 960, 60.0);
         let mut t = 0.0;
         for _ in 0..(args.seconds * 30.0).round() as usize {
@@ -445,7 +434,6 @@ fn snapshot(vault: Vault, args: &Args, cfg: &Config, out: &Path) -> Result<(), F
         let key = vault.resolve(open).unwrap_or_else(|| open.clone());
         view.set_active(Some(&key));
     }
-    // A second of animation, drawn like the app draws it, so colliding labels have faded.
     for _ in 0..60 {
         view.render();
         view.update(1.0 / 60.0);

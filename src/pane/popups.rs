@@ -140,9 +140,8 @@ impl EditorPane {
         let mut items = vault.search(&query, 8);
         let q = query.trim().to_lowercase();
         if !q.is_empty() && !items.iter().any(|i| vault.notes[i].name().to_lowercase() == q) {
-            items.push(String::new()); // "+ new note": linking to a note that doesn't exist yet is normal
+            items.push(String::new());
         }
-        // Enter takes the top match only if it really contains what was typed.
         let good = q.is_empty()
             || items.first().is_some_and(|i| !i.is_empty() && vault.notes[i].name().to_lowercase().contains(&q));
         let sel = if good { 0 } else { items.len().saturating_sub(1) };
@@ -165,7 +164,6 @@ impl EditorPane {
         }
         self.restart_grep(vault, true);
         if let Some(sw) = self.switcher.as_ref() {
-            // keep the highlight on the same note, so a background rescan doesn't move it
             let picked = sw.items.get(sw.sel).cloned();
             self.refresh_switcher(vault);
             let sw = self.switcher.as_mut().expect("checked above");
@@ -184,7 +182,7 @@ impl EditorPane {
             Some(nid) => {
                 let Some(note) = vault.notes.get(nid) else { return };
                 let name = note.name().to_string();
-                if vault.resolve(&name).as_ref() != Some(nid) { nid.clone() } else { name } // ambiguous: by path
+                if vault.resolve(&name).as_ref() != Some(nid) { nid.clone() } else { name }
             }
         };
         let end = if line[c..].starts_with("]]") { c + 2 } else { c };
@@ -297,7 +295,6 @@ impl EditorPane {
                 });
             }
             "shift+enter" => {
-                // create even when a note with a similar name exists
                 let sw = self.switcher.take().unwrap();
                 let q = sw.query.trim();
                 return (!q.is_empty()).then(|| Choice::Create(q.into()));
@@ -344,7 +341,6 @@ impl EditorPane {
         None
     }
 
-    // --- the view picker (F3) ----------------------------------------------------------------
     /// F3: pick how Markdown shows, starting on the view after this one (so F3 enter switches).
     pub fn open_picker(&mut self) {
         let next = ViewMode::ALL.iter().position(|&m| m == self.view.next()).unwrap_or(0);
@@ -410,7 +406,7 @@ impl EditorPane {
             let end = s.put(x + 4, yy, m.title(), st, right);
             let ax = (x + 18).max(end + 1);
             if ax + text_width(m.about()) as i32 <= x + w - 4 {
-                s.put(ax, yy, m.about(), st.fg(t.muted), None); // whole, or not in a narrow box
+                s.put(ax, yy, m.about(), st.fg(t.muted), None);
             }
             if m == self.view {
                 s.put(x + w - 3, yy, "✓", st.fg(t.accent), right);
@@ -445,7 +441,6 @@ impl EditorPane {
             s.put(cx, y + 1, hint, Style::new(t.faint, t.panel), Some(x + w - 2));
             cx
         } else {
-            // a long query shows its end, where the typing is
             let query = fit_input(&sw.query, (x + w - 3 - cx).max(1) as usize);
             s.put(cx, y + 1, &query, Style::new(t.foreground, t.panel), Some(x + w - 2))
         };
@@ -459,7 +454,6 @@ impl EditorPane {
             s.fill(x + 1, yy, w - 2, st, ' ');
             if nid.is_empty() {
                 let label = format!("+ Create “{}”", sw.query.trim());
-                // the key for it on the right, like a folder, when the label fits beside it
                 let hint = "shift+enter";
                 let hx = x + w - 3 - text_width(hint) as i32;
                 let with_hint = !sw.create_first && x + 3 + text_width(&label) as i32 + 2 <= hx;
@@ -526,7 +520,7 @@ impl EditorPane {
         let (x, y) = ((self.w - w).div_euclid(2), 2);
         self.draw_box(s, x, y, w, 5);
         let right = x + w - 2;
-        let title = fit_message(&p.title, (right - x - 2).max(0) as usize); // the name's middle goes first
+        let title = fit_message(&p.title, (right - x - 2).max(0) as usize);
         s.put(x + 2, y + 1, &title, Style::new(t.accent, t.panel).bold(true), None);
         if p.notice() {
             s.put_fit(x + 2, y + 2, &p.input, Style::new(t.foreground, t.panel), right);
@@ -543,7 +537,7 @@ impl EditorPane {
             s.put(x + 2, y + 2, &choices, Style::new(t.foreground, t.panel), Some(right))
         } else {
             let cx = s.put(x + 2, y + 2, "› ", Style::new(t.accent, t.panel).bold(true), None);
-            let input = fit_input(&p.input, (right - 1 - cx).max(1) as usize); // its end, where the typing is
+            let input = fit_input(&p.input, (right - 1 - cx).max(1) as usize);
             s.put(cx, y + 2, &input, Style::new(t.foreground, t.panel), Some(right))
         };
         let (msg, color) = if p.error.is_empty() {

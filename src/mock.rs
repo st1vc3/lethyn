@@ -259,9 +259,6 @@ pub fn mock_vault(seed: u32, extra: usize) -> Graph {
         b.node(&slug, "orphan");
     }
 
-    // Optional stress-test notes, attached preferentially to well-linked nodes.
-    // Picking a random edge endpoint selects nodes proportionally to their degree.
-    // (Python iterated its edge *set* here, in hash order; insertion order is deterministic.)
     let mut endpoints: Vec<usize> = b.edge_order.iter().flat_map(|&(x, y)| [x, y]).collect();
     for i in 0..extra {
         let k = b.node(&format!("note-{i:04}"), "note");

@@ -138,8 +138,6 @@ mod tests {
 
     #[test]
     fn matches_cpython() {
-        // python3 -c "import random; r = random.Random(7); print(r.random(), r.randint(1, 6), \
-        //   r.sample(range(30), 4), r.sample(range(100), 3), r.choice('abcdef'))"
         let mut r = PyRandom::new(7);
         assert_eq!(r.random(), 0.32383276483316237);
         assert_eq!(r.randint(1, 6), 2);

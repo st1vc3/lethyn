@@ -112,21 +112,18 @@ fn fit_name(name: &str, room: usize) -> String {
 pub fn fit_snippet(sn: &Snippet, room: usize) -> Vec<(String, bool)> {
     let text = sn.text.replace('\t', " ");
     let (m0, m1) = sn.marks[0];
-    // indentation is left out (up to the match)
     let skip = if sn.cut_left { 0 } else { (text.len() - text.trim_start_matches(' ').len()).min(m0) };
     let pre = &text[skip..m0];
     let start = if !sn.cut_left && text_width(pre) + text_width(&text[m0..m1]) < room {
         skip
     } else {
-        // a few cells before the match (more when the line ends soon after it), from a word's
-        // start when one is in them
         let after = if sn.cut_right { usize::MAX } else { text_width(&text[m0..]) };
         let lead = (room / 4).min(16).max(room.saturating_sub(after)).saturating_sub(1);
         let cut = tail_start(pre, lead);
         let tail = &pre[cut..];
         let mid_word = if cut == 0 { sn.cut_left } else { !pre[..cut].ends_with(' ') };
         let from = m0 - tail.len() + if mid_word { tail.find(' ').map_or(0, |i| i + 1) } else { 0 };
-        m0 - text[from..m0].trim_start_matches(' ').len() // ("… word", not "…  word")
+        m0 - text[from..m0].trim_start_matches(' ').len()
     };
     let left = sn.cut_left || start > skip;
     let avail = room.saturating_sub(left as usize);
@@ -134,7 +131,7 @@ pub fn fit_snippet(sn: &Snippet, room: usize) -> Vec<(String, bool)> {
     let right = sn.cut_right || text_width(&text[start..]) > avail;
     if right {
         end = start + fit_width(&text[start..], avail.saturating_sub(1));
-        end = (start + text[start..end].trim_end_matches(' ').len()).max(m1.min(end)); // "word…", not "word …"
+        end = (start + text[start..end].trim_end_matches(' ').len()).max(m1.min(end));
     }
     let mut out = vec![];
     if left {
@@ -297,7 +294,7 @@ impl EditorPane {
         if (x..x + w).contains(&col)
             && let Some(&(Row::Note(i) | Row::Hit(i))) = usize::try_from(row - first).ok().and_then(|r| g.shown.get(r))
         {
-            g.sel = i; // (a note's row opens its first hit)
+            g.sel = i;
             return self.grep_pick(vault);
         }
         let rows = if g.search.query.is_empty() { 0 } else { n.max(1) };
@@ -349,9 +346,8 @@ impl EditorPane {
             s.put(cx, y + 1, "Search the text of every note…", panel.fg(t.faint), Some(right));
             cx
         } else {
-            // the summary on the right, in full or shorter, when it fits beside the query
             let qw = text_width(&sr.query) as i32;
-            let summary = Self::grep_summary(sr).into_iter().find(|m| cx + qw + 3 + text_width(m) as i32 <= right); // (and the cursor)
+            let summary = Self::grep_summary(sr).into_iter().find(|m| cx + qw + 3 + text_width(m) as i32 <= right);
             let qright = match &summary {
                 Some(m) if !m.is_empty() => {
                     let mx = right - text_width(m) as i32;
@@ -360,7 +356,7 @@ impl EditorPane {
                 }
                 _ => right,
             };
-            let query = fit_input(&sr.query, (qright - 1 - cx).max(1) as usize); // its end, where the typing is
+            let query = fit_input(&sr.query, (qright - 1 - cx).max(1) as usize);
             let st = if g.replace { panel.bg(t.selection.unwrap_or(t.panel_highlight)) } else { panel };
             s.put(cx, y + 1, &query, st, Some(qright))
         };
@@ -370,7 +366,6 @@ impl EditorPane {
         g.rect = (x, y, w, y + 2);
         let hits = &sr.hits;
         let n = n as usize;
-        // the first hit shown: the highlighted one in view, and the last one as low as it goes
         g.sel = g.sel.min(hits.len().saturating_sub(1));
         g.top = g.top.min(g.sel);
         while !hits.is_empty() && !rows_from(hits, g.top, n, narrow).contains(&Row::Hit(g.sel)) {
@@ -384,12 +379,11 @@ impl EditorPane {
             g.top -= 1;
         }
         g.shown = rows_from(hits, g.top, n, narrow);
-        // columns: note (wide), line number, text
         let inner = (w - 6).max(0) as usize;
         let num_x = x + 3 + if narrow { 0 } else { label_w as i32 + 2 };
         let text_x = num_x + if digits > 0 { digits as i32 + 2 } else { 0 };
         let text_room = (x + w - 3 - text_x).max(0) as usize;
-        let clip = Some(x + w - 3); // (a popup too narrow for all of it shows what fits)
+        let clip = Some(x + w - 3);
         for (row, &r) in g.shown.iter().enumerate() {
             let yy = y + 2 + row as i32;
             let (Row::Note(idx) | Row::Hit(idx)) = r;
@@ -445,7 +439,6 @@ mod tests {
         assert_eq!(shown(&fit_snippet(&s, 30)), "- see the [apple] tree and the…");
         assert_eq!(shown(&fit_snippet(&s, 12)), "…[apple] tree…");
         assert_eq!(shown(&fit_snippet(&s, 8)), "…[apple]…");
-        // more of the line before the match when it ends soon after it
         let s = snip("line 17 apple", &[(8, 13)], false, false);
         assert_eq!(shown(&fit_snippet(&s, 9)), "…17 [apple]");
         assert_eq!(shown(&fit_snippet(&s, 11)), "…17 [apple]");
@@ -455,11 +448,9 @@ mod tests {
         let s = snip("one two three four apple.", &[(19, 24)], true, false);
         assert_eq!(shown(&fit_snippet(&s, 20)), "…three four [apple].");
         let s = snip("abc apple", &[(4, 9)], true, true);
-        assert_eq!(shown(&fit_snippet(&s, 40)), "…[apple]…"); // "abc" may be the end of a word
-        // indentation that is part of the match stays
+        assert_eq!(shown(&fit_snippet(&s, 40)), "…[apple]…");
         let s = snip("    code", &[(0, 6)], false, false);
         assert_eq!(shown(&fit_snippet(&s, 40)), "[    co]de");
-        // wide characters are never split
         let s = snip("日本語のテキスト apple", &[(25, 30)], false, false);
         assert_eq!(shown(&fit_snippet(&s, 14)), "…[apple]");
         assert_eq!(text_width(&shown(&fit_snippet(&s, 25)).replace(['[', ']'], "")), 22);
@@ -467,10 +458,8 @@ mod tests {
 
     #[test]
     fn a_narrow_list_puts_the_notes_on_rows_of_their_own() {
-        // wide: the note column, the line numbers and at least MIN_TEXT cells of text
         assert_eq!(columns(94, 20, 2), (false, 20, 2));
         assert_eq!(columns(9 + 2 + 2 + 2 + MIN_TEXT, 9, 2), (false, 9, 2));
-        // narrow: the notes go above their hits, then the line numbers go too
         assert_eq!(columns(9 + 2 + 2 + 2 + MIN_TEXT - 1, 9, 2), (true, 0, 2));
         assert_eq!(columns(2 + 2 + MIN_NARROW_TEXT, 30, 2), (true, 0, 2));
         assert_eq!(columns(2 + 2 + MIN_NARROW_TEXT - 1, 30, 2), (true, 0, 0));
@@ -484,10 +473,8 @@ mod tests {
         use Row::{Hit as H, Note as N};
         assert_eq!(rows_from(&hits, 0, 9, false), [H(0), H(1), H(2), H(3)]);
         assert_eq!(rows_from(&hits, 0, 9, true), [N(0), H(0), H(1), N(2), H(2), N(3), H(3)]);
-        // the first row names the note of the hits under it, even in the middle of a note's hits
         assert_eq!(rows_from(&hits, 1, 3, true), [N(1), H(1)]);
         assert_eq!(rows_from(&hits, 1, 4, true), [N(1), H(1), N(2), H(2)]);
-        // and a note's row never comes last, alone
         assert_eq!(rows_from(&hits, 0, 4, true), [N(0), H(0), H(1)]);
         assert_eq!(rows_from(&hits, 0, 1, true), [H(0)]);
     }

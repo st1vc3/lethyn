@@ -81,7 +81,6 @@ impl QuadTree {
             c.node = Some(i);
             return;
         }
-        // Nodes at (nearly) the same spot stay together in one leaf rather than splitting forever.
         if depth >= 48 {
             return;
         }
@@ -109,7 +108,6 @@ impl QuadTree {
             let d2 = dx * dx + dy * dy;
             let leaf = c.children == [0; 4];
             if !leaf && c.size * c.size / THETA / THETA < d2 {
-                // far enough: the whole cell as one mass at its centre
                 if d2 < max2 {
                     let w = strength * c.count / d2.max(1.0);
                     f[0] += w * dx;
@@ -121,9 +119,8 @@ impl QuadTree {
                 if c.node == Some(i) {
                     continue;
                 }
-                // A leaf: its node(s), less this one when it is among them.
                 let (count, cx, cy) = if c.node.is_none() && (xi - c.cx).abs() < 1e-9 && (yi - c.cy).abs() < 1e-9 {
-                    (c.count - 1.0, c.cx, c.cy) // a crowded leaf this node is in
+                    (c.count - 1.0, c.cx, c.cy)
                 } else {
                     (c.count, c.cx, c.cy)
                 };
@@ -169,7 +166,6 @@ pub struct Simulation {
 impl Simulation {
     pub fn new(n: usize, edges: &[(usize, usize)]) -> Simulation {
         let alpha_min: f64 = 0.001;
-        // d3's phyllotaxis initial placement: deterministic, no overlaps.
         let pos = (0..n)
             .map(|i| {
                 let i = i as f64;
@@ -253,7 +249,6 @@ impl Simulation {
         let a = self.alpha;
         let (pos, vel) = (&mut self.pos, &mut self.vel);
 
-        // Link springs: every pull is computed from the velocities before any is applied.
         let pulls: Vec<Vec2> = (0..self.src.len())
             .map(|e| {
                 let (s, d) = (self.src[e], self.dst[e]);
@@ -275,7 +270,6 @@ impl Simulation {
             vel[s][1] += p[1] * (1.0 - self.bias[e]);
         }
 
-        // Many-body repulsion, from the positions at the start of the step.
         let strength = self.charge * a;
         if self.n >= BARNES_HUT_FROM {
             let tree = QuadTree::new(pos);
@@ -285,7 +279,6 @@ impl Simulation {
                 v[1] += fy;
             }
         } else {
-            // Exact: each pair pushes both nodes equally and oppositely, so it is computed once.
             for i in 0..self.n {
                 let [xi, yi] = pos[i];
                 let (mut fx, mut fy) = (0.0, 0.0);
@@ -308,7 +301,6 @@ impl Simulation {
 
         collide(pos, vel, &self.radii);
 
-        // Gravity towards the origin (forceX/forceY).
         let g = self.gravity * a;
         let keep = 1.0 - self.velocity_decay;
         for i in 0..self.n {
@@ -354,7 +346,6 @@ fn collide(pos: &[Vec2], vel: &mut [Vec2], r: &[f64]) {
                             continue;
                         }
                         if d2 < 1e-12 {
-                            // on the same spot: part them along a direction that depends on the pair
                             let angle = (i * 31 + j) as f64;
                             (dx, dy, d2) = (angle.cos() * 1e-6, angle.sin() * 1e-6, 1e-12);
                         }
@@ -404,7 +395,7 @@ mod tests {
                 let (dx, dy) = (p[0] - pos[i][0], p[1] - pos[i][1]);
                 let d2 = (dx * dx + dy * dy).max(1.0);
                 if d2 <= max2 {
-                    exact[0] += -110.0 / d2 * dx; // as in step(): a negative charge pushes apart
+                    exact[0] += -110.0 / d2 * dx;
                     exact[1] += -110.0 / d2 * dy;
                 }
             }
@@ -412,8 +403,6 @@ mod tests {
             err += (approx[0] - exact[0]).hypot(approx[1] - exact[1]);
             norm += exact[0].hypot(exact[1]);
         }
-        // d3's theta trades accuracy for speed; on scattered points the pushes mostly cancel, so
-        // the small net force carries most of the error. The layout looks the same.
         assert!(err / norm < 0.2, "relative error {}", err / norm);
     }
 
@@ -425,7 +414,6 @@ mod tests {
             sim.step();
         }
         assert!(sim.pos.iter().all(|p| p[0].is_finite() && p[1].is_finite()));
-        // Repulsion keeps the nodes apart: the closest pairs are not on top of each other.
         let mut close = 0;
         for i in (0..1500).step_by(10) {
             let nearest = (0..1500)
@@ -436,13 +424,12 @@ mod tests {
         }
         assert!(close < 5, "{close} of 150 nodes sit on another one: the layout collapsed");
         let mut same = Simulation::new(3, &[]);
-        same.pos = vec![[1.0, 1.0]; 3]; // all on one spot must not blow up the tree
+        same.pos = vec![[1.0, 1.0]; 3];
         same.step();
     }
 
     #[test]
     fn big_dots_push_each_other_clear() {
-        // A star of 40 leaves around a hub: their springs pull them in tighter than these dots allow.
         let edges: Vec<(usize, usize)> = (1..41).map(|i| (0, i)).collect();
         let mut sim = Simulation::new(41, &edges);
         sim.radii = (0..41).map(|i| if i == 0 { 30.0 } else { 14.0 }).collect();
@@ -456,7 +443,6 @@ mod tests {
                 assert!(d > reach * 0.95, "nodes {i} and {j} overlap: {d:.1} apart, radii add up to {reach}");
             }
         }
-        // Without radii the same graph packs the leaves tighter than that.
         let mut packed = Simulation::new(41, &edges);
         for _ in 0..600 {
             packed.step();

@@ -140,7 +140,6 @@ fn run(seed: u32, vim: bool, events: usize) {
         std::fs::write(p, text).unwrap();
     }
     let out = d.path().join("out");
-    // each seed starts in another view; F3 switches between them along the way
     let view = crate::config::ViewMode::ALL[seed as usize % 3];
     let cfg = Config { vim, view, ..Config::default() };
     let mut app = App::new(Vault::new(d.path()), Some("Home"), Some(&out), cfg);
@@ -152,7 +151,6 @@ fn run(seed: u32, vim: bool, events: usize) {
             0..70 => {
                 let k = KEYS[rng.randbelow(KEYS.len())];
                 if !app.on_event(&Event::Key(k.into())) {
-                    // quit asked for: carry on as a fresh app on the same vault
                     app = App::new(Vault::new(d.path()), None, Some(&out), Config { vim, view, ..Config::default() });
                     app.layout(120, 40);
                 }
@@ -181,10 +179,8 @@ fn run(seed: u32, vim: bool, events: usize) {
                 app.on_event(&Event::Paste(text.into()));
             }
             85..87 => app.layout(rng.randint(1, 200) as i32, rng.randint(1, 60) as i32),
-            // about as wide as the graph and files beside the editor need, or narrower
             87 => app.layout(rng.randint(14, 64) as i32, rng.randint(6, 30) as i32),
             88..91 => {
-                // Someone else edits, creates or deletes notes on disk.
                 let name = ["Home", "Other", "Notes/Idea", "Fresh"][rng.randbelow(4)];
                 let path = d.path().join(format!("{name}.md"));
                 if rng.random() < 0.3 {

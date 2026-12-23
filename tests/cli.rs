@@ -102,7 +102,7 @@ fn demo_vault_is_generated_on_first_run() {
             }
         }
     }
-    assert_eq!(notes, 142); // the generated notes and test.md
+    assert_eq!(notes, 142);
 }
 
 #[test]
@@ -141,7 +141,7 @@ fn bad_settings_stop_before_the_terminal_is_touched() {
             && err.contains("lethyn.yml: invalid settings:\n  colours: unknown setting (did you mean colors?)"),
         "{err}"
     );
-    assert!(o.stdout.is_empty()); // nothing was drawn
+    assert!(o.stdout.is_empty());
 }
 
 #[test]
@@ -153,7 +153,7 @@ fn settings_reach_the_snapshot_and_the_flag_overrides_them() {
     let o = d.run(&[&v, "--snapshot", out.to_str().unwrap(), "--size", "120x80", "--ticks", "5"]);
     assert!(o.status.success(), "{:?}", text(&o));
     let (_, _, channels, first) = png_info(&out);
-    assert!(channels == 4 && first[3] == 0); // the headless snapshot keeps the transparency
+    assert!(channels == 4 && first[3] == 0);
     let o = d.run(&[&v, "--snapshot", out.to_str().unwrap(), "--size", "120x80", "--ticks", "5", "--no-transparent"]);
     assert!(o.status.success());
     assert_eq!(png_info(&out).3[..3], [16, 32, 48]);

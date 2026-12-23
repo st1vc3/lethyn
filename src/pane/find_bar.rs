@@ -92,7 +92,7 @@ impl EditorPane {
     /// ctrl+f: the find bar opens with the last search in it, selected.
     pub fn open_find(&mut self, vault: &Vault) {
         if self.vim.as_ref().is_some_and(|v| v.cmdline.is_some()) {
-            self.vim_key(vault, "esc"); // a `:` or `/` being typed gives way
+            self.vim_key(vault, "esc");
         }
         let last = match &self.vim {
             Some(v) => v.last_search().unwrap_or_default().to_string(),
@@ -116,7 +116,7 @@ impl EditorPane {
     fn find_go(&mut self, got: Option<(Span, Option<bool>)>) {
         let f = self.find.as_mut().unwrap();
         let (start, anchor, top) = f.start;
-        let anchor = anchor.map(|a| self.doc.clamp(a)); // (the text may have changed on disk)
+        let anchor = anchor.map(|a| self.doc.clamp(a));
         (f.current, f.round) = (got.map(|g| g.0), got.and_then(|g| g.1));
         f.seen = (self.doc_id, self.doc.version);
         let visual = self.vim.as_ref().is_some_and(|v| matches!(v.mode, Mode::Visual | Mode::VisualLine));
@@ -145,7 +145,7 @@ impl EditorPane {
         let f = self.find.as_mut().unwrap();
         let key = match ev {
             Event::Paste(text) => {
-                let text = text.split(['\n', '\r']).next().unwrap_or_default(); // its first line
+                let text = text.split(['\n', '\r']).next().unwrap_or_default();
                 if std::mem::take(&mut f.fresh) {
                     f.query.clear();
                 }
@@ -202,7 +202,7 @@ impl EditorPane {
                         q.push_str(k);
                     }
                     _ => {
-                        f.fresh = fresh; // a key the bar has no use for
+                        f.fresh = fresh;
                         return;
                     }
                 }
@@ -245,8 +245,6 @@ impl EditorPane {
         }
     }
 
-    // --- vim's `/` and `?` -----------------------------------------------------------------
-
     /// After a vim key: a search being typed shows where it would go, scrolling there; when the
     /// search is dropped, the view goes back to where it was.
     pub(super) fn after_vim_key(&mut self, key: &str) {
@@ -279,12 +277,9 @@ impl EditorPane {
         }
     }
 
-    // --- drawing ----------------------------------------------------------------------------
-
     /// What the text shows as found now, if anything: the find bar's query, a search being typed
     /// after `/` or `?`, or vim's last search.
     pub(super) fn lit(&self) -> Option<Lit> {
-        // a match found in the text as it was before a change (on disk) is not one any more
         let now = (self.doc_id, self.doc.version);
         if let Some(f) = &self.find {
             let q = Query::new(&f.query, true, false)?;
@@ -319,7 +314,6 @@ impl EditorPane {
         if lit.matches.covers(li) {
             spans.extend(lit.matches.in_range(li, sa, sb + 1).iter().map(|&(_, x, y)| (x, y)));
         } else {
-            // past the matches counted: those of this row (found from a little before it)
             let mut from = sa.saturating_sub(4 * lit.q.pat.chars().count());
             while !line.is_char_boundary(from) {
                 from -= 1;
@@ -357,8 +351,6 @@ impl EditorPane {
             Some(lit) => (count_text(&lit.matches, lit.current, f.round), lit.matches.spans.is_empty()),
             None => (String::new(), false),
         };
-        // in a narrow pane the count goes shorter ("· from the top" first), then away, before the
-        // query has too little room
         let room_for = |c: &str| self.w - 1 - text_width(c) as i32 - 2 - x;
         let want = (text_width(&f.query) as i32).clamp(1, 8);
         let short = count.split(" · ").next().unwrap_or_default().to_string();

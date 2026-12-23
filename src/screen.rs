@@ -94,16 +94,15 @@ impl Surface {
         let right = clip.map_or(self.w, |c| c.min(self.w));
         let (row, tails) = (&mut self.rows[y as usize], &mut self.tails);
         let mut widths = Widths::default();
-        let mut base: Option<usize> = None; // the cell of the cluster being drawn
+        let mut base: Option<usize> = None;
         for mut ch in text.chars() {
             let (w, joins) = widths.next(ch);
             let w = w as i32;
             if joins {
-                // the rest of a cluster goes with its first character, which it may widen to two cells
                 let Some(bx) = base else { continue };
                 if w > 0 {
                     if x + w > right {
-                        base = None; // no room for the emoji form: the text form stays
+                        base = None;
                         continue;
                     }
                     break_wide(row, tails, y as usize, bx + 1, 1);
@@ -129,7 +128,7 @@ impl Surface {
             if x + w > right {
                 break;
             }
-            ch = glyph(ch); // e.g. no-break space, control characters
+            ch = glyph(ch);
             if x >= 0 {
                 break_wide(row, tails, y as usize, x as usize, w as usize);
                 tails.remove(&(y as usize, x as usize));
@@ -151,7 +150,6 @@ impl Surface {
             return self.put(x, y, text, style, Some(right));
         }
         let mut end = self.put(x, y, text, style, Some(right - 1));
-        // "word…", not "word …"
         while end > x.max(0) && (0..self.h).contains(&y) && self.rows[y as usize][(end - 1) as usize].0 == ' ' {
             end -= 1;
         }
@@ -328,7 +326,7 @@ mod tests {
         assert_eq!(s.put(7, 0, "abcdef", S, None), 10);
         assert_eq!(text(&s, 0), "       abc");
         assert_eq!(s.put(0, 1, "abcdef", S, Some(3)), 3);
-        assert_eq!(s.put(0, 5, "outside", S, None), 0); // off-surface rows are ignored
+        assert_eq!(s.put(0, 5, "outside", S, None), 0);
     }
 
     #[test]
@@ -338,7 +336,7 @@ mod tests {
         assert_eq!(text(&s, 0), "日    x\u{FFFD}  ");
         let mut s = Surface::new(0, 0, 3, 1, S);
         assert_eq!(s.put(0, 0, "a日", S, None), 3);
-        assert_eq!(s.put(2, 0, "日", S, None), 2); // doesn't fit in the last cell: not drawn
+        assert_eq!(s.put(2, 0, "日", S, None), 2);
     }
 
     #[test]
@@ -347,11 +345,9 @@ mod tests {
         assert_eq!(s.put(0, 0, "❤\u{fe0f}👩\u{200d}💻x", S, None), 5);
         assert_eq!(text(&s, 0), "❤\u{fe0f}👩\u{200d}💻x     ");
         assert!(s.encode_row(0).contains("❤\u{fe0f}👩\u{200d}💻x"));
-        // no room for the emoji form in the last cell: the text form is drawn
         let mut s = Surface::new(0, 0, 3, 1, S);
         assert_eq!(s.put(0, 0, "ab❤\u{fe0f}", S, None), 3);
         assert_eq!(text(&s, 0), "ab❤");
-        // overwriting a cluster leaves nothing of it behind
         let mut s = Surface::new(0, 0, 4, 1, S);
         s.put(0, 0, "👍🏽", S, None);
         s.put(0, 0, "ok", S, None);
@@ -385,9 +381,9 @@ mod tests {
         let mut s = Surface::new(0, 0, 10, 2, S);
         assert_eq!(s.put_fit(0, 0, "short", S, 10), 5);
         assert_eq!(s.put_fit(0, 1, "much too long", S, 10), 9);
-        assert_eq!(text(&s, 1), "much too\u{2026} "); // no space before the ellipsis
+        assert_eq!(text(&s, 1), "much too\u{2026} ");
         let mut s = Surface::new(0, 0, 6, 1, S);
-        s.put_fit(0, 0, "日本語です", S, 6); // a wide character never straddles the ellipsis
+        s.put_fit(0, 0, "日本語です", S, 6);
         assert_eq!(text(&s, 0), "日本\u{2026} ");
     }
 
@@ -407,7 +403,7 @@ mod tests {
         let s = Surface::new(5, 2, 4, 3, S);
         let first = String::from_utf8(d.flush(&s)).unwrap();
         assert!(first.matches("\x1b[").count() >= 3 && first.contains("\x1b[3;6H"));
-        assert!(d.flush(&s).is_empty()); // nothing changed
+        assert!(d.flush(&s).is_empty());
         let mut s2 = Surface::new(5, 2, 4, 3, S);
         s2.put(0, 1, "x", S, None);
         let out = String::from_utf8(d.flush(&s2)).unwrap();

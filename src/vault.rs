@@ -37,7 +37,6 @@ pub fn unquote(s: &str) -> String {
 /// starts with the same indentation and fence, without the final newline. A fence that is never
 /// closed is not a block. O(n log n), so a note of any size is fine.
 pub fn fences(text: &str) -> Vec<(usize, usize)> {
-    // Every line that could open or close a block: (start, end, indentation + fence).
     let mut lines: Vec<(usize, usize, &str)> = vec![];
     let mut at = 0;
     for line in text.split('\n') {
@@ -129,10 +128,10 @@ pub enum Encoding {
 /// Windows-1252 from 0x80 to 0x9f (the rest is Latin-1). The five bytes it leaves undefined are
 /// the C1 controls of the same number, as in browsers, so every byte has its own character.
 const CP1252: [char; 32] = [
-    '\u{20ac}', '\u{81}', '\u{201a}', '\u{192}', '\u{201e}', '\u{2026}', '\u{2020}', '\u{2021}', //
-    '\u{2c6}', '\u{2030}', '\u{160}', '\u{2039}', '\u{152}', '\u{8d}', '\u{17d}', '\u{8f}', //
-    '\u{90}', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}', '\u{2022}', '\u{2013}', '\u{2014}', //
-    '\u{2dc}', '\u{2122}', '\u{161}', '\u{203a}', '\u{153}', '\u{9d}', '\u{17e}', '\u{178}',
+    '\u{20ac}', '\u{81}', '\u{201a}', '\u{192}', '\u{201e}', '\u{2026}', '\u{2020}', '\u{2021}', '\u{2c6}', '\u{2030}',
+    '\u{160}', '\u{2039}', '\u{152}', '\u{8d}', '\u{17d}', '\u{8f}', '\u{90}', '\u{2018}', '\u{2019}', '\u{201c}',
+    '\u{201d}', '\u{2022}', '\u{2013}', '\u{2014}', '\u{2dc}', '\u{2122}', '\u{161}', '\u{203a}', '\u{153}', '\u{9d}',
+    '\u{17e}', '\u{178}',
 ];
 
 impl Encoding {
@@ -234,7 +233,6 @@ impl Format {
         let lines = self.endings.join(text);
         let body = if self.bom { format!("\u{feff}{lines}").into() } else { lines };
         self.encoding.encode(&body).map_err(|_| {
-            // where in `text` (the endings and the mark can be written in any encoding)
             let at = self.encoding.encode(text).err().unwrap_or(0);
             let c = text[at..].chars().next().unwrap_or('\u{feff}');
             let line = text[..at].matches('\n').count() + 1;
@@ -369,7 +367,6 @@ const PATH_CHARS: &percent_encoding::AsciiSet =
 fn rewrite_links(text: &str, old: &NameIndex, moved: &HashMap<String, String>, vault: &Vault) -> String {
     let code = code_ranges(text);
     let in_code = |i: usize| code.iter().any(|&(a, b)| a <= i && i < b);
-    // The note a link should now name, if it doesn't already.
     let wanted = |target: &str| -> Option<String> {
         let was = resolve_in(old, target)?;
         match moved.get(&was) {
@@ -443,7 +440,6 @@ impl Vault {
         v
     }
 
-    // --- disk ----------------------------------------------------------------------------
     pub fn path(&self, note_id: &str) -> PathBuf {
         self.root.join(format!("{note_id}.md"))
     }
@@ -464,7 +460,7 @@ impl Vault {
                 let name = e.file_name();
                 let name = name.to_string_lossy();
                 if name.starts_with('.') {
-                    continue; // .obsidian, .trash, .git
+                    continue;
                 }
                 let path = e.path();
                 if e.file_type().is_ok_and(|t| t.is_dir()) {
@@ -544,9 +540,6 @@ impl Vault {
                 self.keep_conflict(note_id)?;
             }
         }
-        // The new text goes to a file beside the note first. Usually that file replaces the note;
-        // a hard-linked note is written in place instead (a new file would split the link), and
-        // the side file only proves there is room, so a full disk never leaves the note cut short.
         let file_name = real.file_name().unwrap().to_string_lossy();
         let tmp = real.with_file_name(format!(".{file_name}.tmp"));
         let in_place = meta.as_ref().is_some_and(|m| m.nlink() > 1);
@@ -561,8 +554,7 @@ impl Vault {
             if !in_place {
                 return std::fs::rename(&tmp, &real);
             }
-            std::fs::remove_file(&tmp)?; // (its room is what the longer note needs)
-            // Not truncated: the old text stays until it is overwritten.
+            std::fs::remove_file(&tmp)?;
             let mut f = std::fs::OpenOptions::new().write(true).open(&real)?;
             f.write_all(&bytes)?;
             f.set_len(bytes.len() as u64)?;
@@ -635,7 +627,6 @@ impl Vault {
         }
         match self.create_file(&nid) {
             Ok(()) => Ok(nid),
-            // Made since the last scan, or the same name in another Unicode form or case.
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 self.scan();
                 self.resolve(&name).ok_or(e)
@@ -644,7 +635,6 @@ impl Vault {
         }
     }
 
-    // --- in-memory -----------------------------------------------------------------------
     /// Update a note's text as it is on disk. Returns true if its links changed.
     pub fn set_text(&mut self, note_id: &str, text: &str) -> bool {
         let format = self.notes.get(note_id).map(|n| n.format.carried(&n.text, text)).unwrap_or_default();
@@ -697,7 +687,6 @@ impl Vault {
         resolve_in(&self.by_name, target)
     }
 
-    // --- files and folders -----------------------------------------------------------------
     fn add_folders_of(&mut self, id: &str) {
         let mut folder = parent_of(id);
         while !folder.is_empty() {
@@ -707,7 +696,6 @@ impl Vault {
     }
 
     fn taken(&self, id: &str, except: &str) -> bool {
-        // folded: on macOS "Idea" and "idea", or "é" in either Unicode form, are the same file
         let low = fold(id);
         self.notes.keys().any(|k| k != except && fold(k) == low)
             || self.folders.iter().any(|f| f != except && fold(f) == low)
@@ -932,7 +920,7 @@ impl Vault {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
             let mut ids: Vec<(&String, f64)> = self.notes.iter().map(|(k, n)| (k, n.stamp.mtime)).collect();
-            ids.sort_by(|a, b| b.1.total_cmp(&a.1)); // stable: ties keep vault order
+            ids.sort_by(|a, b| b.1.total_cmp(&a.1));
             return ids.into_iter().take(limit).map(|(k, _)| k.clone()).collect();
         }
         let mut scored: Vec<(i64, usize, &String)> = Vec::new();
@@ -970,9 +958,6 @@ pub fn fuzzy_score(query: &str, text: &str) -> Option<i64> {
         let bonus = if i == 0 || !t[i - 1].is_alphanumeric() { 200 } else { 0 };
         return Some(600 + bonus - i as i64 - n);
     }
-    // Initials-style match ("cg" -> "Crimson Garden"): each character must continue the
-    // previous match or start a word. Letters scattered inside words don't count; they made
-    // "dune" match "Domestic suspense" and stole the link to a note that didn't exist yet.
     let (mut score, mut pos, mut prev) = (0i64, 0usize, -2i64);
     for &ch in &q {
         let mut i = pos;
@@ -994,8 +979,6 @@ pub fn fuzzy_score(query: &str, text: &str) -> Option<i64> {
     Some(score - n)
 }
 
-// --- demo vault ---------------------------------------------------------------------------
-
 fn folder_of(kind: &str) -> &'static str {
     match kind {
         "film" => "Movies",
@@ -1006,7 +989,7 @@ fn folder_of(kind: &str) -> &'static str {
         "project" => "Projects",
         "daily" => "Journal",
         "orphan" => "Inbox",
-        _ => "", // hub, area
+        _ => "",
     }
 }
 
@@ -1035,7 +1018,7 @@ pub fn write_test_note(root: &Path) -> std::io::Result<()> {
     let path = root.join("test.md");
     if !path.exists() {
         std::fs::write(&path, TEST_NOTE)?;
-        let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800); // 2000-01-01
+        let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
         std::fs::File::options().write(true).open(&path)?.set_modified(long_ago)?;
     }
     Ok(())
@@ -1047,8 +1030,6 @@ pub fn write_demo_vault(root: &Path, seed: u32, extra: usize) -> std::io::Result
     let names: Vec<String> = g.names.iter().map(|n| safe_name(n)).collect();
     let mut out: Vec<Vec<usize>> = vec![vec![]; g.names.len()];
     for &(a, b) in &g.edges {
-        // Maps of content link down to what they collect; everything else links to earlier notes
-        // (films -> people and genres, dailies -> what they mention).
         if g.kinds[a] == "hub" && g.kinds[b] == "area" {
             out[a].push(b);
         } else {
@@ -1072,7 +1053,6 @@ pub fn write_demo_vault(root: &Path, seed: u32, extra: usize) -> std::io::Result
         std::fs::write(dir.join(format!("{name}.md")), lines.join("\n"))?;
     }
     write_test_note(root)?;
-    // The hub is the "most recently edited" note, so the app opens there.
     let hub = std::fs::File::options().append(true).open(root.join(format!("{}.md", names[0])))?;
     hub.set_modified(std::time::SystemTime::now())
 }
@@ -1110,15 +1090,13 @@ mod tests {
     fn fences_pair_like_the_old_regex() {
         let text = "a\n```\nx\n```\nb";
         assert_eq!(fences(text), [(2, 11)]);
-        // a different fence or indentation doesn't close; the closing line may carry text
         let text = "```\n~~~\n  ```\n``` end\nz";
         assert_eq!(&text[fences(text)[0].0..fences(text)[0].1], "```\n~~~\n  ```\n``` end");
-        // an unclosed fence is no block, and doesn't hide a later one
         let text = "```\nopen\n  ~~~\n[[in]]\n  ~~~\n[[out]]";
         assert_eq!(link_targets(text), ["out"]);
         assert!(fences("```\nnever closed [[x]]").is_empty());
         assert_eq!(link_targets("```\nnever closed [[x]]"), ["x"]);
-        assert_eq!(fences("``` \r\nx\r\n```\r\n"), [(0, 13)]); // the \r stays on the line, as with $
+        assert_eq!(fences("``` \r\nx\r\n```\r\n"), [(0, 13)]);
     }
 
     #[test]
@@ -1129,7 +1107,6 @@ mod tests {
         let path = d.path().join("Note.md");
         let before = std::fs::metadata(&path).unwrap().modified().unwrap();
         std::fs::write(&path, "two [[x]]").unwrap();
-        // as if it happened in the same tick
         std::fs::File::options().write(true).open(&path).unwrap().set_modified(before).unwrap();
         assert_eq!(v.scan(), HashSet::from(["Note".to_string()]));
         assert_eq!(v.notes["Note"].text, "two [[x]]");
@@ -1163,7 +1140,7 @@ mod tests {
         let mut v =
             make(d.path(), &[("Movies/Alien", "[[Ridley]] [[Movies/Alien]]"), ("People/Ridley", ""), ("Alien", "")]);
         assert_eq!(v.resolve("ridley").as_deref(), Some("People/Ridley"));
-        assert_eq!(v.resolve("Alien").as_deref(), Some("Alien")); // shortest path wins, like Obsidian
+        assert_eq!(v.resolve("Alien").as_deref(), Some("Alien"));
         assert_eq!(v.resolve("Movies/Alien").as_deref(), Some("Movies/Alien"));
         assert_eq!(v.resolve("Nope"), None);
         v.set_text("Alien", "[[Ghost]]");
@@ -1230,8 +1207,8 @@ mod tests {
         assert_eq!(v.search("crim", 50)[0], "Movies/Crimson Garden");
         assert!(fuzzy_score("cg", "crimson garden").is_some());
         assert!(fuzzy_score("zz", "crimson garden").is_none());
-        assert!(fuzzy_score("dune", "domestic suspense").is_none()); // letters scattered inside words
-        assert!(fuzzy_score("dsus", "domestic suspense").is_some()); // word starts + runs still match
+        assert!(fuzzy_score("dune", "domestic suspense").is_none());
+        assert!(fuzzy_score("dsus", "domestic suspense").is_some());
     }
 
     fn read(d: &Path, name: &str) -> String {
@@ -1257,7 +1234,7 @@ mod tests {
     #[test]
     fn a_link_typed_in_one_unicode_form_finds_a_file_named_in_the_other() {
         let d = tempfile::tempdir().unwrap();
-        let mut v = make(d.path(), &[("Cafe\u{301}", "PRECIOUS")]); // decomposed, as macOS often names files
+        let mut v = make(d.path(), &[("Cafe\u{301}", "PRECIOUS")]);
         assert_eq!(v.resolve("Café").as_deref(), Some("Cafe\u{301}"));
         assert_eq!(v.create("Café", "").unwrap(), "Cafe\u{301}");
         assert_eq!(read(d.path(), "Cafe\u{301}.md"), "PRECIOUS");
@@ -1273,7 +1250,7 @@ mod tests {
         assert_eq!(read(d.path(), "Fresh.md"), "theirs");
         std::fs::write(d.path().join("Typed.md"), "theirs").unwrap();
         assert!(v.create_at("", "Typed").is_err());
-        assert_eq!(v.create_at("", "Report.MD").unwrap(), "Report"); // not Report.MD.md
+        assert_eq!(v.create_at("", "Report.MD").unwrap(), "Report");
         assert_eq!(read(d.path(), "Typed.md"), "theirs");
     }
 
@@ -1284,9 +1261,8 @@ mod tests {
         std::fs::write(d.path().join("Target.md"), "theirs").unwrap();
         assert_eq!(v.rename_note("Home", "Target").unwrap_err().kind(), ErrorKind::AlreadyExists);
         assert_eq!((read(d.path(), "Target.md"), read(d.path(), "Home.md")), ("theirs".into(), "mine".into()));
-        // The same file under another case is just a rename of it.
         assert_eq!(v.rename_note("Home", "HOME").unwrap().0, "HOME");
-        assert_eq!(v.rename_note("HOME", "Start.md").unwrap().0, "Start"); // not Start.md.md
+        assert_eq!(v.rename_note("HOME", "Start.md").unwrap().0, "Start");
     }
 
     #[test]
@@ -1297,11 +1273,10 @@ mod tests {
         v.save("Home", "mine").unwrap();
         assert_eq!(read(d.path(), "Home.md"), "mine");
         let copy = v.conflicts.pop().unwrap();
-        // Named after the local time, to the second.
         let named = regex::Regex::new(r"^Home \(conflict \d{4}-\d{2}-\d{2} \d{6}\)$").unwrap();
         assert!(named.is_match(&copy), "{copy}");
         assert_eq!(read(d.path(), &format!("{copy}.md")), "theirs");
-        v.save("Home", "mine again").unwrap(); // nothing changed under it this time
+        v.save("Home", "mine again").unwrap();
         assert!(v.conflicts.is_empty());
     }
 
@@ -1391,13 +1366,11 @@ mod tests {
         let mut seed = 0x9e37_79b9_7f4a_7c15;
         let mut files = vec![];
         for n in 0..300 {
-            // any bytes, with line ends of every kind, mixed: \n, \r\n and a lone \r
             let mut bytes = random_bytes(&mut seed, n * 3);
             for (i, b) in bytes.iter_mut().enumerate().filter(|(i, _)| i % 7 == n % 7) {
                 *b = b"\r\n\r"[i % 3];
             }
             if n % 4 == 0 {
-                // as UTF-8 or UTF-16 text, not just bytes (which are almost always Windows-1252)
                 let text: String = String::from_utf8_lossy(&bytes).into_owned();
                 bytes = match n % 16 {
                     0 => text.into_bytes(),
@@ -1467,7 +1440,6 @@ mod tests {
             let id = format!("n{n}");
             std::fs::write(d.path().join(format!("{id}.md")), file_of(&lines, encoding, bom)).unwrap();
             let mut v = Vault::new(d.path());
-            // a new line ends in the file's most common ending, the first of them if two are as common
             let ends: Vec<&str> = lines[..lines.len() - 1].iter().map(|l| l.1).collect();
             let count = |e: &str| ends.iter().filter(|&&x| x == e).count();
             let first = |e: &str| ends.iter().position(|&x| x == e).unwrap_or(usize::MAX);
@@ -1481,9 +1453,7 @@ mod tests {
                 let last = lines.len() - 1;
                 let fresh = format!("{step}:new");
                 match step % 3 {
-                    // one line edited: it keeps its ending, and nothing else changes
                     0 => lines[pick(last + 1)].0 = format!("{step}:edited"),
-                    // a line inserted, another far from it edited, a third deleted
                     1 => {
                         let i = pick(last + 1);
                         lines.insert(i, (fresh, usual));
@@ -1494,7 +1464,6 @@ mod tests {
                             lines.remove(k);
                         }
                     }
-                    // a line typed after the last one: that one gets the usual ending
                     _ => {
                         lines.last_mut().unwrap().1 = usual;
                         lines.push((fresh, ""));
@@ -1521,7 +1490,7 @@ mod tests {
         v.save_as_utf8("Old", "café 😀\nmac\nend").unwrap();
         assert_eq!(std::fs::read(d.path().join("Old.md")).unwrap(), "café 😀\r\nmac\rend".as_bytes());
         assert_eq!(v.notes["Old"].format.encoding, Encoding::Utf8);
-        v.save("Old", "café 😀\nmac!\nend").unwrap(); // UTF-8 from now on
+        v.save("Old", "café 😀\nmac!\nend").unwrap();
         assert_eq!(std::fs::read(d.path().join("Old.md")).unwrap(), "café 😀\r\nmac!\rend".as_bytes());
         v.save_as_utf8("Le", "a\nb\n").unwrap();
         assert_eq!(std::fs::read(d.path().join("Le.md")).unwrap(), b"a\r\nb\n");
@@ -1555,7 +1524,6 @@ mod tests {
         assert_eq!(e.to_string(), "Windows-1252 has no U+0080 (line 1)");
         assert_eq!(std::fs::read(d.path().join("Old.md")).unwrap(), b"caf\xe9\r\n[[Home]]\r\n");
         assert_eq!(v.notes["Old"].text, "café\n[[Home]]\n");
-        // a rename to a name the file can't hold leaves the link as it was, and says so
         let (_, r) = v.rename_note("Home", "日本").unwrap();
         assert_eq!(r.failed, ["Old"]);
         assert_eq!(std::fs::read(d.path().join("Old.md")).unwrap(), b"caf\xe9\r\n[[Home]]\r\n");
@@ -1568,7 +1536,6 @@ mod tests {
         let be = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_be_bytes).collect() };
         std::fs::write(d.path().join("Le.md"), le("\u{feff}日本\r\n[[Be]] 😀\r\n")).unwrap();
         std::fs::write(d.path().join("Be.md"), be("\u{feff}x [[Le]]")).unwrap();
-        // not UTF-16 after all: odd length, a lone surrogate; read byte by byte instead
         std::fs::write(d.path().join("Odd.md"), b"\xff\xfeab\x00").unwrap();
         std::fs::write(d.path().join("Lone.md"), b"\xff\xfe\x00\xd8a\x00").unwrap();
         let mut v = Vault::new(d.path());
@@ -1623,14 +1590,14 @@ mod tests {
         assert_eq!(mode("Private.md"), 0o600);
         v.save("Shared", "both names").unwrap();
         assert_eq!(std::fs::read_to_string(outside.path().join("other-name.md")).unwrap(), "both names");
-        v.save("Shared", "both").unwrap(); // written in place, so cut to the shorter text
+        v.save("Shared", "both").unwrap();
         assert_eq!(std::fs::read_to_string(outside.path().join("other-name.md")).unwrap(), "both");
         assert_eq!(v.save("Locked", "y").unwrap_err().kind(), ErrorKind::PermissionDenied);
         assert_eq!(read(d.path(), "Locked.md"), "x");
         assert!(v.conflicts.is_empty());
         let mut files = std::fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>();
         files.sort();
-        assert_eq!(files, ["Linked.md", "Locked.md", "Private.md", "Shared.md"]); // no side files left
+        assert_eq!(files, ["Linked.md", "Locked.md", "Private.md", "Shared.md"]);
     }
 
     #[test]
@@ -1651,7 +1618,7 @@ mod tests {
             std::fs::read_to_string(d.path().join("Home.md")).unwrap(),
             "[[Big Idea]] and [[Notes/Big Idea#Part|alias]] and ![[Big Idea]] [md](Notes/Big%20Idea.md) `[[Idea]]`"
         );
-        assert_eq!(v.notes["Other"].text, "```\n[[Idea]]\n```\n[[Unrelated]]"); // code and other links untouched
+        assert_eq!(v.notes["Other"].text, "```\n[[Idea]]\n```\n[[Unrelated]]");
         assert_eq!(v.resolve("Big Idea").as_deref(), Some("Notes/Big Idea"));
     }
 
@@ -1659,10 +1626,10 @@ mod tests {
     fn renamed_name_that_becomes_ambiguous_links_by_path() {
         let d = tempfile::tempdir().unwrap();
         let mut v = make(d.path(), &[("A/Plan", ""), ("B/Draft", ""), ("Home", "[[Draft]]")]);
-        let (new, _) = v.rename_note("B/Draft", "Plan").unwrap(); // now two notes are named Plan
+        let (new, _) = v.rename_note("B/Draft", "Plan").unwrap();
         assert_eq!(new, "B/Plan");
         assert_eq!(v.notes["Home"].text, "[[B/Plan]]");
-        assert!(v.rename_note("B/Plan", "../A/Plan").is_err()); // taken
+        assert!(v.rename_note("B/Plan", "../A/Plan").is_err());
     }
 
     #[test]
@@ -1684,10 +1651,10 @@ mod tests {
         assert!(v.folders.contains("Empty") && v.folders.contains("Empty/Inner"));
         assert!(v.create_folder("Empty").is_err());
         assert_eq!(v.create_at("Empty/Inner", "first: note?").unwrap(), "Empty/Inner/first note");
-        assert!(v.create_at("", "home").is_err()); // taken (case-insensitively)
+        assert!(v.create_at("", "home").is_err());
         assert_eq!(v.trash("Box/Gone", false).unwrap(), ["Box/Gone"]);
         assert!(d.path().join(".trash/Gone.md").exists());
-        assert_eq!(v.resolve("Gone"), None); // its links are unresolved now
+        assert_eq!(v.resolve("Gone"), None);
         std::fs::write(d.path().join("Box/Gone.md"), "").unwrap();
         v.scan();
         assert_eq!(v.trash("Box", true).unwrap().len(), 2);
@@ -1704,7 +1671,6 @@ mod tests {
         let v = Vault::new(d.path());
         let (nodes, edges) = v.graph();
         assert_eq!(v.notes.len(), 142);
-        // test.md links into the vault, and to one note on purpose missing
         let ghosts: Vec<_> = nodes.keys().filter(|k| k.starts_with(UNRESOLVED)).collect();
         assert_eq!(ghosts, [&format!("{UNRESOLVED}a note that does not exist yet")]);
         let undirected: HashSet<(String, String)> =

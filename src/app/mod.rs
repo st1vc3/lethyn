@@ -242,26 +242,20 @@ impl App {
             } else {
                 "hold Esc for all keys · ctrl+p opens notes · ctrl+t searches them · [[ links them"
             });
-        } // else that notice says more
+        }
         app
     }
 
-    // --- layout --------------------------------------------------------------------------
     pub fn layout(&mut self, cols: i32, rows: i32) {
         (self.cols, self.rows) = (cols, rows);
         let split = self.pane.view == ViewMode::Split;
         let narrow = cols < NARROW_COLS;
-        // A narrow window keeps its status bar below the drawer: it says which pane has the keys.
         self.left_h = if narrow { (rows - 1).max(1) } else { rows };
         let r = (self.left_h as f64 * self.vsplit).round_ties_even() as i32;
         self.graph_rows = r.max(MIN_GRAPH_ROWS).min(self.left_h - MIN_FILES_ROWS).max(1);
         if narrow || (split && cols < SPLIT_WIDE_COLS) {
-            // The graph and files open as a drawer while one of them has the keys: over the whole
-            // window when it is narrow, over the rendered side when raw and rendered share it.
             let raw = ((cols - 1) / 2).max(1);
             let right = (raw + 1, (cols - raw - 1).max(1));
-            // A box (the switcher, a search, a question) wants the editor in view, and room: when
-            // the raw side is too narrow for it, the editor has the window while it is open.
             let boxed = self.pane.popup_open() && (narrow || raw < MIN_EDITOR_COLS);
             let drawer = matches!(self.focus, Focus::Graph | Focus::Files) && !boxed;
             (self.left_x, self.graph_cols) = if narrow { (0, cols) } else { right };
@@ -276,7 +270,7 @@ impl App {
             return;
         }
         let share = if split { self.side_split } else { self.split };
-        let g = (cols as f64 * share).round_ties_even() as i32; // half to even
+        let g = (cols as f64 * share).round_ties_even() as i32;
         let g = g.min(cols - 1 - MIN_EDITOR_COLS).max(MIN_GRAPH_COLS);
         self.graph_cols = g.min(cols - 2).max(1);
         (self.left_x, self.left_on, self.drawer) = (0, true, false);
@@ -298,13 +292,12 @@ impl App {
         }
     }
 
-    // --- notes ---------------------------------------------------------------------------
     /// The vault's notes or links changed: update the graph (animated) and the file tree.
     pub fn resync(&mut self, origin: Option<&str>) {
         if self.timelapse.is_none() {
             let (nodes, edges) = self.vault.graph();
             self.graph.sync(&nodes, &edges, origin);
-        } // else the time-lapse shows the vault as it is, note by note
+        }
         self.files.refresh(&self.vault);
         self.pane.forget_missing(&self.vault);
     }
@@ -354,7 +347,6 @@ impl App {
     /// one it names (opened, or created, first).
     pub fn follow_at_cursor(&mut self) {
         let (r, c) = self.pane.doc.cur;
-        // a footnote: from where it is referred to, to where it is written out, and back
         if let Some((id, def)) = footnote_at(&self.pane.doc.lines[r], c) {
             match find_footnote(&self.pane.doc.lines, &id, !def) {
                 Some(p) => self.pane.go_to(p),
@@ -384,7 +376,7 @@ impl App {
         let nid = match self.vault.resolve(&target) {
             Some(nid) => nid,
             None => {
-                self.sync_links(); // make sure the graph knows the link before the note appears
+                self.sync_links();
                 match self.vault.create(&target, "") {
                     Ok(nid) => {
                         let origin = self.pane.note.clone();
@@ -423,7 +415,6 @@ impl App {
     /// Say why the note could not be saved: first what matters, and what to do about it.
     fn save_failed(&mut self, e: &std::io::Error) {
         let msg = match unencodable(e) {
-            // the way out before the line it is on: what comes last goes first in a narrow window
             Some(why) => format!(
                 "{} has no {} · F4 saves it as UTF-8 · line {} · your edits are kept",
                 why.encoding.name(),
@@ -606,9 +597,8 @@ impl App {
         Some(self.vault.resolve(&target).unwrap_or_else(|| format!("{UNRESOLVED}{}", target.to_lowercase())))
     }
 
-    // --- export --------------------------------------------------------------------------
     pub fn export_picture(&mut self) -> Option<PathBuf> {
-        let focused = std::mem::replace(&mut self.graph.focused, false); // no focus styling in the picture
+        let focused = std::mem::replace(&mut self.graph.focused, false);
         let (w, h) = (self.graph.w as usize, self.graph.h as usize);
         let img = flatten(self.graph.render(), w, h, self.theme.background);
         self.graph.focused = focused;
@@ -637,7 +627,6 @@ impl App {
             }
             let c = &self.config;
             self.recorder = Some(Recorder::new(clock::now(), c.gif_fps, c.gif_max_width as usize, c.gif_max_seconds));
-            // The graph grows again, and the recording ends once it has settled.
             self.start_timelapse();
             self.rec_settled = None;
             self.pane.flash("Recording the graph growing… F6 stops now");
@@ -674,13 +663,11 @@ impl App {
     fn step_timelapse(&mut self, now: f64) {
         let Some(tl) = self.timelapse.as_mut() else { return };
         let (nodes, edges) = self.vault.graph();
-        // notes made or deleted meanwhile join at the end, or drop out
         tl.order.retain(|k| nodes.contains_key(k));
         let missing: Vec<String> = self.vault.notes.keys().filter(|k| !tl.order.contains(k)).cloned().collect();
         tl.order.extend(missing);
         let n = tl.order.len();
         if n == 0 {
-            // every note went meanwhile
             (self.timelapse, self.graph.calm) = (None, false);
             self.graph.sync(&nodes, &edges, None);
             return;
@@ -691,7 +678,6 @@ impl App {
         }
         tl.shown = due;
         let done = tl.shown >= n;
-        // in the time-lapse's order, each note with the unresolved links it is the first to make
         let mut sub_nodes: IndexMap<String, String> = IndexMap::new();
         for note in &tl.order[..tl.shown] {
             sub_nodes.insert(note.clone(), nodes[note].clone());
@@ -746,7 +732,6 @@ impl App {
         }
     }
 
-    // --- per-frame -----------------------------------------------------------------------
     /// Timers: live link sync, autosave, disk rescans.
     pub fn tick(&mut self) {
         self.now = clock::now();
@@ -758,7 +743,7 @@ impl App {
             self.sheet = Sheet::Held;
         }
         if !self.key_events && self.sheet == Sheet::Held && now - self.last_esc > REPEAT_GAP * 2.0 {
-            self.sheet = Sheet::Closed; // the Esc repeats stopped: it was let go
+            self.sheet = Sheet::Closed;
         }
         self.collect_exports();
         self.step_timelapse(now);
@@ -766,7 +751,7 @@ impl App {
             if self.graph.sim.active() || self.timelapse.is_some() || !self.left_on {
                 self.rec_settled = None;
             } else if now - *self.rec_settled.get_or_insert(now) >= SETTLE_TAIL {
-                self.toggle_recording(); // the animation is over
+                self.toggle_recording();
             }
         }
         self.pane.recording = self.recorder.as_ref().map(Recorder::elapsed);
@@ -786,8 +771,8 @@ impl App {
         }
         let peek = self.peek_key();
         self.graph.set_peek(peek);
-        self.pane.grep_step(&self.vault); // a search in a big vault goes on a step a frame
-        self.relayout(); // a notice may have opened
+        self.pane.grep_step(&self.vault);
+        self.relayout();
     }
 
     /// Seconds until the next timer is due.
@@ -797,16 +782,16 @@ impl App {
             due.push(self.pane.message_t + 4.05);
         }
         if self.encoding > 0 || self.recorder.is_some() {
-            due.push(self.now + 0.25); // REC timer, encoder results
+            due.push(self.now + 0.25);
         }
         if self.timelapse.is_some() {
-            due.push(self.now + 1.0 / 60.0); // the next note
+            due.push(self.now + 1.0 / 60.0);
         }
         if let Some(t) = self.esc_down {
             due.push(t + HOLD);
         }
         if self.pane.grep.as_ref().is_some_and(|g| !g.search.done) {
-            due.push(self.now + 0.001); // the search goes on
+            due.push(self.now + 0.001);
         }
         if !self.key_events && self.sheet == Sheet::Held {
             due.push(self.last_esc + REPEAT_GAP * 2.0 + 0.01);
@@ -830,13 +815,11 @@ impl App {
             out.push(divider);
         }
         if self.pane.view == ViewMode::Split && self.pane.x0 + self.pane.w < self.cols {
-            // between raw and rendered, or the drawer over the rendered side
             let mut divider = Surface::new(self.pane.x0 + self.pane.w, 0, 1, self.rows, blank);
             let drawer = self.left_on && self.drawer;
             for y in 0..self.rows - 1 {
                 divider.put(0, y, if drawer && y == self.graph_rows { "├" } else { "│" }, line, None);
             }
-            // the status bar runs on under the rendered side
             divider.put(0, self.rows - 1, "│", line.bg(t.bg(t.status_bar)), None);
             out.push(divider);
         }
@@ -854,7 +837,6 @@ impl App {
         let mut pane = Surface::new(self.pane.x0, 0, self.pane.w, self.rows, blank);
         let mut cur = self.pane.draw(&mut pane, &self.vault).map(|(x, y)| (x + self.pane.x0, y));
         if self.left_on && self.drawer && self.left_x == self.pane.x0 {
-            // the drawer is over the editor: its status bar shows below
             out.push(pane.rows_from(self.left_h));
             cur = cur.filter(|&(_, y)| y >= self.left_h);
         } else {
@@ -920,7 +902,7 @@ mod tests {
         typed(&mut app, "See [[crim");
         assert_eq!(app.pane.completion.as_ref().unwrap().items[0], "Movies/Crimson Garden");
         flush(&mut app);
-        assert!(app.graph.edges.is_empty()); // the link being typed is not in the graph yet
+        assert!(app.graph.edges.is_empty());
         key(&mut app, "enter");
         assert_eq!(app.pane.doc.lines.last().unwrap(), "See [[Crimson Garden]]");
         flush(&mut app);
@@ -957,7 +939,7 @@ mod tests {
         assert_eq!(app.pane.note.as_deref(), Some("Books/Dune"));
         key(&mut app, "ctrl+p");
         typed(&mut app, "Brand new");
-        keys(&mut app, &["up", "enter"]); // "Create" is the last row
+        keys(&mut app, &["up", "enter"]);
         assert_eq!(app.pane.note.as_deref(), Some("Brand new"));
         assert!(d.path().join("Brand new.md").exists());
     }
@@ -1002,17 +984,15 @@ mod tests {
         let mut app = make_app(d.path(), &[("Home", ""), ("Genres/Domestic suspense", ""), ("Books/Dune Messiah", "")]);
         typed(&mut app, "[[Dune");
         key(&mut app, "enter");
-        assert_eq!(app.pane.doc.lines.last().unwrap(), "[[Dune Messiah]]"); // real substring match: taken
+        assert_eq!(app.pane.doc.lines.last().unwrap(), "[[Dune Messiah]]");
         key(&mut app, "enter");
         typed(&mut app, "[[Hyperion");
         key(&mut app, "enter");
-        assert_eq!(app.pane.doc.lines.last().unwrap(), "[[Hyperion]]"); // no real match: "+ new note"
+        assert_eq!(app.pane.doc.lines.last().unwrap(), "[[Hyperion]]");
     }
 
     #[test]
     fn opening_a_longer_note_after_a_short_one() {
-        // Regression: the per-line highlight cache was keyed only by document version, which
-        // restarts at 0 for every opened note, so the second note was drawn with the first's cache.
         let d = tempfile::tempdir().unwrap();
         let long: Vec<String> = (0..50).map(|i| format!("line {i}")).collect();
         let mut app = make_app(d.path(), &[("Home", "short"), ("Long", &long.join("\n"))]);
@@ -1037,17 +1017,17 @@ mod tests {
         app.set_focus(Focus::Graph);
         ev(&mut app, "esc");
         app.tick();
-        assert_eq!(app.sheet, Sheet::Closed); // not yet held long enough
+        assert_eq!(app.sheet, Sheet::Closed);
         app.esc_down = Some(clock::now() - HOLD - 0.01);
         app.tick();
         assert_eq!(app.sheet, Sheet::Held);
-        app.on_event(&Event::Repeat("esc".into())); // the key repeating changes nothing
+        app.on_event(&Event::Repeat("esc".into()));
         assert_eq!(app.sheet, Sheet::Held);
         release(&mut app, "esc");
         assert_eq!(app.sheet, Sheet::Closed);
-        assert_eq!(app.focus, Focus::Graph); // a hold is not a tap: Esc did nothing else
+        assert_eq!(app.focus, Focus::Graph);
         ev(&mut app, "esc");
-        release(&mut app, "esc"); // a tap
+        release(&mut app, "esc");
         assert_eq!((app.sheet, app.focus), (Sheet::Closed, Focus::Editor));
     }
 
@@ -1058,7 +1038,7 @@ mod tests {
         app.key_events = true;
         app.set_focus(Focus::Files);
         ev(&mut app, "esc");
-        ev(&mut app, "x"); // pressed before Esc came up
+        ev(&mut app, "x");
         release(&mut app, "esc");
         assert_eq!(app.focus, Focus::Editor);
         assert_eq!(app.pane.doc.text(), "x");
@@ -1069,14 +1049,14 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let mut app = make_app(d.path(), &[("Home", "")]);
         app.set_focus(Focus::Graph);
-        ev(&mut app, "esc"); // the first one acts at once
+        ev(&mut app, "esc");
         assert_eq!(app.focus, Focus::Editor);
         ev(&mut app, "esc");
-        ev(&mut app, "esc"); // key repeat: held
+        ev(&mut app, "esc");
         assert_eq!(app.sheet, Sheet::Held);
         app.tick();
         assert_eq!(app.sheet, Sheet::Held);
-        app.last_esc -= 1.0; // the repeats stopped
+        app.last_esc -= 1.0;
         app.tick();
         assert_eq!(app.sheet, Sheet::Closed);
     }
@@ -1102,8 +1082,8 @@ mod tests {
         assert!(app.pane.prompt.as_ref().unwrap().title.contains("New folder in “Notes”"));
         answer(&mut app, "Drafts");
         assert!(d.path().join("Notes/Drafts").is_dir());
-        assert!(app.files.rows.iter().any(|r| r.folder && r.key == "Notes/Drafts")); // shown while empty
-        ev(&mut app, "a"); // the new folder is selected: the note goes in it
+        assert!(app.files.rows.iter().any(|r| r.folder && r.key == "Notes/Drafts"));
+        ev(&mut app, "a");
         answer(&mut app, "First");
         assert_eq!(app.pane.note.as_deref(), Some("Notes/Drafts/First"));
         assert_eq!(app.focus, Focus::Editor);
@@ -1113,9 +1093,8 @@ mod tests {
         ev(&mut app, "r");
         assert_eq!(app.pane.prompt.as_ref().unwrap().input, "Idea");
         ev(&mut app, "ctrl+u");
-        answer(&mut app, "First"); // Notes/Drafts/First exists too, but Notes/First is free
+        answer(&mut app, "First");
         assert!(app.pane.prompt.is_none(), "{:?}", app.pane.prompt.as_ref().map(|p| &p.error));
-        // Two notes are named First; the shorter path wins, as in Obsidian, so [[First]] is this one.
         assert_eq!(std::fs::read_to_string(d.path().join("Home.md")).unwrap(), "See [[First]]");
         assert!(app.pane.message.contains("links updated in 1 note"));
 
@@ -1124,12 +1103,12 @@ mod tests {
         ev(&mut app, "ctrl+u");
         answer(&mut app, "Ideas");
         assert!(d.path().join("Ideas/First.md").exists() && d.path().join("Ideas/Drafts/First.md").exists());
-        assert_eq!(app.vault.resolve("First").as_deref(), Some("Ideas/First")); // the link still finds it
+        assert_eq!(app.vault.resolve("First").as_deref(), Some("Ideas/First"));
         assert!(app.files.expanded.contains("Ideas"));
 
         select(&mut app, false, "Ideas/First");
         ev(&mut app, "d");
-        ev(&mut app, "n"); // keep it
+        ev(&mut app, "n");
         assert!(app.pane.prompt.is_none() && d.path().join("Ideas/First.md").exists());
         ev(&mut app, "d");
         ev(&mut app, "y");
@@ -1161,7 +1140,7 @@ mod tests {
         answer(&mut app, "Start");
         assert_eq!(app.pane.note.as_deref(), Some("Start"));
         assert_eq!(app.vault.notes["Other"].text, "back to [[Start]]");
-        assert_eq!(app.graph.index["Start"], i); // same node, no fade out and in
+        assert_eq!(app.graph.index["Start"], i);
         assert!(app.graph.dying.is_empty());
     }
 
@@ -1215,15 +1194,12 @@ mod tests {
         let mut app = App::new(Vault::new(d.path()), Some("Home"), None, cfg);
         app.layout(140, 40);
         let keys = |app: &mut App, ks: &str| ks.split(' ').for_each(|k| _ = app.on_key(&Event::Key(k.into())));
-        // typing in insert mode (Enter continues the line's indent) is in the macro too
         keys(&mut app, "g g q a A ! enter - esc j q @ a");
         assert_eq!(app.pane.doc.text(), "one!\n-\ntwo!\n-\nthree");
-        keys(&mut app, "u"); // the macro undoes as one step
+        keys(&mut app, "u");
         assert_eq!(app.pane.doc.text(), "one!\n-\ntwo\nthree");
-        // a macro that plays itself and never fails stops after MACRO_MAX keys
         keys(&mut app, "g g q b j k @ b q @ b");
         assert!(app.pane.message.starts_with("Macro stopped"), "{}", app.pane.message);
-        // a jump to another note keeps each note's marks
         keys(&mut app, "G m a : e space O t h e r enter j m a");
         assert_eq!(app.pane.note.as_deref(), Some("Other"));
         keys(&mut app, "ctrl+o ' a");
@@ -1239,7 +1215,6 @@ mod tests {
         let keys = |app: &mut App, ks: &str| ks.split(' ').for_each(|k| _ = app.on_key(&Event::Key(k.into())));
         let mut app = App::new(Vault::new(d.path()), Some("Home"), None, Config { vim: true, ..Config::default() });
         app.layout(140, 40);
-        // from the graph too; ctrl+t is not taken
         keys(&mut app, "super+g ctrl+f f o o enter");
         assert_eq!((app.focus, app.pane.doc.cur), (Focus::Editor, (0, 2)));
         keys(&mut app, "n");
@@ -1248,7 +1223,7 @@ mod tests {
         assert_eq!(app.pane.doc.text(), "a oo\nb oo\nc foo");
         keys(&mut app, "q b ctrl+f f o o enter x q");
         assert_eq!(app.pane.doc.text(), "a oo\nb oo\nc oo");
-        keys(&mut app, "g g @ b"); // nothing found: the macro stops there
+        keys(&mut app, "g g @ b");
         assert_eq!((app.pane.doc.text().as_str(), app.pane.message.as_str()), ("a oo\nb oo\nc oo", "Not found: foo"));
         keys(&mut app, ": 3 enter ctrl+t");
         assert_eq!((app.pane.doc.cur.0, app.pane.find.is_none()), (2, true));
@@ -1257,11 +1232,11 @@ mod tests {
         app.layout(140, 40);
         keys(&mut app, "ctrl+home ctrl+f o o enter");
         assert_eq!(app.pane.doc.cur, (0, 3));
-        keys(&mut app, "ctrl+f enter"); // the last search again
+        keys(&mut app, "ctrl+f enter");
         assert_eq!(app.pane.doc.cur, (1, 3));
         keys(&mut app, "ctrl+f o");
         assert!(app.pane.find.is_some());
-        app.on_mouse(mouse(0, true, false), 130, 3, 0, 0); // a click closes the bar
+        app.on_mouse(mouse(0, true, false), 130, 3, 0, 0);
         assert!(app.pane.find.is_none());
     }
 
@@ -1274,10 +1249,10 @@ mod tests {
         let mut app = App::new(Vault::new(d.path()), Some("Home"), None, cfg);
         app.layout(140, 40);
         ev(&mut app, "G");
-        ev(&mut app, "ctrl+p"); // vim: up a line, not the switcher
+        ev(&mut app, "ctrl+p");
         assert!(app.pane.switcher.is_none());
         assert_eq!(app.pane.doc.cur.0, 1);
-        ev(&mut app, "ctrl+g"); // vim's, not the graph
+        ev(&mut app, "ctrl+g");
         assert_eq!(app.focus, Focus::Editor);
         ev(&mut app, "super+g");
         assert_eq!(app.focus, Focus::Graph);
@@ -1291,7 +1266,7 @@ mod tests {
             ev(&mut app, k);
         }
         assert_eq!(app.pane.note.as_deref(), Some("Other"));
-        ev(&mut app, "ctrl+o"); // vim's jump back
+        ev(&mut app, "ctrl+o");
         assert_eq!(app.pane.note.as_deref(), Some("Home"));
         ev(&mut app, "super+]");
         assert_eq!(app.pane.note.as_deref(), Some("Other"));
@@ -1300,7 +1275,7 @@ mod tests {
         for k in ["A", "!", "esc", "super+s"] {
             ev(&mut app, k);
         }
-        assert_eq!(std::fs::read_to_string(d.path().join("Home.md")).unwrap(), "one!\ntwo\nthree"); // reopened: cursor on line 1
+        assert_eq!(std::fs::read_to_string(d.path().join("Home.md")).unwrap(), "one!\ntwo\nthree");
         ev(&mut app, "shift+super+n");
         assert!(app.pane.switcher.as_ref().is_some_and(|s| s.create_first));
     }
@@ -1311,7 +1286,7 @@ mod tests {
         let mut app = make_app(d.path(), &[("Home", "")]);
         ev(&mut app, "super+g");
         assert_eq!(app.focus, Focus::Editor);
-        assert!(app.pane.doc.text().is_empty()); // and typed nothing
+        assert!(app.pane.doc.text().is_empty());
         ev(&mut app, "ctrl+g");
         assert_eq!(app.focus, Focus::Graph);
     }
@@ -1330,10 +1305,10 @@ mod tests {
         app.save();
         assert!(app.pane.message.contains("Could not save") && app.pane.dirty());
         assert!(app.save_due.is_some_and(|t| t >= app.now + 1.0));
-        key(&mut app, "ctrl+s"); // says why, not "Saved"
+        key(&mut app, "ctrl+s");
         assert!(app.pane.message.starts_with("Could not save"), "{}", app.pane.message);
         mode(0o755);
-        assert_eq!(app.save_or_rescue(), None); // writable again: saved, nothing to rescue
+        assert_eq!(app.save_or_rescue(), None);
         assert!(!app.pane.dirty());
     }
 
@@ -1344,12 +1319,12 @@ mod tests {
         key(&mut app, "ctrl+end");
         typed(&mut app, " [[Oth");
         assert!(app.pane.completion.is_some());
-        flush(&mut app); // autosaved: the buffer is clean, the popup still open
-        std::fs::write(d.path().join("Home.md"), "x").unwrap(); // shorter than where the popup started
+        flush(&mut app);
+        std::fs::write(d.path().join("Home.md"), "x").unwrap();
         app.rescan();
         assert_eq!(app.pane.doc.text(), "x");
-        assert!(app.pane.completion.is_none()); // the popup belonged to the old text
-        flush(&mut app); // used to slice the new text at the old position
+        assert!(app.pane.completion.is_none());
+        flush(&mut app);
         typed(&mut app, "y");
     }
 
@@ -1359,12 +1334,12 @@ mod tests {
         let mut app = make_app(d.path(), &[("Home", "[[Other]]")]);
         app.on_event(&Event::Key("f1".into()));
         assert_eq!(app.sheet, Sheet::Open);
-        app.on_event(&Event::Key("a".into())); // closes the sheet without typing
+        app.on_event(&Event::Key("a".into()));
         assert!(app.sheet == Sheet::Closed && !app.pane.doc.text().contains('a'));
         key(&mut app, "ctrl+c");
         assert!(app.pane.message.contains("ctrl+q"));
-        keys(&mut app, &["ctrl+n", "H", "o", "m", "e", "enter"]); // create is the default even if names are close
-        assert_eq!(app.pane.note.as_deref(), Some("Home")); // exact name exists: opening it, not a duplicate
+        keys(&mut app, &["ctrl+n", "H", "o", "m", "e", "enter"]);
+        assert_eq!(app.pane.note.as_deref(), Some("Home"));
         keys(&mut app, &["ctrl+n", "H", "o", "m", "enter"]);
         assert_eq!(app.pane.note.as_deref(), Some("Hom"));
         app.on_mouse(mouse(8, true, false), 90, 5, 0, 0);
@@ -1406,7 +1381,7 @@ mod tests {
         app.pane.hover_link = Some("Other".into());
         app.on_mouse(Mouse { leave: true, ..mouse(3, true, true) }, 10, 10, 50, 50);
         assert!(app.graph.hover.is_none() && app.files.hover.is_none() && app.pane.hover_link.is_none());
-        assert_eq!(app.pane.note.as_deref(), Some("Home")); // and nothing was clicked or dragged
+        assert_eq!(app.pane.note.as_deref(), Some("Home"));
     }
 
     #[test]
@@ -1414,16 +1389,16 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let mut app = make_app(d.path(), &[("Home", "")]);
         app.set_view(ViewMode::Split);
-        app.layout(120, 40); // narrow: raw | rendered, the left column folded away
+        app.layout(120, 40);
         assert_eq!((app.pane.x0, app.pane.w, app.pane.preview, app.left_on), (0, 59, Some((60, 60)), false));
         assert_eq!(app.region(80, 10), Region::Preview);
-        app.set_focus(Focus::Graph); // the drawer, over the rendered side
+        app.set_focus(Focus::Graph);
         assert_eq!((app.left_on, app.left_x, app.graph_cols, app.pane.preview), (true, 60, 60, None));
         assert_eq!((app.region(80, 5), app.region(10, 5)), (Region::Graph, Region::Editor));
         app.set_focus(Focus::Editor);
         assert!(!app.left_on && app.pane.preview.is_some());
 
-        app.layout(200, 40); // wide: the graph and files stay, in a narrower column
+        app.layout(200, 40);
         assert_eq!((app.left_x, app.graph_cols, app.left_on), (0, 56, true));
         assert_eq!((app.pane.x0, app.pane.w, app.pane.preview), (57, 71, Some((129, 71))));
         assert_eq!(app.region(56, 5), Region::Cols);
@@ -1440,11 +1415,10 @@ mod tests {
     fn a_narrow_window_gives_the_editor_the_width_and_the_graph_and_files_a_drawer() {
         let d = tempfile::tempdir().unwrap();
         let mut app = make_app(d.path(), &[("Home", "[[Other]]"), ("Other", "")]);
-        app.layout(46, 12); // too narrow for 16 columns beside 30
+        app.layout(46, 12);
         assert_eq!((app.pane.x0, app.pane.w, app.left_on, app.drawer), (0, 46, false, true));
         assert_eq!((app.region(3, 3), app.region(16, 3)), (Region::Editor, Region::Editor));
         assert_eq!(surfaces(&mut app), [(0, 0, 46, 12)]);
-        // the graph and files open over the editor, all but its status bar
         key(&mut app, "ctrl+e");
         assert_eq!((app.left_on, app.left_x, app.graph_cols, app.left_h, app.pane.w), (true, 0, 46, 11, 46));
         let gr = app.graph_rows;
@@ -1456,30 +1430,26 @@ mod tests {
         assert_eq!(app.region(3, 11), Region::Editor);
         let (out, cur) = app.draw_text();
         let at: Vec<_> = out.iter().map(|s| (s.x0, s.y0, s.w, s.h)).collect();
-        assert_eq!(at, [(0, gr, 46, 11 - gr), (0, 11, 46, 1)]); // no divider; the status bar
+        assert_eq!(at, [(0, gr, 46, 11 - gr), (0, 11, 46, 1)]);
         assert!(out[1].row_text(0).contains(" FILES "), "{}", out[1].row_text(0));
         assert_eq!(cur, None);
-        // esc closes it, ctrl+g opens it on the graph, ctrl+g again closes it
         key(&mut app, "esc");
         assert!(!app.left_on && app.focus == Focus::Editor);
         key(&mut app, "ctrl+g");
         assert!(app.left_on && app.focus == Focus::Graph);
         key(&mut app, "ctrl+g");
         assert!(!app.left_on);
-        // a box (here a rename from the files) is over the editor, the drawer out of its way
         key(&mut app, "ctrl+e");
         key(&mut app, "r");
         assert!(app.pane.prompt.is_some() && app.focus == Focus::Files && !app.left_on);
         assert_eq!(surfaces(&mut app), [(0, 0, 46, 12)]);
         key(&mut app, "esc");
         assert!(app.pane.prompt.is_none() && app.left_on);
-        // a click on a note opens it, and the editor has the window again
         let row = app.graph_rows + 1 + app.files.rows.iter().position(|r| r.key == "Other").unwrap() as i32;
         app.on_mouse(mouse(0, true, false), 5, row, 0, 0);
         app.on_mouse(mouse(0, false, false), 5, row, 0, 0);
         assert_eq!(app.pane.note.as_deref(), Some("Other"));
         assert!(!app.left_on && app.focus == Focus::Editor);
-        // one column more: beside each other again
         app.layout(47, 12);
         assert_eq!((app.left_on, app.drawer, app.graph_cols, app.left_h), (true, false, 16, 12));
         assert_eq!((app.pane.x0, app.pane.w), (17, 30));
@@ -1492,12 +1462,12 @@ mod tests {
         app.layout(40, 21);
         key(&mut app, "ctrl+e");
         let gr = app.graph_rows;
-        assert_eq!(gr, 11); // of the 20 rows above the status bar
+        assert_eq!(gr, 11);
         app.on_mouse(mouse(0, true, false), 3, gr, 0, 0);
         app.on_mouse(mouse(0, true, true), 3, 6, 0, 0);
         app.on_mouse(mouse(0, false, false), 3, 6, 0, 0);
         assert_eq!(app.graph_rows, 6);
-        app.on_mouse(mouse(0, true, true), 39, 5, 0, 0); // no column divider to drag
+        app.on_mouse(mouse(0, true, true), 39, 5, 0, 0);
         assert_eq!((app.graph_cols, app.dragging), (40, None));
     }
 
@@ -1509,19 +1479,16 @@ mod tests {
         app.layout(40, 12);
         assert_eq!((app.pane.x0, app.pane.w, app.pane.preview, app.left_on), (0, 19, Some((20, 20)), false));
         assert_eq!(surfaces(&mut app), [(19, 0, 1, 12), (20, 0, 20, 12), (0, 0, 19, 12)]);
-        // the drawer is over both sides; the status bar below it runs the window's width
         key(&mut app, "ctrl+e");
         assert_eq!((app.left_x, app.graph_cols, app.left_h), (0, 40, 11));
         assert_eq!((app.pane.x0, app.pane.w, app.pane.preview), (0, 40, None));
         assert_eq!(surfaces(&mut app), [(0, app.graph_rows, 40, 11 - app.graph_rows), (0, 11, 40, 1)]);
         key(&mut app, "esc");
         assert_eq!((app.pane.w, app.pane.preview), (19, Some((20, 20))));
-        // a box has the window's width while it is open
         key(&mut app, "ctrl+p");
         assert_eq!((app.pane.w, app.pane.preview), (40, None));
         key(&mut app, "esc");
         assert_eq!((app.pane.w, app.pane.preview), (19, Some((20, 20))));
-        // wider, the raw side is still too narrow for a box, the drawer is over the rendered side
         app.layout(56, 14);
         key(&mut app, "ctrl+e");
         assert_eq!((app.left_x, app.graph_cols, app.left_h, app.pane.w), (28, 28, 14, 27));
@@ -1529,7 +1496,6 @@ mod tests {
         assert_eq!((app.left_on, app.pane.w, app.pane.preview), (false, 56, None));
         key(&mut app, "esc");
         assert_eq!((app.left_on, app.pane.w, app.pane.preview), (true, 27, None));
-        // and with room for a box on the raw side, the drawer stays beside it
         app.layout(61, 14);
         key(&mut app, "r");
         assert_eq!((app.left_on, app.pane.w), (true, 30));
@@ -1549,7 +1515,7 @@ mod tests {
         app.on_mouse(mouse(0, true, true), 3, 10, 0, 0);
         app.on_mouse(mouse(0, false, false), 3, 10, 0, 0);
         assert_eq!(app.graph_rows, 10);
-        app.layout(60, 8); // tiny terminal still leaves room for both
+        app.layout(60, 8);
         assert!(app.graph_rows >= 1 && app.rows - app.graph_rows >= 4);
     }
 
@@ -1575,7 +1541,7 @@ mod tests {
             app.graph_frame(&mut KittyCanvas::new(crate::kitty::Transport::Direct));
             std::thread::sleep(std::time::Duration::from_millis(35));
         }
-        keys(&mut app, &["ctrl+g", "g"]); // same toggle from graph focus
+        keys(&mut app, &["ctrl+g", "g"]);
         let deadline = clock::now() + 10.0;
         while app.encoding > 0 && clock::now() < deadline {
             app.tick();
@@ -1592,7 +1558,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("v")).unwrap();
         std::fs::write(d.path().join("v/Home.md"), "[[A]] [[Missing]]").unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20)); // some file systems keep coarse times
+        std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(d.path().join("v/A.md"), "[[Home]]").unwrap();
         let out = d.path().join("out");
         let mut app = App::new(Vault::new(&d.path().join("v")), Some("Home"), Some(&out), plain());
@@ -1602,12 +1568,10 @@ mod tests {
             app.graph.update(1.0 / 60.0);
         }
         key(&mut app, "f6");
-        // the graph starts again from the oldest note, without ripples or glow
         assert!(app.recorder.is_some() && app.timelapse.is_some() && app.graph.calm);
-        assert_eq!(app.graph.keys, ["Home", "?missing"]); // the oldest note, and its unresolved link
+        assert_eq!(app.graph.keys, ["Home", "?missing"]);
         let mut canvas = KittyCanvas::new(crate::kitty::Transport::Direct);
         let (mut most, mut settled_at) = (0, None);
-        // Frames are few and steps don't wait: how fast the machine is mustn't matter.
         let deadline = clock::now() + 60.0;
         for step in 0.. {
             if app.recorder.is_none() || clock::now() > deadline {
@@ -1624,7 +1588,6 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        // every note and the unresolved link came in, and it ran on a beat after settling
         assert_eq!((most, app.graph.n(), app.graph.calm), (3, 3, false));
         assert!(clock::now() - settled_at.unwrap() >= SETTLE_TAIL - 0.05);
         assert!(app.recorder.is_none());
@@ -1634,7 +1597,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(app.pane.prompt.as_ref().unwrap().title, "GIF saved");
-        key(&mut app, "q"); // any key but enter closes the box, and does what it does
+        key(&mut app, "q");
         assert!(app.pane.prompt.is_none() && app.pane.doc.text().contains('q'));
     }
 
@@ -1648,10 +1611,10 @@ mod tests {
         let mut app = App::new(Vault::new(d.path()), Some("A"), None, plain());
         app.layout(120, 40);
         assert_eq!(app.vault.oldest_first(), ["B", "C", "A"]);
-        keys(&mut app, &["ctrl+g", "a"]); // Obsidian's "animate"
+        keys(&mut app, &["ctrl+g", "a"]);
         assert_eq!(app.graph.keys, ["B"]);
         app.vault.save("D", "[[B]]").unwrap();
-        app.resync(None); // a new note waits its turn
+        app.resync(None);
         assert_eq!(app.graph.n(), 1);
         let t0 = app.timelapse.as_ref().unwrap().t0;
         app.step_timelapse(t0 + 60.0);
@@ -1659,7 +1622,6 @@ mod tests {
         assert_eq!(app.graph.keys, ["B", "C", "A", "D"]);
         assert_eq!(app.graph.edges.len(), 1);
 
-        // every note gone while it plays: it just ends
         keys(&mut app, &["a"]);
         for name in ["A", "B", "C", "D"] {
             std::fs::remove_file(d.path().join(format!("{name}.md"))).unwrap();
@@ -1722,7 +1684,7 @@ mod tests {
         app.open("Home", true);
         assert_eq!(app.pane.message, "");
         let app = App::new(Vault::new(d.path()), Some("Old"), None, plain());
-        assert_eq!(app.pane.message, "Opened as Windows-1252 · F4 saves it as UTF-8"); // in place of the startup hint
+        assert_eq!(app.pane.message, "Opened as Windows-1252 · F4 saves it as UTF-8");
     }
 
     #[test]
@@ -1736,7 +1698,6 @@ mod tests {
         app.save();
         let msg = "Windows-1252 has no “😀” · F4 saves it as UTF-8 · line 1 · your edits are kept";
         assert_eq!(app.pane.message, msg);
-        // a save asked for asks; n leaves everything as it was
         key(&mut app, "ctrl+s");
         let prompt = app.pane.prompt.as_ref().expect("the question");
         assert_eq!(prompt.title, "Save “Old” as UTF-8?");
@@ -1747,7 +1708,6 @@ mod tests {
         key(&mut app, "n");
         assert!(app.pane.prompt.is_none() && app.pane.dirty());
         assert_eq!(std::fs::read(&old).unwrap(), b"caf\xe9\r\nmac\r");
-        // F4 asks the same; y writes UTF-8, keeping the line endings
         key(&mut app, "f4");
         key(&mut app, "y");
         assert!(app.pane.prompt.is_none() && !app.pane.dirty());
@@ -1792,8 +1752,6 @@ mod tests {
 
     #[test]
     fn vim_replace_mode_moves_with_the_arrows_like_nvim() {
-        // a move starts a new change: backspace can't go back past it, a count is dropped, and `.`
-        // repeats what was typed after it (as an insert); checked against nvim
         let cases = [
             ("abc def ghi\nxyz uvw", "w R X Y left Z esc 0 ` [ x", "abc Xf ghi\nxyz uvw", (0, 5)),
             ("abc def ghi\nxyz uvw", "w R X Y left esc 0 ` ] x", "abc XY ghi\nxyz uvw", (0, 6)),
@@ -1888,7 +1846,6 @@ mod tests {
         assert_eq!(app.pane.message, "Mark not set");
     }
 
-    // --- ctrl+t: the text of every note -------------------------------------------------------
     fn grep_rows(app: &App) -> Vec<(String, usize)> {
         app.pane.grep.as_ref().unwrap().search.hits.iter().map(|h| (h.note.clone(), h.line + 1)).collect()
     }
@@ -1909,7 +1866,7 @@ mod tests {
         ];
         let mut app = make_app(d.path(), &files);
         key(&mut app, "ctrl+end");
-        typed(&mut app, "unsaved apple"); // the open note is searched as it is in the editor
+        typed(&mut app, "unsaved apple");
         key(&mut app, "ctrl+t");
         typed(&mut app, "apple");
         assert_eq!(grep_rows(&app), [("Home".into(), 3), ("Home".into(), 4), ("Notes/Fruit".into(), 4)]);
@@ -1920,9 +1877,8 @@ mod tests {
         assert!(app.pane.grep.is_none());
         assert_eq!(app.pane.note.as_deref(), Some("Notes/Fruit"));
         assert_eq!(app.pane.doc.cur, (3, 8));
-        key(&mut app, "ctrl+alt+left"); // back, through the history
+        key(&mut app, "ctrl+alt+left");
         assert_eq!(app.pane.note.as_deref(), Some("Home"));
-        // smart case, and the last query comes back selected: typing replaces it
         key(&mut app, "ctrl+t");
         assert_eq!(app.pane.grep.as_ref().unwrap().search.query, "apple");
         assert_eq!(app.pane.grep.as_ref().unwrap().sel, 2);
@@ -1936,7 +1892,7 @@ mod tests {
         key(&mut app, "ctrl+t");
         keys(&mut app, &["backspace", "z", "z", "z"]);
         assert!(screen(&mut app).contains("No matches"));
-        key(&mut app, "enter"); // nothing to open: it stays open
+        key(&mut app, "enter");
         assert!(app.pane.grep.is_some());
     }
 
@@ -1944,7 +1900,7 @@ mod tests {
     fn ctrl_t_in_vim_mode_sets_the_search_for_n_and_marks_where_it_came_from() {
         let (mut app, _d) = vim_app(&[("Home", "one\ntwo apple\nthree\nfour apple\nfive apple"), ("Other", "x")]);
         assert_eq!(app.pane.doc.cur, (0, 0));
-        ev(&mut app, "ctrl+t"); // ctrl, not cmd: vim has no use for ctrl+t
+        ev(&mut app, "ctrl+t");
         assert!(app.pane.grep.is_some());
         for k in ["a", "p", "p", "l", "e", "down", "enter"] {
             ev(&mut app, k);
@@ -1957,8 +1913,8 @@ mod tests {
         for k in ["`", "`"] {
             ev(&mut app, k);
         }
-        assert_eq!(app.pane.doc.cur, (4, 5)); // `` swaps with the place before the last jump
-        ev(&mut app, "super+t"); // (kitty's: not the search)
+        assert_eq!(app.pane.doc.cur, (4, 5));
+        ev(&mut app, "super+t");
         assert!(app.pane.grep.is_none());
     }
 
@@ -1983,7 +1939,7 @@ mod tests {
         assert_eq!(app.pane.note.as_deref(), Some("Fruit"));
         assert_eq!(app.pane.doc.cur, (2, 0));
         key(&mut app, "ctrl+t");
-        app.on_mouse(mouse(0, true, false), col, app.rows - 2, 0, 0); // outside: closes it
+        app.on_mouse(mouse(0, true, false), col, app.rows - 2, 0, 0);
         assert!(app.pane.grep.is_none());
         assert_eq!(app.pane.doc.cur, (2, 0));
     }
@@ -2008,7 +1964,7 @@ mod tests {
             let read = crate::grep::READ.get();
             assert!(read <= crate::grep::STEP + long.len() + 1, "a key read {read} bytes");
             if !app.pane.grep.as_ref().unwrap().search.done {
-                assert!(app.next_timer() <= 0.01); // the next frame comes right away
+                assert!(app.next_timer() <= 0.01);
             }
         }
         let mut frames = 0;

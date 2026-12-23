@@ -64,7 +64,7 @@ impl Query {
     /// false. The line is read a piece at a time, only as far as it takes.
     pub fn each(&self, line: &str, from: usize, to: usize, f: &mut dyn FnMut(usize, usize) -> bool) {
         let to = to.min(line.len());
-        let longest = 4 * self.needle.chars().count(); // bytes a match can take in the line
+        let longest = 4 * self.needle.chars().count();
         let ceil = |mut i: usize| {
             while !line.is_char_boundary(i) {
                 i += 1;
@@ -73,7 +73,6 @@ impl Query {
         };
         let mut pos = from;
         while pos < to {
-            // the matches that start in [pos, stop), from the text up to `end`
             let stop = ceil((pos + PIECE).min(to));
             let end = ceil((stop + longest).min(line.len()));
             let part = &line[pos..end];
@@ -88,7 +87,6 @@ impl Query {
                     break;
                 }
                 if self.whole && !crate::vim::whole_word(line, sa, sb - sa) {
-                    // not a whole word here: the next one may start inside it
                     i = a + hay[a..].chars().next().map_or(1, char::len_utf8);
                     continue;
                 }
@@ -304,13 +302,13 @@ mod tests {
     fn matches_follow_one_another_and_fold_case_as_vim_does() {
         assert_eq!(q("aa").in_line("aaaa"), [(0, 2), (2, 4)]);
         assert_eq!(q("ab").in_line("xAbab"), [(1, 3), (3, 5)]);
-        assert_eq!(q("Ab").in_line("xAbab"), [(1, 3)]); // a capital: case matters
-        assert_eq!(Query::new("Ab", false, false).unwrap().in_line("xAbab"), [(1, 3), (3, 5)]); // not typed (`*`)
-        assert_eq!(q("k").in_line("a\u{212a}b"), [(1, 4)]); // the Kelvin sign folds to k
-        assert_eq!(q("i").in_line("İi"), [(2, 3)]); // "İ" folds to two characters: itself
+        assert_eq!(q("Ab").in_line("xAbab"), [(1, 3)]);
+        assert_eq!(Query::new("Ab", false, false).unwrap().in_line("xAbab"), [(1, 3), (3, 5)]);
+        assert_eq!(q("k").in_line("a\u{212a}b"), [(1, 4)]);
+        assert_eq!(q("i").in_line("İi"), [(2, 3)]);
         assert_eq!(q("é").in_line("ÉtÉ"), [(0, 2), (3, 5)]);
         assert_eq!(Query::new("ab", false, true).unwrap().in_line("abab ab xab ab"), [(5, 7), (12, 14)]);
-        assert_eq!(q("σ").in_line("ΑΣ σ"), [(2, 4), (5, 7)]); // one character at a time: no final sigma
+        assert_eq!(q("σ").in_line("ΑΣ σ"), [(2, 4), (5, 7)]);
         assert!(Query::new("", true, false).is_none());
     }
 
@@ -338,7 +336,7 @@ mod tests {
         }
         let one = lines("x foo y");
         let f = Finder { lines: &one, q: &query, matches: None };
-        assert_eq!(f.next((0, 2), false), Some(((0, 2, 5), true))); // the only one: round to itself
+        assert_eq!(f.next((0, 2), false), Some(((0, 2, 5), true)));
         assert_eq!(f.next((0, 2), true), Some(((0, 2, 5), true)));
         assert_eq!(Finder { lines: &one, q: &q("zz"), matches: None }.next((0, 0), false), None);
     }
@@ -371,7 +369,6 @@ mod tests {
         let mb = Matches::new(&l, &b, Some((&a, &ma)));
         assert_eq!(mb.spans, [(999, 0, 8)]);
         assert!(crate::editor::READ.get() < 200, "{}", crate::editor::READ.get());
-        // a different query reads everything again
         let mc = Matches::new(&l, &q("ine 999"), Some((&a, &ma)));
         assert_eq!(mc.spans, [(999, 1, 8)]);
     }

@@ -84,7 +84,7 @@ fn command(key: &str, vim: bool) -> Option<Command> {
         match key {
             "super+p" | "super+o" => Some(Open),
             "shift+super+n" => Some(NewNote),
-            "super+/" => Some(Keys), // shift+cmd+/ is kitty's own
+            "super+/" => Some(Keys),
             "super+g" => Some(Graph),
             "super+e" => Some(Files),
             "super+s" => Some(Save),
@@ -139,7 +139,6 @@ impl App {
                     self.esc_down = Some(now);
                     return true;
                 }
-                // No release events: a held Esc arrives as a quick run of Escs.
                 self.esc_run = if now - self.last_esc < REPEAT_GAP { self.esc_run + 1 } else { 1 };
                 self.last_esc = now;
                 if self.esc_run >= 3 {
@@ -153,10 +152,10 @@ impl App {
             }
             _ => {
                 if self.esc_down.take().is_some() && self.sheet != Sheet::Held {
-                    self.on_key(&Event::Key("esc".into())); // Esc tapped, then this key before Esc came up
+                    self.on_key(&Event::Key("esc".into()));
                 }
                 if self.sheet != Sheet::Closed {
-                    self.sheet = Sheet::Closed; // any key closes the sheet
+                    self.sheet = Sheet::Closed;
                     return true;
                 }
                 self.on_key(ev)
@@ -169,7 +168,7 @@ impl App {
     /// to quit.
     pub fn on_key(&mut self, ev: &Event) -> bool {
         let go_on = self.key_and_macro(ev);
-        self.relayout(); // a box opened or closed: a narrow window's drawer makes way for it
+        self.relayout();
         go_on
     }
 
@@ -183,9 +182,6 @@ impl App {
         if let Some(v) = self.pane.vim.as_mut() {
             v.take_failed();
         }
-        // A macro that plays one plays it in its place (vim's typeahead); one that never fails
-        // and plays itself stops after MACRO_MAX keys.
-        // The whole macro undoes as one step.
         if self.macro_keys.is_empty() {
             return true;
         }
@@ -202,7 +198,7 @@ impl App {
                 return false;
             }
             if self.pane.vim.as_mut().is_some_and(|v| v.take_failed()) {
-                self.macro_keys.clear(); // a key failed: the macro stops, as in vim
+                self.macro_keys.clear();
             }
         }
         self.pane.doc.hold(false);
@@ -221,7 +217,7 @@ impl App {
             return false;
         }
         if self.pane.prompt.as_ref().is_some_and(|p| p.notice()) && !matches!(key, "enter" | "esc") {
-            self.pane.prompt = None; // a notice: any other key closes it, and does what it does
+            self.pane.prompt = None;
         }
         if self.pane.prompt.is_some() {
             if let Some((kind, input)) = self.pane.prompt_key(ev) {
@@ -337,7 +333,6 @@ impl App {
                     match out {
                         Out::Copied(copied) => {
                             self.clipboard_out.extend(osc52_copy(&self.pane.clipboard));
-                            // ctrl+c quits in most terminal apps; say what happened instead
                             self.pane.flash(match copied {
                                 Copied::Selection => "Copied",
                                 Copied::Line => "Copied the line · ctrl+q quits",
@@ -359,7 +354,6 @@ impl App {
     fn vim_action(&mut self, action: vim::Action) -> bool {
         match action {
             vim::Action::Save => self.save_now(),
-            // vim's way to change the encoding a file is written in (and here, write it)
             vim::Action::Encoding(name) if matches!(name.to_lowercase().as_str(), "utf-8" | "utf8") => {
                 match self.save_as_utf8() {
                     Ok(msg) => self.pane.flash(&msg),
@@ -369,7 +363,7 @@ impl App {
             vim::Action::Encoding(name) => {
                 self.pane.flash(&format!("Can't save as {name}: a note stays in its encoding, or becomes UTF-8"))
             }
-            vim::Action::Quit | vim::Action::SaveQuit => return false, // quitting always saves
+            vim::Action::Quit | vim::Action::SaveQuit => return false,
             vim::Action::Open(name) => match self.vault.resolve(&name) {
                 Some(nid) => self.open(&nid, true),
                 None => self.create(&name),
@@ -378,7 +372,7 @@ impl App {
                 if let Some(note) = self.pane.note.clone() {
                     self.answer(PromptKind::Rename { folder: false, key: note }, &name);
                     if let Some(p) = self.pane.prompt.take() {
-                        self.pane.flash(&p.error); // :rename has no box to show an error in
+                        self.pane.flash(&p.error);
                     }
                 }
             }
@@ -388,7 +382,7 @@ impl App {
                 if self.pane.note.as_deref() == Some(note.as_str()) {
                     self.pane.go_to_mark(&self.vault, mark, line);
                 } else {
-                    self.pane.flash("Mark not set"); // its note is gone
+                    self.pane.flash("Mark not set");
                     if let Some(v) = self.pane.vim.as_mut() {
                         v.lost_mark(mark);
                     }
@@ -451,7 +445,7 @@ impl App {
                 self.export_picture();
             }
             "g" => self.toggle_recording(),
-            "a" => self.start_timelapse(), // Obsidian's "animate": the graph grows again
+            "a" => self.start_timelapse(),
             k => {
                 self.graph.on_key(k);
             }
@@ -490,7 +484,7 @@ impl App {
         self.graph.focused = focus == Focus::Graph;
         self.files.focused = focus == Focus::Files;
         self.pane.update_completion(&self.vault);
-        self.relayout(); // a narrow window opens the graph and files as a drawer
+        self.relayout();
     }
 
     /// Show Markdown another way; side by side changes the layout.
@@ -526,7 +520,6 @@ impl App {
 
     fn mouse(&mut self, m: Mouse, col: i32, row: i32, gx: i32, gy: i32) {
         if m.leave {
-            // The pointer left the window: nothing is under it any more (a drag keeps going).
             if self.dragging.is_none() && self.graph.drag.is_none() && !self.pane.dragging {
                 self.graph.hover = None;
                 self.files.hover = None;
@@ -537,15 +530,14 @@ impl App {
         let click = m.press && !m.motion && m.button == 0 && m.wheel == 0;
         if self.sheet != Sheet::Closed {
             if m.press && !m.motion {
-                self.sheet = Sheet::Closed; // a click closes the sheet, and does nothing else
+                self.sheet = Sheet::Closed;
             }
             return;
         }
         if m.press && !m.motion && m.wheel == 0 {
-            self.pane.close_find(); // a click leaves the cursor where the find took it
+            self.pane.close_find();
         }
         if m.press && !m.motion && (m.button == 8 || m.button == 9) {
-            // mouse back / forward buttons
             return self.go(if m.button == 8 { -1 } else { 1 });
         }
         if let Some(divider) = self.dragging {

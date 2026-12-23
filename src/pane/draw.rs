@@ -75,7 +75,6 @@ pub fn fit_message(msg: &str, room: usize) -> String {
             None => break,
         }
     }
-    // after the last whole word, when that keeps two thirds of the room (a long path is cut)
     let cut = fit_width(msg, room.saturating_sub(1));
     let word_end = if msg[cut..].starts_with(' ') { Some(cut) } else { msg[..cut].rfind(' ') };
     match word_end {
@@ -153,7 +152,6 @@ impl EditorPane {
         self.cursor_xy = None;
         self.draw_header(s);
         self.draw_text(s, vault);
-        // (in a pane too narrow for what the status bar starts with, the cursor stays in it)
         let cmdline_cursor = self.draw_status(s, vault).map(|(x, y)| (x.clamp(0, (self.w - 1).max(0)), y));
         if self.completion.is_some() {
             self.draw_completion(s, vault);
@@ -187,7 +185,6 @@ impl EditorPane {
         let (folder, name) = note.rsplit_once('/').unwrap_or(("", note));
         let mut path = if folder.is_empty() { String::new() } else { format!("{} / ", folder.replace('/', " / ")) };
         let mut name = name.to_string();
-        // in a narrow pane the folders go first ("… / "), then the name's end ("…"); the dot stays
         let room = (self.w - 2 - x - if self.dirty() { 2 } else { 0 }).max(0) as usize;
         if text_width(&path) + text_width(&name) > room {
             path = if !folder.is_empty() && text_width(&name) + 4 <= room { "… / ".into() } else { String::new() };
@@ -247,15 +244,11 @@ impl EditorPane {
         let bottom = self.h - 1;
         while row < bottom && li < self.doc.lines.len() {
             let state = self.state(li);
-            // the rendered side shows each line from its first row: a long one is rendered only
-            // as far as the rows left take
             let cells = rendered.then(|| (bottom - row + 2) as usize * tw);
             let view = self.view_with(li, rendered, tw, cells, &mut is_resolved);
             let text = &view.text;
-            // a long line is wrapped only as far as the rows left show it
             let need = sub + (bottom - row) as usize + 1;
             let (starts, all) = wrap_until(text, tw, &|s| s.len() > need);
-            // rendered text draws a horizontal rule across the text column
             let rule = view.pieces.first().is_some_and(|p| p.kind == Kind::Hr && !p.verbatim);
             for k in sub..starts.len() {
                 if row >= bottom {
@@ -314,7 +307,7 @@ impl EditorPane {
         let x0 = tx + text_width(&text[a..lo.min(b).max(a)]) as i32;
         let mut w = if hi > lo { text_width(&text[lo..hi]) as i32 } else { 0 };
         if last_row && li < r1 {
-            w += 1; // the line break is selected too
+            w += 1;
         }
         s.restyle_bg(x0, row, w, self.theme.bg(self.theme.selection));
     }
@@ -336,7 +329,6 @@ impl EditorPane {
         let recent = clock::now() - self.message_t < 4.0 && !self.message.is_empty();
         let hints = mode_hints(&self.mode);
         if !hints.is_empty() {
-            // The pane with the keyboard always shows; a message goes beside it.
             let x =
                 s.put(x, y, &format!(" {} ", self.mode.to_uppercase()), Style::new(t.badge, t.accent).bold(true), None);
             let room = self.w - x - 2;
@@ -362,8 +354,6 @@ impl EditorPane {
             }
             let count = self.search_count();
             if let Some(line) = &v.cmdline {
-                // a search being typed: how many matches it has, at the right (shorter, or not
-                // at all, when the line would have too little room)
                 let mut right = self.w - 1;
                 if let Some((count, none)) = &count {
                     let want = (text_width(line) as i32).clamp(1, 8);
@@ -380,8 +370,6 @@ impl EditorPane {
                 return Some((end, y));
             }
             if let Some((count, _)) = &count {
-                // the last search's place in its matches, while the cursor is on one (shorter in
-                // a narrow pane)
                 let short = count.split(" · ").next().unwrap_or_default();
                 if let Some(count) = [count.as_str(), short].into_iter().find(|c| x + (text_width(c) as i32) < self.w) {
                     x = s.put(x, y, count, status, None) + 2;
@@ -410,7 +398,6 @@ impl EditorPane {
         } else if self.focused && self.link_under_cursor().is_some() {
             link_hints.iter().map(String::as_str).collect()
         } else if self.vim.is_some() {
-            // with vim, the app's shortcuts are on cmd and ctrl is vim's
             vec![
                 "cmd+p open · ctrl+t search · cmd+g graph · cmd+e files · hold esc: keys",
                 "cmd+p open · ctrl+t search · hold esc: keys",
@@ -426,7 +413,6 @@ impl EditorPane {
             ]
         };
         let shortest = text_width(hints.last().unwrap()) as i32;
-        // The shortest hint always fits (counters make room for it); then the longest that fits.
         while !parts.is_empty() && text_width(&parts.join(" · ")) as i32 + 3 + shortest > self.w - x {
             parts.remove(0);
         }

@@ -266,7 +266,7 @@ fn layout(
     hint: bool,
     stacked: Option<bool>,
 ) -> Layout {
-    let cap = px * 0.55; // padding inside a key cap
+    let cap = px * 0.55;
     let key_w = secs.iter().flat_map(|s| s.rows).map(|(k, _)| r.width(k, px)).fold(0.0, f64::max) + 2.0 * cap;
     let desc_w = secs.iter().flat_map(|s| s.rows).map(|(_, d)| r.width(d, px)).fold(0.0, f64::max);
     let title_w = secs.iter().map(|s| r.width(s.title, px)).fold(0.0, f64::max);
@@ -277,13 +277,11 @@ fn layout(
     let mut best: Option<Layout> = None;
     let share = |n: usize| (max_w - 2.0 * pad - (n - 1) as f64 * gutter) / n as f64;
     for n in fit..=most {
-        // one column narrower than its natural width wraps its descriptions
         let col_w = if n == fit { natural.min(share(n)) } else { share(n) };
         if col_w < title_w {
             break;
         }
         let l = arrange(r, secs, px, n, col_w, key_w, (gutter, pad), hint, stacked);
-        // too narrow for a few words next to a column's keys: more columns won't help
         if n > fit && l.key_ws.iter().fold(f64::INFINITY, |a, &b| a.min(b)) > col_w - px * BESIDE - px * 7.0 {
             break;
         }
@@ -319,8 +317,6 @@ fn arrange(
     };
     let mut descs: Vec<Vec<Vec<String>>> = secs.iter().map(|s| wrap(r, s, col_w - key_w - px * BESIDE)).collect();
     let mut columns = fill(&descs.iter().map(|d| section_h(d, px, false)).collect::<Vec<_>>(), n);
-    // Each column's keys only need room for its own key caps: rewrap with the space that frees
-    // (descriptions only get shorter, so the columns still fit).
     let key_widths = |r: &mut dyn Measure, columns: &[Vec<usize>]| -> Vec<f64> {
         let cap_w =
             |r: &mut dyn Measure, i: usize| secs[i].rows.iter().map(|(k, _)| r.width(k, px)).fold(0.0, f64::max);
@@ -334,7 +330,6 @@ fn arrange(
             cramped |= col_w - kw - px * BESIDE < px * MIN_BESIDE && descs[i].iter().any(|d| d.len() > 1);
         }
     }
-    // under their keys, every description in the column's full width
     let stacked = stacked.unwrap_or(cramped);
     if stacked {
         descs = secs.iter().map(|s| wrap(r, s, col_w - cap)).collect();
@@ -342,17 +337,14 @@ fn arrange(
         key_ws = key_widths(r, &columns);
     }
     let heights: Vec<f64> = descs.iter().map(|d| section_h(d, px, stacked)).collect();
-    // the gap after a column's last section (and row) is not part of the panel
     let last_gap = SECTION_GAP * px + if stacked { STACKED_GAP * px } else { 0.0 };
     let tallest = columns.iter().map(|c| c.iter().map(|&i| heights[i]).sum::<f64>()).fold(0.0, f64::max) - last_gap;
     let header = pad + TITLE * px + px * 1.2;
     let cols = columns.len() as f64;
-    // at least as wide as the title and the hint beside it
     let hint_w = if hint { px * 2.0 + HINTS.iter().map(|h| r.width(h, px)).fold(0.0, f64::max) } else { 0.0 };
     let head_w = r.width("Keys", half(px * TITLE)) + hint_w;
     let w = (cols * col_w + (cols - 1.0) * gutter).max(head_w) + 2.0 * pad;
     let h = header + tallest + pad * 0.8;
-    // a word too long for its line, or a title or key cap wider than its column
     let mut overflow = false;
     for (column, &kw) in columns.iter().zip(&key_ws) {
         for &i in column {
@@ -413,7 +405,6 @@ fn fill(heights: &[f64], n: usize) -> Vec<Vec<usize>> {
 /// every key in smaller text before any is left out.
 fn fit(r: &mut dyn Measure, secs: &[&Section], w: f64, h: f64, dpr: f64) -> Option<Layout> {
     let fits = |l: &Layout| l.w <= w * 0.96 && l.h <= h * 0.94 && !l.overflow;
-    // a small window: smaller text rather than a cut-off sheet
     let sizes: Vec<f64> =
         std::iter::successors(Some(half(13.0 * dpr).max(MIN_PX)), |&px| (px > MIN_PX).then_some(px - 0.5)).collect();
     for stacked in [None, Some(true)] {
@@ -425,15 +416,11 @@ fn fit(r: &mut dyn Measure, secs: &[&Section], w: f64, h: f64, dpr: f64) -> Opti
         }
     }
     let px = MIN_PX;
-    // the note, in as many lines as the window's width takes
     let pad = px * 2.0;
     let room = w * 0.96 - 2.0 * pad;
     let note = wrap_words(r, MORE, px, room);
     let note_w = note.iter().map(|line| r.width(line, px)).fold(0.0, f64::max);
-    let note_h = line_h(px) + (note.len() - 1) as f64 * wrap_h(px); // its lines as close as a description's
-    // The keys that fit: the first rows in order, or the first rows of each of the first sections
-    // (which fills the columns of a wide, low window), whichever shows the most. Without the hint
-    // beside the title when that is what makes the sheet too wide.
+    let note_h = line_h(px) + (note.len() - 1) as f64 * wrap_h(px);
     let total: usize = secs.iter().map(|s| s.rows.len()).sum();
     let longest = secs.iter().map(|s| s.rows.len()).max().unwrap_or(0);
     let mut parts: Vec<Vec<Section>> = (1..total).rev().map(|n| first_rows(secs, n)).collect();
@@ -469,7 +456,6 @@ fn fit(r: &mut dyn Measure, secs: &[&Section], w: f64, h: f64, dpr: f64) -> Opti
             return best;
         }
     }
-    // no key fits: the note alone
     let l = Layout {
         secs: vec![],
         title: false,
@@ -511,10 +497,8 @@ enum Mark<'a> {
 fn marks<'a>(r: &mut Renderer, l: &'a Layout, w: f64, h: f64, held: bool) -> ((f64, f64), Vec<Mark<'a>>) {
     let (x0, y0) = (((w - l.w) / 2.0).max(0.0), ((h - l.h) / 2.0).max(0.0));
     let mut out = vec![];
-    // Header: title, and how to close.
     let baseline = y0 + l.pad + l.px * TITLE * 0.8;
     if l.title {
-        // on the half pixel, as measured
         out.push(Mark::Text { text: "Keys", x: x0 + l.pad, y: baseline, px: half(l.px * TITLE), ink: Ink::Title });
     }
     if l.hint {
@@ -536,7 +520,6 @@ fn marks<'a>(r: &mut Renderer, l: &'a Layout, w: f64, h: f64, held: bool) -> ((f
                 out.push(Mark::Cap { x: cx, y: top, w: r.text_width(key, l.px) + 2.0 * cap, h: cap_h });
                 let text_y = top + cap_h / 2.0 + l.px * 0.36;
                 out.push(Mark::Text { text: key, x: cx + cap, y: text_y, px: l.px, ink: Ink::Key });
-                // beside the keys, or under them in line with the key's text
                 let (x, first) = if l.stacked { (cx + cap, 1.0) } else { (cx + l.key_ws[c] + l.px * BESIDE, 0.0) };
                 for (k, line) in desc.iter().enumerate() {
                     let y = text_y + (first + k as f64) * wrap_h(l.px);
@@ -547,7 +530,6 @@ fn marks<'a>(r: &mut Renderer, l: &'a Layout, w: f64, h: f64, held: bool) -> ((f
             y += l.px * SECTION_GAP;
         }
     }
-    // the note that there are more keys, at the bottom
     for (k, line) in l.note.iter().enumerate() {
         let above = (l.note.len() - 1 - k) as f64 * wrap_h(l.px);
         let y = y0 + l.h - l.pad * 0.8 - (line_h(l.px) - l.px) / 2.0 - above;
@@ -562,7 +544,6 @@ pub fn render(r: &mut Renderer, t: &Theme, w: u32, h: u32, dpr: f64, vim: bool, 
     let (w, h) = (w.max(1), h.max(1));
     let Some(mut pm) = Pixmap::new(w, h) else { return vec![] };
     let (wf, hf) = (w as f64, h as f64);
-    // The app behind, dimmed: what a terminal can do instead of a frosted blur of its text.
     pm.fill(rgba([8, 8, 10], 0.62));
     let Some(l) = fit(r, &sections(vim), wf, hf, dpr) else { return straight_rgba(&pm) };
     let ((x0, y0), marks) = marks(r, &l, wf, hf, held);
@@ -607,9 +588,6 @@ mod tests {
     fn sheet_fits_wide_and_narrow_windows() {
         let t = Theme::default();
         let mut r = Renderer::new(Arc::new(t.clone()));
-        // (w, h, vim, roomy): in a roomy window every key fits with any font; in a tight one that
-        // depends on the font (Linux draws wider glyphs than macOS), so either every key fits or
-        // the sheet says that some were left out
         for (w, h, vim, roomy) in [
             (1600, 1000, true, true),
             (900, 1400, false, true),
@@ -621,7 +599,7 @@ mod tests {
             let l = fit(&mut r, &secs, w as f64, h as f64, 1.0).unwrap();
             assert!(l.w <= w as f64 && l.h <= h as f64, "{w}x{h}: panel {}x{}", l.w, l.h);
             let placed: usize = l.columns.iter().map(Vec::len).sum();
-            assert_eq!((placed, l.hint), (secs.len(), true), "{w}x{h}"); // every section is on the sheet
+            assert_eq!((placed, l.hint), (secs.len(), true), "{w}x{h}");
             let all = l.secs.iter().map(|s| s.rows.len()).sum::<usize>() == secs.iter().map(|s| s.rows.len()).sum();
             assert!(all == l.note.is_empty() && (all || !roomy), "{w}x{h} {vim}: {:?}", l.note);
         }
@@ -631,13 +609,11 @@ mod tests {
     fn a_window_too_small_for_every_key_shows_the_first_ones_and_says_so() {
         let t = Theme::default();
         let mut r = Renderer::new(Arc::new(t.clone()));
-        // cells of 10 x 20 pixels: 30 x 10, 15 x 30, 80 x 6 cells
         for (w, h) in [(300, 200), (150, 600), (800, 120)] {
             for vim in [false, true] {
                 let l = fit(&mut r, &sections(vim), w as f64, h as f64, 1.0).unwrap();
                 assert!(l.w <= w as f64 && l.h <= h as f64, "{w}x{h}: panel {}x{}", l.w, l.h);
                 assert!(!l.note.is_empty() && l.px == MIN_PX, "{w}x{h}: {} px", l.px);
-                // the first rows of sections, in order
                 let all = sections(vim);
                 for (i, s) in l.secs.iter().enumerate() {
                     assert!(s.title == all[i].title && all[i].rows.starts_with(s.rows), "{w}x{h}");
@@ -646,7 +622,6 @@ mod tests {
                 assert!(0 < shown && shown < all.iter().map(|s| s.rows.len()).sum(), "{w}x{h}");
             }
         }
-        // text sizes are on the half pixel, as measured and drawn
         let l = fit(&mut r, &sections(false), 600.0, 360.0, 1.0).unwrap();
         assert_eq!((l.px * 2.0).fract(), 0.0);
     }
@@ -695,7 +670,6 @@ mod tests {
             }
         }
         assert!(checked > 0 && kinds.len() == 3, "{kinds:?}");
-        // where nothing fits, the window only dims
         let rgba = render(&mut r, &t, 10, 20, 1.0, false, true);
         assert!(rgba.chunks(4).all(|p| p == &rgba[..4]));
     }
@@ -767,7 +741,6 @@ mod tests {
         (60.0, 40.0, 1.0, false),
         (20.0, 20.0, 1.0, false),
         (10.0, 20.0, 1.0, true),
-        // narrow and tall: 12 x 30, 16 x 36, 20 x 40 and 30 x 60 cells of 10 x 20 pixels, and of 20 x 40
         (120.0, 600.0, 1.0, false),
         (120.0, 600.0, 1.0, true),
         (160.0, 720.0, 1.0, false),
@@ -784,14 +757,12 @@ mod tests {
     #[test]
     fn a_narrow_window_puts_descriptions_under_their_keys() {
         let mut r = Renderer::new(Arc::new(Theme::default()));
-        // 12 x 30, 16 x 30 and 20 x 40 cells of 10 x 20 pixels, and of 20 x 40
         let (one, two) = (20.0 / 17.0, 40.0 / 17.0);
         let windows = [(120.0, 600.0, one), (160.0, 600.0, one), (200.0, 800.0, one), (240.0, 1200.0, two)];
         for (w, h, dpr) in windows.into_iter().chain([(320.0, 1200.0, two), (400.0, 1600.0, two)]) {
             for vim in [false, true] {
                 let l = fit(&mut r, &sections(vim), w, h, dpr).unwrap();
                 let at = format!("{w}x{h} at {dpr}, vim {vim}");
-                // 12 x 30 cells leave room beside the keys for a word or two, with any font
                 assert!(l.stacked || w > 120.0, "{at}");
                 if !l.stacked {
                     for (column, &kw) in l.columns.iter().zip(&l.key_ws) {
@@ -829,8 +800,8 @@ mod tests {
         let rgba = render(&mut r, &t, 1200, 800, 1.0, false, true);
         assert_eq!(rgba.len(), 1200 * 800 * 4);
         let px = |x: usize, y: usize| &rgba[(y * 1200 + x) * 4..][..4];
-        assert!(px(2, 2)[3] > 100 && px(2, 2)[3] < 255); // the corner: a translucent scrim
-        assert_eq!(px(600, 400)[3], 255); // the centre: the panel
+        assert!(px(2, 2)[3] > 100 && px(2, 2)[3] < 255);
+        assert_eq!(px(600, 400)[3], 255);
     }
 
     #[test]
@@ -846,19 +817,16 @@ mod tests {
     fn a_small_window_wraps_descriptions_before_shrinking_the_text() {
         let mut r = Renderer::new(Arc::new(Theme::default()));
         let l = fit(&mut r, &sections(false), 500.0, 400.0, 1.0).unwrap();
-        assert!(l.columns.len() > 1 && l.px > MIN_PX, "{} {:?}", l.px, l.columns); // readable, in columns
-        assert!(l.descs.iter().flatten().any(|d| d.len() > 1)); // by wrapping some descriptions
+        assert!(l.columns.len() > 1 && l.px > MIN_PX, "{} {:?}", l.px, l.columns);
+        assert!(l.descs.iter().flatten().any(|d| d.len() > 1));
         let big = fit(&mut r, &sections(false), 1600.0, 1000.0, 1.0).unwrap();
-        assert!(big.descs.iter().flatten().all(|d| d.len() == 1)); // a large window doesn't wrap
+        assert!(big.descs.iter().flatten().all(|d| d.len() == 1));
     }
 
     #[test]
     fn the_sheet_is_measured_the_same_way_with_any_font() {
-        // The exact layout depends on the system font; what keeps it steady must hold with any
-        // font: text sizes on the half pixel, no kerning, and a space between fallback glyphs in
-        // the main font.
         let mut r = Renderer::new(Arc::new(Theme::default()));
-        let l = fit(&mut r, &sections(false), 600.0, 360.0, 1.0).unwrap(); // 60 x 18 cells of 10 x 20 pixels
+        let l = fit(&mut r, &sections(false), 600.0, 360.0, 1.0).unwrap();
         assert_eq!(((l.px * 2.0).fract(), &l.columns), (0.0, &vec![vec![0, 1], vec![2, 3]]));
         let mut w = |s: &str| r.plain_width(s, 7.0);
         let whole = w("ctrl+alt+← →");

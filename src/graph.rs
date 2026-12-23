@@ -129,7 +129,6 @@ pub struct GraphView {
     e_glow: Vec<bool>,
     e_src_first: Vec<bool>,
     nbrs: Vec<Vec<usize>>,
-    // per-node animated state
     /// world radius, eased toward the degree-based target
     radius_w: Vec<f64>,
     /// neighbourhood highlight
@@ -250,7 +249,6 @@ impl GraphView {
         self.group_rgb = (0..self.n()).map(|i| self.group_color(i)).collect();
     }
 
-    // --- model -----------------------------------------------------------------------------
     pub fn n(&self) -> usize {
         self.keys.len()
     }
@@ -264,7 +262,6 @@ impl GraphView {
         let mut changed = false;
         let accent = rgb_f(self.theme.accent);
 
-        // An unresolved target that became a real note keeps its node (and its position).
         for (key, name) in nodes {
             if self.index.contains_key(key) || is_unresolved(key) {
                 continue;
@@ -387,7 +384,6 @@ impl GraphView {
             self.palette.entry(g).or_insert(slot);
         }
         if self.n() == 0 {
-            // d3's phyllotaxis initial placement: deterministic, no overlaps
             self.sim = Simulation::new(keys.len(), &[]);
         } else {
             let mut placed_nbr: HashMap<&str, &str> = HashMap::new();
@@ -512,7 +508,6 @@ impl GraphView {
         self.edges_dirty = true;
     }
 
-    // --- editor coupling -------------------------------------------------------------------
     pub fn set_active(&mut self, key: Option<&str>) {
         if key == self.active.as_deref() {
             return;
@@ -551,7 +546,6 @@ impl GraphView {
         }
     }
 
-    // --- geometry --------------------------------------------------------------------------
     pub fn resize(&mut self, width: u32, height: u32, dpr: f64) {
         (self.w, self.h, self.dpr) = (width.max(1), height.max(1), dpr);
         self.wake = true;
@@ -621,13 +615,9 @@ impl GraphView {
         }
         let span = [(hi[0] - lo[0]).max(1.0), (hi[1] - lo[1]).max(1.0)];
         let (w, h, dpr) = (self.w as f64, self.h as f64, self.dpr);
-        // Keep clear of the title (top) and the HUD plus the lowest node's label (bottom), and
-        // leave room at the sides for labels; on a large graph the proportional margin rules.
-        // (capped, so a small view still has room for the graph)
         let (top, bottom, side) = ((34.0 * dpr).min(h * 0.12), (56.0 * dpr).min(h * 0.2), (28.0 * dpr).min(w * 0.1));
         let fit = ((w - 2.0 * side).max(1.0) / span[0]).min((h - top - bottom).max(1.0) / span[1]);
         let scale = fit.min((w / span[0]).min(h / span[1]) * 0.86).min(3.0 * dpr);
-        // centre the nodes in the band between title and HUD
         let shift = (bottom - top) / 2.0 / scale;
         ([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0 + shift], scale / dpr)
     }
@@ -644,7 +634,6 @@ impl GraphView {
         self.cam_goal = None;
     }
 
-    // --- input -----------------------------------------------------------------------------
     /// Returns (needs redraw, key of a note that was clicked).
     pub fn on_mouse(&mut self, m: Mouse) -> (bool, Option<String>) {
         let (x, y) = (m.x as f64, m.y as f64);
@@ -740,7 +729,6 @@ impl GraphView {
         true
     }
 
-    // --- animation -------------------------------------------------------------------------
     /// Advance physics and animations by dt seconds. Returns true while anything moves.
     pub fn update(&mut self, dt: f64) -> bool {
         self.now += dt;
@@ -751,7 +739,6 @@ impl GraphView {
             self.rebuild_edges();
         }
         if self.n() > 0 && self.sim.active() {
-            // The dots keep clear of each other at the size they are drawn, with a small gap that grows with them.
             self.sim.radii = self.radius_w.iter().map(|r| (r + 0.75) * self.dot_size).collect();
             self.sim.step();
             moving = true;
@@ -819,11 +806,10 @@ impl GraphView {
         }
     }
 
-    // --- drawing ---------------------------------------------------------------------------
     /// The current frame as straight-alpha RGBA, self.w x self.h.
     pub fn render(&mut self) -> &[u8] {
         if self.edges_dirty {
-            self.rebuild_edges(); // sync() since the last update(), e.g. an export right after typing a link
+            self.rebuild_edges();
         }
         let (mut f, label_nodes) = self.frame();
         self.place_labels(&mut f, &label_nodes);
@@ -836,7 +822,6 @@ impl GraphView {
         let (pad, gap, w) = (4.0 * self.dpr, 2.0 * self.dpr, self.w as f64);
         let mut order: Vec<usize> = (0..f.labels.len()).collect();
         order.sort_by(|&a, &b| nodes[b].1.total_cmp(&nodes[a].1));
-        // The title and HUD come first: a label doesn't cover them.
         let (h, dpr) = (self.h as f64, self.dpr);
         let mut placed: Vec<[f64; 4]> = (self.renderer.hud_layout(f, w, h, dpr).into_iter())
             .map(|(text, x, y, px, _)| {
@@ -849,7 +834,7 @@ impl GraphView {
             let (text, cx, y, px, col) = &mut f.labels[k];
             let half = self.renderer.text_width(text, *px) / 2.0;
             if (0.0..=w).contains(cx) && half * 2.0 + 2.0 * pad <= w {
-                *cx = cx.clamp(half + pad, w - half - pad); // a node near the edge keeps its whole label
+                *cx = cx.clamp(half + pad, w - half - pad);
             }
             let rect = [*cx - half - gap, *y - *px * 0.8, *cx + half + gap, *y + *px * 0.25];
             let hit = placed.iter().any(|p| p[0] < rect[2] && rect[0] < p[2] && p[1] < rect[3] && rect[1] < p[3]);
@@ -893,7 +878,6 @@ impl GraphView {
         let dim: Vec<f64> = self.hl.iter().map(|h| (1.0 - 0.82 * (d - h)).clamp(0.0, 1.0)).collect();
         let fade = self.fades(false);
 
-        // --- edges ---------------------------------------------------------------------
         let base_w = dpr * self.zoom.clamp(0.6, 1.2);
         for (j, &(a, b)) in self.e.iter().enumerate() {
             let ew = self.aw[a].max(self.aw[b]);
@@ -907,7 +891,6 @@ impl GraphView {
             let alpha = (1.0 - 0.82 * d * (1.0 - ew)) * fade[a].min(fade[b]);
             let mix = (ew * (0.45 + d).min(1.0)).clamp(0.0, 1.0);
             if grow >= 1.0 && glow <= 0.0 {
-                // Quantised, so the renderer can batch edges into few paints.
                 let rgb = mix3(edge, accent, mix);
                 let q = |v: f64| (v / 4.0).round_ties_even() * 4.0;
                 let col = [q(rgb[0]), q(rgb[1]), q(rgb[2]), q(alpha * 255.0)];
@@ -940,7 +923,6 @@ impl GraphView {
             f.strokes.push(([p_src[0], p_src[1], tip[0], tip[1]], rgba(col, 255.0 * (1.0 - u)), base_w, 0.0));
         }
 
-        // --- nodes ---------------------------------------------------------------------
         let active = self.active.as_ref().and_then(|a| self.index.get(a)).copied();
         let node_rgb = rgb_f(th.graph_node);
         for i in 0..n {
@@ -954,9 +936,8 @@ impl GraphView {
         f.nodes_r = r.clone();
         let weight: Vec<f64> = (0..n).map(|i| self.hl[i] + self.aw[i] * 0.5).collect();
         f.order = (0..n).collect();
-        f.order.sort_by(|&a, &b| weight[a].total_cmp(&weight[b])); // stable
+        f.order.sort_by(|&a, &b| weight[a].total_cmp(&weight[b]));
 
-        // --- rings, ripples, peek ------------------------------------------------------
         if let Some(a) = active {
             f.rings.push((xy[a][0], xy[a][1], r[a] + 3.2 * dpr, 1.4 * dpr, rgba(accent, 230.0), 0.0));
         }
@@ -1000,9 +981,8 @@ impl GraphView {
             }
         }
 
-        // --- labels --------------------------------------------------------------------
         if self.show_labels {
-            let zoom_a = 0.8 * ((self.zoom - 1.3) / 0.7).clamp(0.0, 1.0); // labels fade in when zoomed
+            let zoom_a = 0.8 * ((self.zoom - 1.3) / 0.7).clamp(0.0, 1.0);
             let font_px = 11.0 * dpr * self.zoom.sqrt().clamp(0.85, 1.5);
             let (label, label_focus) = (rgb_f(th.graph_label), rgb_f(th.graph_label_focus));
             for &i in &f.order {
@@ -1027,7 +1007,6 @@ impl GraphView {
                     col = [label[0] * 0.75, label[1] * 0.75, label[2] * 0.75];
                 }
                 f.labels.push((self.names[i].clone(), x, y + r[i] + size * 1.1, size, rgba(col, 255.0 * la)));
-                // The open note, hover and peek always show; then the most visible, then the most lit.
                 label_nodes.push((i, if big { f64::INFINITY } else { la + 0.25 * (self.hl[i] + self.aw[i]) }));
             }
         }
@@ -1078,8 +1057,6 @@ mod tests {
         for (u, big) in usual.iter().zip(g.radii()) {
             assert!((big - 4.0 * u).abs() < 1e-9, "{big} vs {u}");
         }
-        // A click just past where the usual dot (and its 4 px of slack) ends, on the side away
-        // from the other dot, finds the dot only when it is bigger.
         let (a, b) = (g.index["a"], g.index["b"]);
         let (pa, pb) = (g.to_screen(g.sim.pos[a]), g.to_screen(g.sim.pos[b]));
         let len = (pa[0] - pb[0]).hypot(pa[1] - pb[1]);
@@ -1101,8 +1078,8 @@ mod tests {
         g.sync(&nodes(&[("a", "a"), ("b", "b"), ("?c", "c")]), &edges(&[("a", "b"), ("a", "?c")]), Some("a"));
         assert_eq!((g.n(), g.edges.len()), (3, 2));
         let new = g.index["?c"];
-        assert!(dist(g.sim.pos[new], g.sim.pos[g.index["a"]]) < 20.0); // spawned next to its source
-        assert!(g.update(1.0 / 60.0)); // animating
+        assert!(dist(g.sim.pos[new], g.sim.pos[g.index["a"]]) < 20.0);
+        assert!(g.update(1.0 / 60.0));
         g.render();
 
         g.sync(&nodes(&[("a", "a"), ("b", "b")]), &edges(&[("a", "b")]), None);
@@ -1123,7 +1100,7 @@ mod tests {
         g.sync(&nodes(&[("a", "a"), ("Notes/Idea", "Idea")]), &edges(&[("a", "Notes/Idea")]), None);
         assert_eq!(g.index["Notes/Idea"], i);
         assert!(dist(g.sim.pos[i], pos) < 1e-9);
-        assert!(g.dying.is_empty() && g.dead_edges.is_empty()); // morphed, not removed and re-added
+        assert!(g.dying.is_empty() && g.dead_edges.is_empty());
     }
 
     #[test]
@@ -1177,9 +1154,9 @@ mod tests {
         let mut g = view();
         g.sync(&nodes(&[("a", "First long label"), ("b", "Second long label")]), &Edges::new(), None);
         settle(&mut g, 0.5);
-        (g.auto_fit, g.zoom, g.cam) = (false, 3.0, [0.0, 0.0]); // zoomed in: every label shows
+        (g.auto_fit, g.zoom, g.cam) = (false, 3.0, [0.0, 0.0]);
         g.sim.fix(0, 0.0, 0.0);
-        g.sim.fix(1, 1.0, 1.0); // on top of each other
+        g.sim.fix(1, 1.0, 1.0);
         g.update(1.0 / 60.0);
         g.render();
         assert_eq!(g.occluded.len(), 1);
@@ -1188,8 +1165,8 @@ mod tests {
             g.render();
         }
         let labels = g.placed_labels();
-        assert_eq!(labels.len(), 1, "{labels:?}"); // the hidden one faded out completely
-        g.sim.fix(1, 0.0, 60.0); // moved apart: it comes back
+        assert_eq!(labels.len(), 1, "{labels:?}");
+        g.sim.fix(1, 0.0, 60.0);
         for _ in 0..60 {
             g.update(1.0 / 60.0);
             g.render();
@@ -1204,7 +1181,7 @@ mod tests {
         settle(&mut g, 0.5);
         (g.auto_fit, g.zoom) = (false, 3.0);
         let [x, _] = g.to_screen(g.sim.pos[0]);
-        g.cam[0] -= (g.w as f64 - 3.0 - x) / g.scale(); // the node 3 px from the right edge
+        g.cam[0] -= (g.w as f64 - 3.0 - x) / g.scale();
         let (_, cx, _) = g.placed_labels().remove(0);
         let half = g.renderer.text_width("A label much wider than its node", 11.0 * 1.5) / 2.0;
         assert!(cx + half <= g.w as f64, "label runs off the right edge: {cx} + {half}");
@@ -1222,7 +1199,6 @@ mod tests {
         let rgba = g.render().to_vec();
         assert_eq!(rgba[3], 0);
         assert!(rgba.chunks(4).any(|p| p[3] == 255));
-        // Straight alpha: an anti-aliased node edge keeps its colour instead of being darkened.
         let max_rgb = |pred: &dyn Fn(u8) -> bool| {
             rgba.chunks(4).filter(|p| pred(p[3])).map(|p| p[0].max(p[1]).max(p[2])).max().unwrap_or(0)
         };

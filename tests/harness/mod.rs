@@ -63,7 +63,7 @@ pub fn encode_key(name: &str) -> Vec<u8> {
         "delete" => Some(3),
         "pageup" => Some(5),
         "pagedown" => Some(6),
-        "f3" => Some(13), // kitty's keyboard protocol has no other form of F3
+        "f3" => Some(13),
         "f5" => Some(15),
         "f6" => Some(17),
         _ => None,
@@ -227,7 +227,6 @@ impl State {
     fn process(&mut self, data: &[u8]) {
         let mut buf = std::mem::take(&mut self.pending);
         buf.extend_from_slice(data);
-        // Hold back an unfinished graphics command until the rest arrives.
         if let Some(start) = buf.windows(2).rposition(|w| w == b"\x1b_")
             && !buf[start..].windows(2).any(|w| w == b"\x1b\\")
         {
@@ -268,10 +267,10 @@ impl State {
             self.send(reply.as_bytes());
         }
         if has(b"\x1b[?u") && self.key_events {
-            self.send(b"\x1b[?3u"); // kitty keyboard flags: disambiguate + report event types
+            self.send(b"\x1b[?3u");
         }
         if has(b"\x1b[c") {
-            self.send(b"\x1b[?62;22c"); // primary device attributes ends every query
+            self.send(b"\x1b[?62;22c");
         }
         self.parser.process(data);
     }
@@ -290,7 +289,7 @@ impl State {
             if get("i").is_some()
                 && self.image.as_ref().is_some_and(|im| im.keys.get("i").map(String::as_str) == get("i"))
             {
-                self.graph_shown = false; // the graph's latest frame was taken down
+                self.graph_shown = false;
             }
             if get("d") == Some("A") {
                 self.graph_shown = false;
@@ -333,7 +332,7 @@ impl State {
             self.overlay = Some(Image { keys, w, h, rgba });
             return;
         }
-        self.image = Some(Image { keys, w, h, rgba }); // keep only the latest frame
+        self.image = Some(Image { keys, w, h, rgba });
         self.graph_shown = true;
         self.frames += 1;
         self.transports.insert(transport);
@@ -343,7 +342,6 @@ impl State {
 impl FakeKitty {
     pub fn start(bin: &Path, args: &[String], o: Options) -> FakeKitty {
         use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
-        // macOS' /dev/ptmx transiently refuses (ENXIO) while other tests' ptys are torn down.
         let mut attempts = 0;
         let master = loop {
             match openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY) {
@@ -364,7 +362,6 @@ impl FakeKitty {
             .custom_flags(rustix::fs::OFlags::NOCTTY.bits() as i32)
             .open(slave_name.to_str().unwrap())
             .unwrap();
-        // macOS only accepts a window size once the slave side is open.
         rustix::termios::tcsetwinsize(&master, winsize(o.rows, o.cols, o.cell.0, o.cell.1)).unwrap();
         let mut cmd = Command::new(bin);
         cmd.args(args)
@@ -373,7 +370,6 @@ impl FakeKitty {
             .stderr(Stdio::from(slave))
             .env("TERM", "xterm-kitty")
             .envs(o.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-        // The app gets the pty as its controlling terminal, so resizes deliver SIGWINCH.
         // SAFETY: only async-signal-safe syscalls between fork and exec.
         unsafe {
             cmd.pre_exec(|| {
@@ -410,7 +406,7 @@ impl FakeKitty {
             let mut buf = vec![0u8; 1 << 16];
             loop {
                 let n = match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break, // EIO once the app has exited
+                    Ok(0) | Err(_) => break,
                     Ok(n) => n,
                 };
                 let mut s = reader_state.lock().unwrap();
@@ -432,7 +428,6 @@ impl FakeKitty {
         }
     }
 
-    // --- driving -------------------------------------------------------------------------
     pub fn send(&mut self, data: &[u8]) {
         self.master.write_all(data).unwrap();
     }
@@ -518,11 +513,9 @@ impl FakeKitty {
             s.parser.set_size(nz(rows), nz(cols));
         }
         (self.cols, self.rows) = (cols, rows);
-        // The kernel sends SIGWINCH to the app.
         rustix::termios::tcsetwinsize(self.master.as_fd(), winsize(rows, cols, self.cw, self.ch)).unwrap();
     }
 
-    // --- reading -------------------------------------------------------------------------
     /// The screen as text, one string per row (a wide character takes one char).
     pub fn lines(&self) -> Vec<String> {
         let s = self.state.lock().unwrap();
@@ -644,7 +637,6 @@ impl FakeKitty {
     /// CPU time the app has used so far, in seconds.
     pub fn cpu_seconds(&self) -> f64 {
         let out = Command::new("ps").args(["-o", "time=", "-p", &self.child.id().to_string()]).output().unwrap();
-        // [[hh:]mm:]ss.cc
         String::from_utf8_lossy(&out.stdout)
             .trim()
             .split(':')
@@ -656,7 +648,6 @@ impl FakeKitty {
         self.expect_exit = true;
         self.key(&["ctrl+q"]);
         let status = self.wait_exit(5.0).expect("app did not quit");
-        // Let the reader thread take the last bytes the app wrote.
         std::thread::sleep(Duration::from_millis(100));
         status.code().unwrap_or(-1)
     }

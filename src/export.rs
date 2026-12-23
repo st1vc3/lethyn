@@ -147,7 +147,7 @@ impl Recorder {
         if let Some(first) = self.frames.first()
             && (img.w, img.h) != (first.w, first.h)
         {
-            img = resize(&img, first.w, first.h); // pane resized mid-recording
+            img = resize(&img, first.w, first.h);
         }
         self.frames.push(img);
         self.times.push(now);
@@ -166,8 +166,6 @@ impl Recorder {
             return Err(std::io::Error::other("nothing was recorded"));
         }
         let durations = self.durations(end);
-        // Like Pillow: a frame identical to the previous one only lengthens it, and each frame
-        // stores just the rectangle that changed (the previous frame stays underneath).
         let mut parts: Vec<(Rect, u32)> = vec![];
         let mut sources: Vec<usize> = vec![];
         for (i, f) in self.frames.iter().enumerate() {
@@ -180,7 +178,6 @@ impl Recorder {
                 None => parts.last_mut().unwrap().1 += durations[i],
             }
         }
-        // Quantising is the slow part; frames are independent, so spread them over the cores.
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
         let chunk = sources.len().div_ceil(threads).max(1);
         let encoded: Vec<gif::Frame<'static>> = std::thread::scope(|s| {
@@ -285,7 +282,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let mut rec = Recorder::new(0.0, 30, 960, 60.0);
         for (i, t) in [0.0, 0.01, 0.05, 0.5].into_iter().enumerate() {
-            rec.add(frame(40, 30, i as u8 * 60), t); // 0.01 is dropped (over 30 fps)
+            rec.add(frame(40, 30, i as u8 * 60), t);
         }
         assert_eq!(rec.frames.len(), 3);
         assert_eq!(rec.durations(1.0), [50, 450, 500]);
@@ -315,7 +312,7 @@ mod tests {
         let mut rec = Recorder::new(0.0, 30, 960, 60.0);
         rec.add(frame(1920, 1000, 128), 0.0);
         assert_eq!((rec.frames[0].w, rec.frames[0].h), (960, 500));
-        assert!(rec.frames[0].rgb.iter().all(|&v| v == 128)); // averaging keeps flat colour
+        assert!(rec.frames[0].rgb.iter().all(|&v| v == 128));
     }
 
     #[test]

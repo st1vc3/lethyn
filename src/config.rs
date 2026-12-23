@@ -198,8 +198,6 @@ pub fn load(path: Option<&Path>) -> Result<Config, ConfigError> {
     Ok(Config { path: Some(path), ..cfg })
 }
 
-// --- values ----------------------------------------------------------------------------------
-
 /// A value as Python would print it in an error message.
 fn repr(v: &Yaml) -> String {
     match v {
@@ -276,7 +274,6 @@ pub fn color(v: &Yaml, allow_none: bool) -> Result<Option<Rgb>, String> {
         }
     }
     if matches!(v, Yaml::Null) {
-        // `accent: #8a5cf5` unquoted: YAML reads the rest of the line as a comment
         return Err("no value; put hex colours in quotes, like \"#8a5cf5\"".into());
     }
     let hint = if allow_none { ", or \"none\" for the window background" } else { "" };
@@ -489,8 +486,6 @@ pub fn parse(data: &Yaml) -> Result<Config, ConfigError> {
     if errors.is_empty() { Ok(cfg) } else { Err(ConfigError(format!("invalid settings:\n  {}", errors.join("\n  ")))) }
 }
 
-// --- "did you mean" ---------------------------------------------------------------------------
-
 /// Python's `difflib.get_close_matches(word, possibilities, n=1, cutoff=0.6)`.
 fn close_match<'a>(word: &str, possibilities: &[&'a str]) -> Option<&'a str> {
     let w: Vec<char> = word.chars().collect();
@@ -514,7 +509,6 @@ fn matching_chars(a: &[char], b: &[char]) -> usize {
     let mut queue = vec![(0, a.len(), 0, b.len())];
     let mut total = 0;
     while let Some((alo, ahi, blo, bhi)) = queue.pop() {
-        // Longest common block; the earliest in a, then in b, wins ties.
         let (mut besti, mut bestj, mut size) = (alo, blo, 0);
         let mut prev = vec![0usize; b.len() + 1];
         for (i, ca) in a.iter().enumerate().take(ahi).skip(alo) {
@@ -542,8 +536,6 @@ fn matching_chars(a: &[char], b: &[char]) -> usize {
     }
     total
 }
-
-// --- the commented template ------------------------------------------------------------------
 
 /// A config file listing every setting at its default, commented out.
 pub fn template() -> String {
@@ -614,7 +606,6 @@ mod tests {
     fn xdg_folders_follow_the_spec() {
         assert_eq!(xdg_base(Some("/x/conf"), ".config"), PathBuf::from("/x/conf"));
         assert_eq!(xdg_base(Some("~/conf"), ".config"), home().join("conf"));
-        // Unset, empty or relative: the spec's default under the home folder.
         for value in [None, Some(""), Some("conf"), Some("./conf")] {
             assert_eq!(xdg_base(value, ".config"), home().join(".config"), "{value:?}");
         }
@@ -688,7 +679,7 @@ export: 3
     #[test]
     fn template_lists_every_setting_and_uncommented_gives_the_defaults() {
         let text = template();
-        assert_eq!(parse(&yaml(&text)).unwrap(), Config::default()); // all commented out
+        assert_eq!(parse(&yaml(&text)).unwrap(), Config::default());
         assert!(Config::default().vim && text.contains("#   vim: true  # vim's modal editing"));
         let uncommented: Vec<String> = text
             .lines()

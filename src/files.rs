@@ -60,7 +60,6 @@ fn lower_key(s: &str) -> String {
 }
 
 impl FileTree {
-    // --- model ---------------------------------------------------------------------------
     /// Rebuild rows from the vault; notes that appeared since last time flash briefly.
     pub fn refresh(&mut self, vault: &Vault) {
         let ids: HashSet<String> = vault.notes.keys().cloned().collect();
@@ -72,7 +71,6 @@ impl FileTree {
                 self.reveal(&nid);
             }
         }
-        // folder -> (subfolders, notes)
         let mut children: HashMap<String, (BTreeSet<String>, Vec<String>)> = HashMap::new();
         for nid in &ids {
             let parts: Vec<&str> = nid.split('/').collect();
@@ -82,7 +80,6 @@ impl FileTree {
             }
             children.entry(parts[..parts.len() - 1].join("/")).or_default().1.push(nid.clone());
         }
-        // Folders without notes show too (a new folder is empty).
         for folder in &vault.folders {
             let parts: Vec<&str> = folder.split('/').collect();
             for d in 0..parts.len() {
@@ -168,7 +165,7 @@ impl FileTree {
 
     /// Select a row by id, unfolding its folders.
     pub fn select(&mut self, vault: &Vault, folder: bool, key: &str) {
-        self.reveal(key); // unfold the folders it is in
+        self.reveal(key);
         self.refresh(vault);
         if let Some(i) = self.rows.iter().position(|r| r.folder == folder && r.key == key) {
             self.sel = i;
@@ -220,7 +217,6 @@ impl FileTree {
         !self.born.is_empty()
     }
 
-    // --- drawing -------------------------------------------------------------------------
     pub fn draw(&mut self, s: &mut Surface, vault: &Vault, t: &Theme, dragging: bool) {
         (self.w, self.h) = (s.w as usize, s.h as usize);
         self.clamp();
@@ -228,7 +224,6 @@ impl FileTree {
         let rule = Style::new(if dragging { t.accent } else { t.divider }, base);
         s.fill(0, 0, s.w, rule, '─');
         let title = Style::new(if self.focused { t.accent } else { t.files_muted }, base).bold(self.focused);
-        // " Files 34 notes ", or shorter in a narrow pane: never a word cut, a space before the rule
         let n = vault.notes.len();
         let count = [format!("{} ", plural(n, "note")), format!("{n} "), String::new()];
         if let Some(count) = count.iter().find(|c| 2 + 7 + text_width(c) as i32 <= s.w) {
@@ -247,7 +242,6 @@ impl FileTree {
             } else if self.focused && i == self.sel {
                 bg = t.bg(t.files_cursor);
             } else if let Some(born) = self.born.get(&r.key).filter(|_| !r.folder) {
-                // Fade from the accent. A transparent background can't be blended, so the text is.
                 let k = (1.0 - (now - born) / FLASH).max(0.0) * 0.8;
                 match base {
                     None => fg = mix(t.accent, fg, 1.0 - k),
@@ -277,7 +271,6 @@ impl FileTree {
         }
         let body = (s.h - 1).max(0) as usize;
         if self.rows.len() > body && body > 0 {
-            // scrollbar
             let size = (body * body / self.rows.len()).max(1);
             let pos = (body - size) * self.top / (self.rows.len() - body).max(1);
             for y in 0..size {
@@ -286,7 +279,6 @@ impl FileTree {
         }
     }
 
-    // --- input ---------------------------------------------------------------------------
     /// Open a note, or toggle a folder. Returns the note id to open.
     pub fn activate(&mut self, vault: &Vault, i: usize) -> Option<String> {
         let r = self.rows.get(i)?.clone();
@@ -320,11 +312,10 @@ impl FileTree {
                 if r.folder && self.expanded.contains(&r.key) {
                     self.expanded.remove(&r.key);
                     self.refresh(vault);
-                } else if let Some((parent, _)) = r.key.rsplit_once('/') {
-                    // jump to the parent folder
-                    if let Some(i) = self.rows.iter().position(|row| row.folder && row.key == parent) {
-                        self.sel = i;
-                    }
+                } else if let Some((parent, _)) = r.key.rsplit_once('/')
+                    && let Some(i) = self.rows.iter().position(|row| row.folder && row.key == parent)
+                {
+                    self.sel = i;
                 }
             }
             _ => {}
@@ -383,9 +374,9 @@ mod tests {
         t.activate(&v, 0);
         assert_eq!(labels(&t), ["A/", "  Sub/", "  x", "C/", "b"]);
         t.sel = 2;
-        t.on_key(&v, "left"); // on a note: jump to its folder
+        t.on_key(&v, "left");
         assert_eq!(t.sel, 0);
-        t.on_key(&v, "left"); // on an open folder: fold it
+        t.on_key(&v, "left");
         assert_eq!(labels(&t), ["A/", "C/", "b"]);
     }
 

@@ -48,11 +48,8 @@ impl TermSize {
     }
 }
 
-// any-motion, SGR, SGR-pixels
 const MOUSE_ON: &[u8] = b"\x1b[?1003h\x1b[?1006h\x1b[?1016h";
 const MOUSE_OFF: &[u8] = b"\x1b[?1016l\x1b[?1006l\x1b[?1003l";
-// alt screen, hide cursor, no autowrap, bracketed paste, kitty keyboard "disambiguate" and
-// "report event types" (flags 1 + 2: key repeat and release, so a held Esc can be told apart)
 const ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h\x1b[>3u\x1b[2J";
 const LEAVE: &[u8] = b"\x1b[<u\x1b[?2004l\x1b[?7h\x1b[0 q\x1b[?25h\x1b[?1049l";
 
@@ -101,7 +98,7 @@ impl Terminal {
             Timespec { tv_sec: t.trunc() as _, tv_nsec: (t.fract() * 1e9) as _ }
         });
         if rustix::event::poll(&mut fds, ts.as_ref()).is_err() {
-            return (vec![], false); // EINTR (a signal): the caller loops
+            return (vec![], false);
         }
         let ready = |f: &PollFd| f.revents().intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR);
         let mut data = vec![];
@@ -153,8 +150,6 @@ impl Drop for Terminal {
     }
 }
 
-// --- shared memory -------------------------------------------------------------------------
-
 /// A named POSIX shared memory object holding `data`. Returns its name ("/lethyn-...").
 /// The caller (or the terminal, per the protocol) unlinks it.
 pub fn shm_put(data: &[u8]) -> std::io::Result<String> {
@@ -165,7 +160,7 @@ pub fn shm_put(data: &[u8]) -> std::io::Result<String> {
         let name = format!("/lethyn-{pid}-{}", COUNTER.fetch_add(1, Ordering::Relaxed));
         match rustix::shm::open(name.as_str(), OFlags::CREATE | OFlags::EXCL | OFlags::RDWR, Mode::RUSR | Mode::WUSR) {
             Ok(fd) => break (name, fd),
-            Err(rustix::io::Errno::EXIST) => continue, // left over from a crashed run
+            Err(rustix::io::Errno::EXIST) => continue,
             Err(e) => return Err(e.into()),
         }
     };
@@ -218,7 +213,7 @@ pub fn probe(term: &Terminal) -> Capabilities {
     req.extend_from_slice(b"\x1b[14t\x1b[?1016$p\x1b[?u");
     let reply = term.query(&req, 1.0);
     if let Some(name) = &shm {
-        let _ = rustix::shm::unlink(name.as_str()); // normally the terminal already did, as the protocol says
+        let _ = rustix::shm::unlink(name.as_str());
     }
     static STATUS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b_Gi=(\d+)[^;]*;([^\x1b]*)\x1b\\").unwrap());
     static PIXELS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[4;(\d+);(\d+)t").unwrap());
@@ -307,10 +302,6 @@ impl KittyCanvas {
     }
 }
 
-// --- input ---------------------------------------------------------------------------------
-// Keys are strings: a single character for text ("a", "é"), otherwise a name with modifier
-// prefixes in the order ctrl+alt+shift+super, e.g. "enter", "ctrl+s", "alt+shift+left".
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mouse {
     pub x: i32,
@@ -360,7 +351,6 @@ pub const PASTE_END: &[u8] = b"\x1b[201~";
 static MOUSE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\A\x1b\[<(\d+);(-?\d+);(-?\d+)([Mm])").unwrap());
 static CSI_SEQ: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\A\x1b\[([<=>?]?)([\d;:]*)([ -/]*)([@-~])").unwrap());
 static SS3: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\A\x1bO([A-Z])").unwrap());
-// APC/DCS/OSC replies
 static STRING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s-u)\A\x1b[_P\]X^].*?(?:\x1b\\|\x07)").unwrap());
 static PARTIAL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s-u)\A\x1b(\[[<=>?]?[\d;:]*[ -/]*|O|[_P\]X^].*)?\z").unwrap());
@@ -390,7 +380,6 @@ fn tilde_key(n: u32) -> Option<&'static str> {
         3 => "delete",
         5 => "pageup",
         6 => "pagedown",
-        // kitty's keyboard protocol sends F3 only like this (CSI R is a cursor position report)
         11 => "f1",
         12 => "f2",
         13 => "f3",
@@ -457,7 +446,7 @@ fn codepoint_key(cp: u32, m: u32) -> String {
         None => return String::new(),
     };
     if (prefix.is_empty() || prefix == "shift+") && name.chars().count() == 1 {
-        return if prefix.is_empty() { name } else { name.to_uppercase() }; // plain text
+        return if prefix.is_empty() { name } else { name.to_uppercase() };
     }
     prefix + &name
 }
@@ -466,7 +455,7 @@ fn codepoint_key(cp: u32, m: u32) -> String {
 /// event type after the modifiers: `CSI 27;1:3u` is Esc released, `:2` a repeat.
 fn csi_key(c: &regex::bytes::Captures) -> Event {
     if !c[1].is_empty() {
-        return Event::Key(String::new()); // replies to our queries (DA, DECRQM, kitty keyboard flags)
+        return Event::Key(String::new());
     }
     let params = String::from_utf8_lossy(&c[2]);
     let sub =
@@ -517,7 +506,7 @@ pub fn parse_input(buf: &[u8]) -> (Vec<Event>, Vec<u8>) {
         if b == 0x1B {
             if rest.starts_with(PASTE_START) {
                 let Some(end) = rest.windows(PASTE_END.len()).position(|w| w == PASTE_END) else {
-                    break; // wait for the rest of the paste
+                    break;
                 };
                 let text = String::from_utf8_lossy(&rest[PASTE_START.len()..end]);
                 events.push(Event::Paste(text.replace("\r\n", "\n").replace('\r', "\n")));
@@ -530,15 +519,15 @@ pub fn parse_input(buf: &[u8]) -> (Vec<Event>, Vec<u8>) {
                     match cb & 3 {
                         0 => 1,
                         1 => -1,
-                        _ => continue, // horizontal scroll
+                        _ => continue,
                     }
                 } else {
                     0
                 };
                 let leave = cb & CB_LEAVE != 0;
                 let button = match () {
-                    _ if leave => 3,                                // not a button
-                    _ if cb & CB_EXTRA_BUTTON != 0 => (cb & 3) + 8, // 8/9 = back/forward
+                    _ if leave => 3,
+                    _ if cb & CB_EXTRA_BUTTON != 0 => (cb & 3) + 8,
                     _ => cb & 3,
                 };
                 events.push(Event::Mouse(Mouse {
@@ -562,12 +551,11 @@ pub fn parse_input(buf: &[u8]) -> (Vec<Event>, Vec<u8>) {
             } else if let Some(m) = STRING.find(rest) {
                 i += m.end();
             } else if rest.len() > 1 && PARTIAL.is_match(rest) {
-                break; // incomplete escape sequence; wait for more bytes
+                break;
             } else if rest.len() > 1 && rest[1] != 0x1B {
-                // ESC + key = alt+key (legacy encoding)
                 let len = utf8_len(rest[1]);
                 if 1 + len > rest.len() {
-                    break; // alt + an incomplete UTF-8 character
+                    break;
                 }
                 let (keys, _) = parse_input(&rest[1..1 + len]);
                 let key = match keys.first() {
@@ -592,7 +580,7 @@ pub fn parse_input(buf: &[u8]) -> (Vec<Event>, Vec<u8>) {
         } else {
             let size = utf8_len(b);
             if i + size > n {
-                break; // incomplete UTF-8 character
+                break;
             }
             events.push(Event::Key(String::from_utf8_lossy(&buf[i..i + size]).into_owned()));
             i += size;
@@ -674,7 +662,6 @@ mod tests {
         let w = keys(b"\x1b[<65;1;1M");
         assert!(matches!(w[0], Event::Mouse(Mouse { wheel: -1, .. })));
         assert_eq!(keys(b"\x1b[<66;1;1M\x1b[<67;1;1M"), vec![]);
-        // kitty's "pointer left the window" (LEAVE | MOTION): not a left-button drag
         let leave = keys(b"\x1b[<288;344;715M");
         assert!(matches!(leave[0], Event::Mouse(Mouse { leave: true, button: 3, motion: true, .. })));
         let back = keys(b"\x1b[<128;5;5M");
@@ -701,7 +688,6 @@ mod tests {
         let name = shm_put(b"abc").unwrap();
         let fd = rustix::shm::open(name.as_str(), rustix::shm::OFlags::RDONLY, rustix::shm::Mode::empty()).unwrap();
         let mut buf = [0u8; 3];
-        // macOS can't read() shm objects; map it like the terminal does.
         unsafe {
             use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
             let p = mmap(std::ptr::null_mut(), 3, ProtFlags::READ, MapFlags::SHARED, &fd, 0).unwrap();

@@ -161,7 +161,6 @@ pub fn row_cells(line: &str) -> Vec<(usize, usize)> {
         }
         (out, open == 0)
     };
-    // an unclosed backtick is text, as in CommonMark
     let pipes = match pipes(true) {
         (p, true) => p,
         _ => pipes(false).0,
@@ -241,13 +240,11 @@ pub fn fit_columns(widths: &[usize], room: usize) -> Vec<usize> {
     if used(usize::MAX) <= avail {
         return widths.to_vec();
     }
-    // the widest cap that fits (binary search: a cell can be very long)
     let (mut lo, mut hi) = (1, widths.iter().copied().max().unwrap_or(1));
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
         if used(mid) <= avail { lo = mid } else { hi = mid - 1 }
     }
-    // cells the cap leaves over go to the capped columns, left to right
     let mut spare = avail.saturating_sub(used(lo));
     widths
         .iter()
@@ -280,7 +277,7 @@ static INLINE: LazyLock<FancyRegex> = LazyLock::new(|| {
         r"|(?P<bold>(?P<bm>\*\*|__)(?=\S).+?(?<=\S)(?P=bm))",
         r"|(?P<italic>(?<![\w*])(?P<im>[*_])(?=[^\s*_]).+?(?<=[^\s*_])(?P=im)(?![\w*]))",
         r"|(?P<strike>~~(?=\S).+?(?<=\S)~~)",
-        r"|(?P<mark>==(?=[^\s=]).+?(?<=[^\s=])==)", // not a run of = (a setext heading's underline)
+        r"|(?P<mark>==(?=[^\s=]).+?(?<=[^\s=])==)",
         r#"|(?P<tag>(?<![\w&#/])#[^\s#.,;:!?"'()\[\]{}]*[A-Za-z_\-/][^\s#.,;:!?"'()\[\]{}]*)"#,
     ))
     .unwrap()
@@ -321,13 +318,10 @@ impl Blocks {
             *self = Blocks::new(lines);
             return;
         }
-        // front matter needs a line after the first `---`
         if (n > 1) != (old_n > 1) {
             lo = 0;
         }
         let old = |i: usize| (i as isize - delta) as usize;
-        // pass 1, code blocks and front matter: until a line past the edit starts in the state
-        // it did before
         let (mut states, mut entering) = (vec![], vec![]);
         let (mut e, mut end) = (self.entering[lo], lo);
         while end < n && !(end >= hi && self.entering[old(end)] == e) {
@@ -341,8 +335,6 @@ impl Blocks {
         self.entering.splice(lo + 1..end_old + 1, entering);
         self.states.splice(lo..end_old, states);
         self.tables.splice(lo..end_old, std::iter::repeat_n(None, end - lo));
-        // pass 2, tables: from the one the line before the edit is in (or that line, which may
-        // head one now) until the scan comes to a line past pass 1 where it also came before
         let mut i = lo.checked_sub(1).map_or(0, |k| k - self.tables[k].as_ref().map_or(0, |t| t.row));
         let plain = |states: &[BlockState], j: usize| matches!(states[j], BlockState::Plain | BlockState::Table);
         while i < n && (i < end || self.tables[i].as_ref().is_some_and(|t| t.row > 0)) {
@@ -542,8 +534,6 @@ fn far_reach(line: &str, x: usize) -> Option<Fragile> {
     let next = |i: usize| line.get(i..).and_then(|s| s.chars().next());
     let not_space = |i: usize| next(i).is_some_and(|c| !c.is_whitespace());
     let (mut reach, mut markers) = (x, 0);
-    // it read up to `end` (exclusive), or from `from` on to the end of the line, finding none of
-    // `eol` there
     let mut read_to = |end: Option<usize>, from: usize, eol: u8| match end {
         Some(e) => reach = reach.max(e),
         None => (reach, markers) = (reach.max(from), markers | eol),
@@ -551,7 +541,6 @@ fn far_reach(line: &str, x: usize) -> Option<Fragile> {
     match at(x) {
         b'`' if x == 0 || at(x - 1) != b'`' => read_to(None, x, BACKTICK),
         c @ (b'*' | b'_') => {
-            // `***`, `**` and `*` open when a non-space follows (bold then sees the third `*`)
             let bold = at(x + 1) == c && not_space(x + 2);
             let before = line[..x].chars().next_back();
             let italic = !before.is_some_and(|ch| ch == '*' || is_word_char(ch))
@@ -570,15 +559,12 @@ fn far_reach(line: &str, x: usize) -> Option<Fragile> {
                 return None;
             }
             if at(y + 1) == b'[' {
-                // [[target|rest]]: up to the first bracket after the opening ones
                 let end = line[y + 2..].find(['[', ']']).map(|i| y + 2 + i + 2);
                 read_to(end, y + 2, CLOSE_BRACKET | SPACE_OR_OPEN_BRACKET);
             } else if at(y + 1) == b'^' && x == y {
-                // [^id]: up to the first ] or space
                 let end = line[y + 2..].find(|c: char| c == ']' || c.is_whitespace()).map(|i| y + 2 + i + 1);
                 read_to(end, y + 2, CLOSE_BRACKET | SPACE_OR_OPEN_BRACKET);
             }
-            // [text](url): up to the first ], then the url up to the first ) or space
             match line[y + 1..].find(']').map(|i| y + 1 + i) {
                 None => read_to(None, y + 1, CLOSE_BRACKET),
                 Some(j) if at(j + 1) == b'(' => {
@@ -589,7 +575,6 @@ fn far_reach(line: &str, x: usize) -> Option<Fragile> {
             }
         }
         b'#' => {
-            // a tag reads its run of name characters, looking for a letter
             let end = line[x + 1..].find(|c: char| c.is_whitespace() || "#.,;:!?\"'()[]{}".contains(c));
             read_to(Some(end.map_or(usize::MAX, |i| x + 1 + i + 1)), 0, 0);
         }
@@ -670,7 +655,7 @@ fn scan_inline(
         } else if m.name("footnote").is_some() {
             spans.push((s, e, Kind::Footnote));
         } else if m.name("esc").is_some() {
-            spans.extend([(s, s + 1, Kind::MdMark), (s + 1, e, base)]); // the character as itself
+            spans.extend([(s, s + 1, Kind::MdMark), (s + 1, e, base)]);
         } else if let Some((kind, n)) = [
             ("bolditalic", Kind::BoldItalic, 3),
             ("bold", Kind::Bold, 2),
@@ -681,14 +666,12 @@ fn scan_inline(
         .into_iter()
         .find_map(|(name, kind, n)| m.name(name).map(|_| (kind, n)))
         {
-            // `***` tried first and found no closing `***` before this `**` matched
             if let Some(r) = rec.as_deref_mut()
                 && kind == Kind::Bold
                 && line.as_bytes().get(s + 2) == line.as_bytes().get(s)
             {
                 r.fragile.push(Fragile { at: s, reach: s, markers: markers(&line[s..s + 1]) });
             }
-            // the inside is Markdown too: `**bold _italic_**`, `~~[[link]]~~`
             spans.push((s, s + n, Kind::MdMark));
             spans.extend(inline(&line[..e - n], s + n, nested(base, kind), resolved));
             spans.push((e - n, e, Kind::MdMark));
@@ -706,7 +689,6 @@ fn scan_inline(
         search = if e > s { e } else { e + line[e..].chars().next().map_or(1, char::len_utf8) };
         let Some(r) = rec.as_deref_mut() else { continue };
         r.resumes.push((pos, spans.len()));
-        // the scan only looks one character back: past the edit, it goes on as it did before
         if let Some((was, was_spans, same, delta)) = old
             && pos >= same + 4
             && let Ok(k) = was.resumes.binary_search_by_key(&((pos as isize - delta) as usize), |r| r.0)
@@ -776,8 +758,6 @@ impl Highlighted {
     fn edited(&self, line: &str, (head, tail): (usize, usize), resolved: &mut dyn FnMut(&str) -> bool) -> Highlighted {
         let old = &self.line;
         let (same, delta) = (line.len() - tail, line.len() as isize - old.len() as isize);
-        // a failed match reads a few characters on, or far: then the edit may have to bring a
-        // closing marker that it did not find
         let near = |s: &str, i: usize| floor_char(s, i.min(s.len()));
         let window = markers(&old[near(old, head.saturating_sub(16))..near(old, old.len() - tail + 16)])
             | markers(&line[near(line, head.saturating_sub(16))..near(line, same + 16)]);
@@ -906,7 +886,6 @@ fn scan_start(line: &str, col: usize) -> usize {
         return 0;
     }
     HIGHLIGHTED.with_borrow_mut(|cache| {
-        // which links resolve makes no difference to where matches end
         let Some(h) = highlighted(cache, line, None) else { return 0 };
         let pos = h.head.1;
         let agrees = *h.from_start.get_or_insert_with(|| {
@@ -1085,7 +1064,6 @@ impl View {
             v.append(cell);
             (pos, gap) = (b.max(pos), " ".repeat(right));
         }
-        // the cells a short row leaves out, empty
         for &w in widths.iter().skip(cells.len()) {
             gap = format!("{gap} │ {}", " ".repeat(w));
         }
@@ -1129,7 +1107,6 @@ impl View {
     /// Markdown rendered: markers hidden, some drawn as what they mean. Stops once the text is
     /// `cells` cells wide.
     fn render(&mut self, line: &str, state: BlockState, spans: &[Span], cells: usize) {
-        // a task box comes right after the bullet, among the first spans
         let task = spans.iter().take(4).any(|&(_, _, k)| matches!(k, Kind::Task | Kind::TaskDone));
         let v = self;
         let (mut widths, mut width, mut measured) = (Widths::default(), 0, 0);
@@ -1153,7 +1130,6 @@ impl View {
                 Kind::TaskDone => v.replace((s, e), kind, "☑"),
                 Kind::QuoteMark => v.replace((s, e), kind, &text.replace('>', "│")),
                 Kind::Code => v.inner(line, (s, e), text.bytes().take_while(|&b| b == b'`').count(), kind),
-                // [[#Heading]] shows the heading, [[Note#Heading]] as "Note > Heading", like Obsidian
                 Kind::LinkHash => v.replace((s, e), kind, if line[..s].ends_with("[[") { "" } else { " > " }),
                 Kind::Fence if state == BlockState::Code => {
                     let fence = fence(text).map_or(0, |f| text.len() - text.trim_start().len() + f.len());
@@ -1282,7 +1258,6 @@ mod tests {
                         );
                     }
                 }
-                // a few edits at a time, as between two frames
                 if rng.randbelow(3) == 0 {
                     continue;
                 }
@@ -1447,7 +1422,7 @@ mod tests {
         for line in ["", "--", "-*-", "--- x", "- - a", "==="] {
             assert!(!is_rule(line), "{line:?}");
         }
-        assert!(is_rule(&"- ".repeat(500_000))); // no backtracking blow-up on a huge line
+        assert!(is_rule(&"- ".repeat(500_000)));
     }
 
     #[test]
@@ -1494,8 +1469,8 @@ mod tests {
         assert_eq!(v.text, "☑ Bold alias");
         let (bold, shown) = (line.find("Bold").unwrap(), v.text.find("Bold").unwrap());
         assert_eq!((v.to_text(bold), v.to_source(shown, line.len())), (shown, bold));
-        assert_eq!(v.to_text(bold - 1), shown); // inside a hidden marker: where it would be
-        assert_eq!(v.to_source(0, line.len()), 2); // the box stands for `[x]`
+        assert_eq!(v.to_text(bold - 1), shown);
+        assert_eq!(v.to_source(0, line.len()), 2);
         assert_eq!(v.to_source(v.text.find("alias").unwrap(), line.len()), line.find("alias").unwrap());
         assert_eq!((v.to_text(line.len()), v.to_source(v.text.len(), line.len())), (v.text.len(), line.len()));
         let task = v.piece_at(0).unwrap();
@@ -1548,16 +1523,13 @@ mod tests {
                 "after",
             ]
         );
-        // without the outer pipes, and with an escaped pipe and one in code
         let text = "a | b\n--|--\n\\| | `x|y`";
         assert_eq!(rendered_note(text), ["a │ b  ", "──┼────", "| │ x|y"]);
-        // a link's alias in a table escapes its pipe
         assert_eq!(rendered_note("a | b\n--|--\n[[Movies\\|films]] | 1")[2], "films │ 1");
         assert_eq!(link_at("[[Movies\\|films]]", 3).as_deref(), Some("Movies"));
         let lines: Vec<String> = ["a | b", "--|--", "1 | 2", "", "no | table"].map(String::from).into();
         use BlockState::*;
         assert_eq!(line_states(&lines), [Table, Table, Table, Plain, Plain]);
-        // a | in prose, or a delimiter with another number of cells, is no table
         let lines: Vec<String> = ["a | b", "---", "x | y", "--|--|--"].map(String::from).into();
         assert_eq!(line_states(&lines), [Plain, Plain, Plain, Plain]);
     }
@@ -1590,7 +1562,6 @@ mod tests {
             ]
         );
         assert!(rows.iter().all(|r| text_width(r) <= 30), "{rows:?}");
-        // the cut cell maps back to its source: "…" stands for the rest of the cell
         let lines: Vec<String> = text.lines().map(String::from).collect();
         let Blocks { states, tables, .. } = Blocks::new(&lines);
         let line = &lines[2];
@@ -1599,7 +1570,6 @@ mod tests {
         assert_eq!(v.to_source(dots, line.len()), line.find(" content").unwrap());
         assert_eq!(v.to_text(line.find("long").unwrap()), dots);
         assert_eq!(v.to_source(v.text.find("wide").unwrap(), line.len()), line.find("wide").unwrap());
-        // that fits as it is is left as it is
         assert_eq!(rendered_in(text, 80)[0], "Name             │ Qty │                    Note                    ");
     }
 
@@ -1608,11 +1578,11 @@ mod tests {
         assert_eq!(fit_columns(&[4, 3, 50], 80), [4, 3, 50]);
         assert_eq!(fit_columns(&[4, 3, 50], 30), [4, 3, 17]);
         assert_eq!(fit_columns(&[20, 3, 50], 30), [11, 3, 10]);
-        assert_eq!(fit_columns(&[5, 5], 4), [1, 1]); // no room at all: one cell each
+        assert_eq!(fit_columns(&[5, 5], 4), [1, 1]);
         assert_eq!(fit_columns(&[1_000_000, 2], 20), [15, 2]);
         assert_eq!(fit_width("ab日本", 3), 2);
         assert_eq!(fit_width("ab日本", 4), 5);
-        assert_eq!(fit_width("a👍🏽b", 2), 1); // a cluster goes whole or not at all
+        assert_eq!(fit_width("a👍🏽b", 2), 1);
         assert_eq!(fit_width("a👍🏽b", 3), 9);
     }
 

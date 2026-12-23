@@ -106,20 +106,17 @@ impl LineEnds {
         }
         let a: Vec<&str> = old.split('\n').collect();
         let b: Vec<&str> = new.split('\n').collect();
-        // the ending old line `i` had: the last line had none, so it gets the usual one
         let ending = |i: usize| if i + 1 < a.len() { self.of(i) } else { self.usual };
         let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
         let room = a.len().min(b.len()) - head;
         let tail = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count().min(room);
         let (a_end, b_end) = (a.len() - tail, b.len() - tail);
-        // the old line each new line takes its ending from
         let mut from: Vec<Option<usize>> = (0..head).map(Some).collect();
         let mut same = common_lines(&a[head..a_end], &b[head..b_end]).unwrap_or_default();
-        same.push((a_end - head, b_end - head)); // (the end of the middle)
+        same.push((a_end - head, b_end - head));
         let (mut i, mut j) = (head, head);
         for (x, y) in same {
             let (x, y) = (head + x, head + y);
-            // a changed stretch: its lines pair up with the old ones in its place, in order
             from.extend((j..y).map(|k| (i + k - j < x).then_some(i + k - j)));
             if x < a_end {
                 from.push(Some(x));
@@ -150,7 +147,6 @@ fn common_lines(a: &[&str], b: &[&str]) -> Option<Vec<(usize, usize)>> {
     let (n, m) = (a.len() as isize, b.len() as isize);
     let most = (a.len() + b.len()).min(DIFF_MAX) as isize;
     let off = most + 1;
-    // v[k + off]: the furthest x reached on diagonal k = x - y
     let mut v = vec![0isize; 2 * off as usize + 1];
     let mut trace: Vec<Vec<isize>> = vec![];
     for d in 0..=most {
@@ -205,11 +201,11 @@ mod tests {
         let file = "a\r\nb\nc\rd\r\re\n\r\nlast";
         let (text, e) = LineEnds::split(file);
         assert_eq!(text, "a\nb\nc\nd\n\ne\n\nlast");
-        assert_eq!(e, ends(&[CrLf, Lf, Cr, Cr, Cr, Lf, CrLf], Cr)); // \r is the most common
+        assert_eq!(e, ends(&[CrLf, Lf, Cr, Cr, Cr, Lf, CrLf], Cr));
         assert_eq!(e.join(&text), file);
         assert_eq!(LineEnds::split("x\r\n").1, ends(&[CrLf], CrLf));
         assert_eq!(LineEnds::split("no end").1, ends(&[], Lf));
-        assert_eq!(LineEnds::split("a\nb\r\nc\r\nd\n").1.usual, Lf); // as common: the first one
+        assert_eq!(LineEnds::split("a\nb\r\nc\r\nd\n").1.usual, Lf);
     }
 
     #[test]
@@ -236,7 +232,6 @@ mod tests {
     #[test]
     fn an_edit_keeps_the_endings_of_the_lines_it_did_not_touch() {
         let (old, e) = LineEnds::split("one\r\ntwo\nthree\rfour\r\nfive");
-        // an edited line keeps its ending; a new one gets the usual (\r\n)
         let new = "one\nTWO\nthree\nfour\nfive";
         assert_eq!(e.join(new), "one\r\nTWO\nthree\rfour\r\nfive");
         let changed = e.carried(&old, "zero\none\ntwo\nthree!\nfour\nfive\nsix");
@@ -244,10 +239,8 @@ mod tests {
             changed.join("zero\none\ntwo\nthree!\nfour\nfive\nsix"),
             "zero\r\none\r\ntwo\nthree!\rfour\r\nfive\r\nsix"
         );
-        // a deleted line takes its ending along
         let fewer = e.carried(&old, "one\nthree\nfour\nfive");
         assert_eq!(fewer.join("one\nthree\nfour\nfive"), "one\r\nthree\rfour\r\nfive");
-        // lines moved around keep theirs (a diff finds them)
         let moved = "four\none\ntwo\nthree\nfive";
         assert_eq!(e.carried(&old, moved).join(moved), "four\r\none\r\ntwo\nthree\rfive");
     }
@@ -256,7 +249,6 @@ mod tests {
     fn a_last_line_without_an_ending_stays_without_one() {
         let (old, e) = LineEnds::split("a\rb");
         assert_eq!(e.carried(&old, "a\nb!").join("a\nb!"), "a\rb!");
-        // a line typed after it: it gets the usual ending, the new last line none
         assert_eq!(e.carried(&old, "a\nb\nc").join("a\nb\nc"), "a\rb\rc");
         let (old, e) = LineEnds::split("a\nb\r\n");
         assert_eq!(e.carried(&old, "a\nb\nc").join("a\nb\nc"), "a\nb\r\nc");
@@ -270,7 +262,6 @@ mod tests {
             |new: bool| -> String { (0..1000).map(|i| format!("{}{}", name(i, new), ["\n", "\r\n"][i % 2])).collect() };
         let (old, e) = LineEnds::split(&with_ends(false));
         let new = LineEnds::split(&with_ends(true)).0;
-        // more lines changed than the diff looks through: the changed lines pair up by place
         let (a, b): (Vec<&str>, Vec<&str>) = (old.split('\n').collect(), new.split('\n').collect());
         assert!(common_lines(&a[100..900], &b[100..900]).is_none());
         assert_eq!(e.carried(&old, &new).join(&new), with_ends(true));
