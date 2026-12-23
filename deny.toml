@@ -14,11 +14,6 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-ignore = [
-    # Unmaintained, not vulnerable: its successor harfrust (part of HarfBuzz) needs lethyn's
-    # shaping, outlines and colour glyphs ported to read-fonts/skrifa first.
-    { id = "RUSTSEC-2026-0206", reason = "rustybuzz: unmaintained, port to harfrust pending" },
-]
 
 [licenses]
 version = 2

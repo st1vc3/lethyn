@@ -1,11 +1,16 @@
 //! tiny-skia renderer: draws a Frame of graph primitives into an RGBA buffer, ready for Kitty.
 //!
 //! tiny-skia has no text and no blur, so this file adds both: glyph outlines from the system
-//! fonts (shaped with rustybuzz, with fallback fonts for scripts the main font lacks, and colour
+//! fonts (shaped with harfrust, with fallback fonts for scripts the main font lacks, and colour
 //! bitmaps from the system's emoji font), and a box-blurred mask for glows.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
+
+use harfrust::font::Font;
+use harfrust::font::glyph::bitmap::{Origin, Pixels};
+use harfrust::font::glyph::outline;
+use harfrust::{Buffer, GlyphId, ShapeOptions, ShaperFont};
 
 use tiny_skia::{
     Color, FillRule, FilterQuality, LineCap, Mask, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Stroke, StrokeDash,
@@ -71,8 +76,14 @@ fn line(x0: f64, y0: f64, x1: f64, y1: f64) -> Option<Path> {
 }
 
 struct Face {
-    face: rustybuzz::Face<'static>,
+    font: Font,
     upem: f32,
+}
+
+impl Face {
+    fn has(&self, c: char) -> bool {
+        self.font.charmap().map_unicode(c).is_some()
+    }
 }
 
 /// The UI font and fallbacks for characters it lacks, loaded once per process.
@@ -101,10 +112,9 @@ const EMOJI: &[&str] = &["Apple Color Emoji", "Noto Color Emoji"];
 fn load_face(db: &mut fontdb::Database, family: &str) -> Option<Face> {
     let id = db.query(&fontdb::Query { families: &[fontdb::Family::Name(family)], ..Default::default() })?;
     let (data, index) = unsafe { db.make_shared_face_data(id) }?;
-    let data: &'static [u8] = (*Box::leak(Box::new(data))).as_ref().as_ref();
-    let face = rustybuzz::Face::from_slice(data, index)?;
-    let upem = face.units_per_em() as f32;
-    Some(Face { face, upem })
+    let font = Font::new(data, index)?;
+    let upem = font.units_per_em() as f32;
+    Some(Face { font, upem })
 }
 
 fn fonts() -> &'static Fonts {
@@ -164,7 +174,7 @@ pub fn preload_fonts() {
 
 /// A shaped string, in em units: (face, glyph, x, y) per glyph and the total advance.
 struct Layout {
-    glyphs: Vec<(usize, u16, f32, f32)>,
+    glyphs: Vec<(usize, u32, f32, f32)>,
     advance: f32,
 }
 
@@ -173,7 +183,7 @@ fn shape(text: &str) -> Layout {
 }
 
 /// `shape` with OpenType `features` set; with `join_spaces` a space goes with the run before it.
-fn shape_with(text: &str, features: &[rustybuzz::Feature], join_spaces: bool) -> Layout {
+fn shape_with(text: &str, features: &[harfrust::Feature], join_spaces: bool) -> Layout {
     let faces = &fonts().faces;
     let mut glyphs = vec![];
     let mut x = 0.0f32;
@@ -182,10 +192,10 @@ fn shape_with(text: &str, features: &[rustybuzz::Feature], join_spaces: bool) ->
     }
     let emoji = fonts().emoji;
     let face_for = |c: char, next: Option<char>| {
-        if let Some(e) = emoji.filter(|&e| emoji_presentation(c, next) && faces[e].face.glyph_index(c).is_some()) {
+        if let Some(e) = emoji.filter(|&e| emoji_presentation(c, next) && faces[e].has(c)) {
             return e;
         }
-        faces.iter().position(|f| f.face.glyph_index(c).is_some() || c.is_whitespace() || c.is_control()).unwrap_or(0)
+        faces.iter().position(|f| f.has(c) || c.is_whitespace() || c.is_control()).unwrap_or(0)
     };
     let mut runs: Vec<(usize, String)> = vec![];
     let mut chars = text.chars().peekable();
@@ -204,12 +214,15 @@ fn shape_with(text: &str, features: &[rustybuzz::Feature], join_spaces: bool) ->
     }
     for (fi, run) in runs {
         let face = &faces[fi];
-        let mut buf = rustybuzz::UnicodeBuffer::new();
+        let mut buf = Buffer::new();
         buf.push_str(&run);
-        let out = rustybuzz::shape(&face.face, features, buf);
-        for (info, pos) in out.glyph_infos().iter().zip(out.glyph_positions()) {
+        buf.guess_segment_properties();
+        if harfrust::shape(&ShaperFont::new(&face.font), &mut buf, ShapeOptions::new().features(features)).is_err() {
+            continue;
+        }
+        for (info, pos) in buf.glyph_infos().iter().zip(buf.glyph_positions()) {
             let (gx, gy) = (x + pos.x_offset as f32 / face.upem, pos.y_offset as f32 / face.upem);
-            glyphs.push((fi, info.glyph_id as u16, gx, gy));
+            glyphs.push((fi, info.glyph_id, gx, gy));
             x += pos.x_advance as f32 / face.upem;
         }
     }
@@ -218,7 +231,7 @@ fn shape_with(text: &str, features: &[rustybuzz::Feature], join_spaces: bool) ->
 
 struct PathSink(PathBuilder);
 
-impl rustybuzz::ttf_parser::OutlineBuilder for PathSink {
+impl outline::PathSink for PathSink {
     fn move_to(&mut self, x: f32, y: f32) {
         self.0.move_to(x, y);
     }
@@ -388,11 +401,11 @@ pub struct Renderer {
     /// widths without kerning, by text
     plain_widths: HashMap<String, f32>,
     /// glyph outlines in font units
-    outlines: HashMap<(usize, u16), Option<Path>>,
+    outlines: HashMap<(usize, u32), Option<Path>>,
     /// (face, glyph, size in quarter pixels, subpixel offset) -> mask
-    masks: HashMap<(usize, u16, u32, u8), Option<GlyphMask>>,
+    masks: HashMap<(usize, u32, u32, u8), Option<GlyphMask>>,
     /// (glyph, size in quarter pixels) -> emoji bitmap
-    color_glyphs: HashMap<(u16, u32), Option<ColorGlyph>>,
+    color_glyphs: HashMap<(usize, u32, u32), Option<ColorGlyph>>,
     /// blur the whole frame by this sigma (0: sharp), e.g. behind the cheatsheet
     pub blur: f64,
     /// where the static edges of one paint are drawn before they are painted
@@ -438,13 +451,13 @@ impl Renderer {
         if self.plain_widths.len() > 20000 {
             self.plain_widths.clear();
         }
-        let no_kerning = [rustybuzz::Feature::new(rustybuzz::ttf_parser::Tag::from_bytes(b"kern"), 0, ..)];
+        let no_kerning = [harfrust::Feature::new(harfrust::Tag::new(b"kern"), 0, ..)];
         let w =
             *self.plain_widths.entry(text.to_string()).or_insert_with(|| shape_with(text, &no_kerning, false).advance);
         w as f64 * px
     }
 
-    fn glyph_mask(&mut self, fi: usize, gid: u16, size_q: u32, sub: u8) -> Option<&GlyphMask> {
+    fn glyph_mask(&mut self, fi: usize, gid: u32, size_q: u32, sub: u8) -> Option<&GlyphMask> {
         if self.masks.len() > 8000 {
             self.masks.clear();
         }
@@ -457,7 +470,8 @@ impl Renderer {
                     .entry((fi, gid))
                     .or_insert_with(|| {
                         let mut sink = PathSink(PathBuilder::new());
-                        face.face.outline_glyph(rustybuzz::ttf_parser::GlyphId(gid), &mut sink)?;
+                        let glyph = face.font.outline_glyphs().get(GlyphId::new(gid))?;
+                        glyph.draw(&outline::DrawOptions::new(), outline::DrawMemory::Scratch, &mut sink).ok()?;
                         sink.0.finish()
                     })
                     .as_ref()?;
@@ -483,28 +497,36 @@ impl Renderer {
             .as_ref()
     }
 
-    fn color_glyph(&mut self, fi: usize, gid: u16, size_q: u32) -> Option<&ColorGlyph> {
+    fn color_glyph(&mut self, fi: usize, gid: u32, size_q: u32) -> Option<&ColorGlyph> {
         if self.color_glyphs.len() > 2000 {
             self.color_glyphs.clear();
         }
         self.color_glyphs
-            .entry((gid, size_q))
+            .entry((fi, gid, size_q))
             .or_insert_with(|| {
+                let face = &fonts().faces[fi];
                 let px = size_q as f64 / 4.0;
-                let ppem = (px.ceil() as u16).max(1);
-                let img = fonts().faces[fi].face.glyph_raster_image(rustybuzz::ttf_parser::GlyphId(gid), ppem)?;
-                if img.format != rustybuzz::ttf_parser::RasterImageFormat::PNG {
-                    return None;
-                }
-                let src = decode_png(img.data)?;
-                let s = px / img.pixels_per_em as f64;
-                let left = (img.x as f64 * s).floor() as i32;
-                let top = (-(img.y as f64 + img.height as f64) * s).floor() as i32;
-                let w = ((img.width as f64 * s).ceil() as u32).max(1) + 1;
-                let h = ((img.height as f64 * s).ceil() as u32).max(1) + 1;
+                let ppem = px.ceil().max(1.0) as f32;
+                let img = face.font.bitmap_strikes().select_bitmap(GlyphId::new(gid), Some(ppem))?;
+                let Pixels::Png(data) = img.pixels() else { return None };
+                let src = decode_png(data)?;
+                let strike = img.ppem() as f64;
+                let (width, height) = (img.width() as f64, img.height() as f64);
+                let units = strike / face.upem as f64;
+                let x = img.x_bearing() as f64 * units + img.inner_x_bearing() as f64;
+                let bottom = img.y_bearing() as f64 * units
+                    + match img.origin() {
+                        Origin::BottomLeft => img.inner_y_bearing() as f64,
+                        Origin::TopLeft => img.inner_y_bearing() as f64 - height,
+                    };
+                let s = px / strike;
+                let left = (x * s).floor() as i32;
+                let top = (-(bottom + height) * s).floor() as i32;
+                let w = ((width * s).ceil() as u32).max(1) + 1;
+                let h = ((height * s).ceil() as u32).max(1) + 1;
                 let mut pixmap = Pixmap::new(w, h)?;
-                let sx = s * img.width as f64 / src.width() as f64;
-                let sy = s * img.height as f64 / src.height() as f64;
+                let sx = s * width / src.width() as f64;
+                let sy = s * height / src.height() as f64;
                 let paint = PixmapPaint { quality: FilterQuality::Bicubic, ..PixmapPaint::default() };
                 pixmap.draw_pixmap(0, 0, src.as_ref(), &paint, Transform::from_scale(sx as f32, sy as f32), None);
                 Some(ColorGlyph { pixmap, left, top })
