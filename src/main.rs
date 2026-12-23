@@ -129,8 +129,13 @@ fn main() -> ExitCode {
     }
 }
 
-fn default_demo_dir() -> PathBuf {
-    config::xdg_dir("XDG_CACHE_HOME", ".cache").join("demo-vault")
+/// The demo vault's folder. One with extra notes gets its own, so it never grows the plain one.
+fn default_demo_dir(extra: usize) -> PathBuf {
+    let cache = config::xdg_dir("XDG_CACHE_HOME", ".cache");
+    match extra {
+        0 => cache.join("demo-vault"),
+        n => cache.join(format!("demo-vault-{n}")),
+    }
 }
 
 fn run(args: Args) -> Result<(), Fail> {
@@ -148,8 +153,8 @@ fn run(args: Args) -> Result<(), Fail> {
     let root = match &args.vault {
         Some(v) => config::expand_user(v),
         None => {
-            let root = default_demo_dir();
-            if !root.exists() || args.demo_extra > 0 {
+            let root = default_demo_dir(args.demo_extra);
+            if !root.exists() {
                 write_demo_vault(&root, 7, args.demo_extra)?;
             } else {
                 write_test_note(&root)?;

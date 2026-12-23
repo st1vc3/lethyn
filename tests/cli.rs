@@ -85,14 +85,8 @@ fn snapshot_png_and_gif_from_a_vault() {
     assert_eq!(gif_frames(&gif), 15);
 }
 
-#[test]
-fn demo_vault_is_generated_on_first_run() {
-    let d = Dirs::new();
-    let png = d.path("g.png");
-    let o = d.run(&["--snapshot", png.to_str().unwrap(), "--size", "100x80", "--ticks", "5"]);
-    assert!(o.status.success(), "{:?}", text(&o));
-    let mut stack = vec![d.path("cache/lethyn/demo-vault")];
-    let mut notes = 0;
+fn count_notes(dir: std::path::PathBuf) -> usize {
+    let (mut stack, mut notes) = (vec![dir], 0);
     while let Some(dir) = stack.pop() {
         for e in std::fs::read_dir(dir).unwrap().flatten() {
             if e.file_type().unwrap().is_dir() {
@@ -102,7 +96,32 @@ fn demo_vault_is_generated_on_first_run() {
             }
         }
     }
-    assert_eq!(notes, 142);
+    notes
+}
+
+#[test]
+fn demo_vault_is_generated_on_first_run() {
+    let d = Dirs::new();
+    let png = d.path("g.png");
+    let o = d.run(&["--snapshot", png.to_str().unwrap(), "--size", "100x80", "--ticks", "5"]);
+    assert!(o.status.success(), "{:?}", text(&o));
+    assert_eq!(count_notes(d.path("cache/lethyn/demo-vault")), 142);
+}
+
+#[test]
+fn extra_demo_notes_leave_the_plain_demo_vault_alone() {
+    let d = Dirs::new();
+    let png = d.path("g.png");
+    let snap = ["--snapshot", png.to_str().unwrap(), "--size", "100x80", "--ticks", "5"];
+    let nodes = |o: &std::process::Output| text(o).0.split(" nodes").next().unwrap().trim().to_string();
+    let o = d.run(&[&["--demo-extra", "20"], &snap[..]].concat());
+    assert!(o.status.success(), "{:?}", text(&o));
+    assert_eq!(nodes(&o), "163");
+    let o = d.run(&snap);
+    assert!(o.status.success(), "{:?}", text(&o));
+    assert_eq!(nodes(&o), "143");
+    assert_eq!(count_notes(d.path("cache/lethyn/demo-vault")), 142);
+    assert_eq!(count_notes(d.path("cache/lethyn/demo-vault-20")), 162);
 }
 
 #[test]
