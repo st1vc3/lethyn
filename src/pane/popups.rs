@@ -15,7 +15,7 @@ use super::EditorPane;
 use super::draw::{fit_end, fit_input, fit_message};
 
 /// The last word and the spaces after it, for alt+backspace in a one-line input.
-static LAST_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\S*\s*$").unwrap());
+pub(super) static LAST_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\S*\s*$").unwrap());
 
 /// What a switcher choice asks the app to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,7 +146,8 @@ impl EditorPane {
         self.completion = Some(Completion { start, query, items, sel, rows: (0, 0, 0) });
     }
 
-    /// The vault changed: drop popup and switcher entries, and vim's marks, of notes that are gone.
+    /// The vault changed: drop popup and switcher entries, and vim's marks, of notes that are gone,
+    /// and search the notes again.
     pub fn forget_missing(&mut self, vault: &Vault) {
         self.marks.retain(|note, _| vault.notes.contains_key(note));
         if let Some(v) = self.vim.as_mut() {
@@ -159,6 +160,7 @@ impl EditorPane {
             }
             comp.sel = comp.sel.min(comp.items.len() - 1);
         }
+        self.restart_grep(vault, true);
         if let Some(sw) = self.switcher.as_ref() {
             // keep the highlight on the same note, so a background rescan doesn't move it
             let picked = sw.items.get(sw.sel).cloned();

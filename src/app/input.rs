@@ -5,7 +5,7 @@ use crate::clock;
 use crate::config::ViewMode;
 use crate::graph::is_unresolved;
 use crate::kitty::{Event, Mouse, osc52_copy};
-use crate::pane::{Action, Choice, Copied, Out, PromptKind};
+use crate::pane::{Action, Choice, Copied, Found, Out, PromptKind};
 use crate::vault::note_name;
 use crate::vim;
 
@@ -43,6 +43,8 @@ pub enum Region {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
     Open,
+    /// search the text of every note
+    Grep,
     NewNote,
     Keys,
     Rename,
@@ -60,9 +62,10 @@ enum Command {
 }
 
 /// The app shortcut for `key`. With vim on they use cmd, like a Mac app, and every ctrl key
-/// belongs to vim (ctrl+o jumps back, ctrl+e scrolls, ctrl+w switches panes...), but ctrl+f,
-/// which finds in the note either way (lethyn has no vim page down). kitty keeps cmd+n, cmd+w,
-/// cmd+t, cmd+q and cmd+enter for itself, so new note is cmd+shift+n.
+/// belongs to vim (ctrl+o jumps back, ctrl+e scrolls, ctrl+w switches panes...), but two keys
+/// lethyn's vim has no use for are app keys either way: ctrl+f finds in the note (there is no
+/// vim page down) and ctrl+t searches every note (vim would pop the tag stack). kitty keeps
+/// cmd+n, cmd+w, cmd+t, cmd+q and cmd+enter for itself, so new note is cmd+shift+n.
 fn command(key: &str, vim: bool) -> Option<Command> {
     use Command::*;
     let both = match key {
@@ -74,6 +77,7 @@ fn command(key: &str, vim: bool) -> Option<Command> {
         "f6" => Some(Record),
         "f12" | "alt+enter" => Some(Follow),
         "ctrl+f" => Some(Find),
+        "ctrl+t" => Some(Grep),
         _ => None,
     };
     both.or(if vim {
@@ -237,6 +241,12 @@ impl App {
             }
             return true;
         }
+        if self.pane.grep.is_some() {
+            if let Some(found) = self.pane.grep_key(&self.vault, ev) {
+                self.go_to_found(found);
+            }
+            return true;
+        }
         if self.pane_prefix {
             self.pane_prefix = false;
             if let Some(c) = key.chars().next().filter(|_| key.len() == 1) {
@@ -249,6 +259,11 @@ impl App {
             Some(Command::Open | Command::NewNote) => {
                 self.set_focus(Focus::Editor);
                 self.pane.open_switcher(&self.vault, cmd == Some(Command::NewNote));
+                return true;
+            }
+            Some(Command::Grep) => {
+                self.set_focus(Focus::Editor);
+                self.pane.open_grep(&self.vault);
                 return true;
             }
             Some(Command::Keys) => {
@@ -390,6 +405,14 @@ impl App {
             vim::Action::Scroll(_) | vim::Action::Message(_) => {}
         }
         true
+    }
+
+    /// Open the note of a ctrl+t hit, through the history (back returns), at the match.
+    fn go_to_found(&mut self, found: Found) {
+        self.open(&found.note, true);
+        if self.pane.note.as_deref() == Some(found.note.as_str()) {
+            self.pane.land(found.pos, &found.query);
+        }
     }
 
     /// ctrl+w h j k l: the pane in that direction (files are left and below the graph).
@@ -584,6 +607,7 @@ impl App {
                     Some(Action::Choose(Choice::Open(nid))) => self.open(&nid, true),
                     Some(Action::Choose(Choice::Create(name))) => self.create(&name),
                     Some(Action::View(view)) => self.set_view(view),
+                    Some(Action::Found(found)) => self.go_to_found(found),
                     None => {}
                 }
             }
@@ -609,7 +633,7 @@ impl App {
                 let p = &self.pane;
                 if p.hover_link.is_some() || (row == 0 && matches!(col - p.x0, 2 | 3)) {
                     "pointer"
-                } else if (2..self.rows - 1).contains(&row) && p.switcher.is_none() {
+                } else if (2..self.rows - 1).contains(&row) && p.switcher.is_none() && p.grep.is_none() {
                     "text"
                 } else {
                     "default"

@@ -121,6 +121,7 @@ const KEYS: &[&str] = &[
     "ctrl+f",
     "shift+enter",
     "N",
+    "ctrl+t",
 ];
 
 fn run(seed: u32, vim: bool, events: usize) {

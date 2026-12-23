@@ -229,9 +229,9 @@ impl App {
         }
         if app.opened_as().is_none() {
             app.pane.flash(if app.pane.vim.is_some() {
-                "hold Esc for all keys · cmd+p opens notes · i to type"
+                "hold Esc for all keys · cmd+p opens notes · ctrl+t searches them · i to type"
             } else {
-                "hold Esc for all keys · ctrl+p opens notes · [[ links them"
+                "hold Esc for all keys · ctrl+p opens notes · ctrl+t searches them · [[ links them"
             });
         } // else that notice says more
         app
@@ -706,7 +706,7 @@ impl App {
             match result {
                 Ok(path) => {
                     let p = &self.pane;
-                    if p.prompt.is_none() && p.switcher.is_none() && p.picker.is_none() {
+                    if p.prompt.is_none() && p.switcher.is_none() && p.picker.is_none() && p.grep.is_none() {
                         self.pane.open_notice(PromptKind::Saved(path.clone()), "GIF saved", &short(&path));
                     } else {
                         self.pane.flash(&format!("Saved {}", short(&path)));
@@ -757,6 +757,7 @@ impl App {
         }
         let peek = self.peek_key();
         self.graph.set_peek(peek);
+        self.pane.grep_step(&self.vault); // a search in a big vault goes on a step a frame
     }
 
     /// Seconds until the next timer is due.
@@ -773,6 +774,9 @@ impl App {
         }
         if let Some(t) = self.esc_down {
             due.push(t + HOLD);
+        }
+        if self.pane.grep.as_ref().is_some_and(|g| !g.search.done) {
+            due.push(self.now + 0.001); // the search goes on
         }
         if !self.key_events && self.sheet == Sheet::Held {
             due.push(self.last_esc + REPEAT_GAP * 2.0 + 0.01);
@@ -1741,5 +1745,156 @@ mod tests {
         }
         assert_eq!(app.pane.note.as_deref(), Some("Other"));
         assert_eq!(app.pane.message, "Mark not set");
+    }
+
+    // --- ctrl+t: the text of every note -------------------------------------------------------
+    fn grep_rows(app: &App) -> Vec<(String, usize)> {
+        app.pane.grep.as_ref().unwrap().search.hits.iter().map(|h| (h.note.clone(), h.line + 1)).collect()
+    }
+
+    fn screen(app: &mut App) -> String {
+        let (surfaces, _) = app.draw_text();
+        let pane = surfaces.last().unwrap();
+        (0..app.rows as usize).map(|y| pane.row_text(y)).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn ctrl_t_finds_a_line_in_any_note_and_opens_it_at_the_match() {
+        let d = tempfile::tempdir().unwrap();
+        let files = [
+            ("Home", "# Home\n\nAn apple a day.\n"),
+            ("Notes/Fruit", "# Fruit\n\npears\n  green Apples and red apples\n"),
+            ("Other", "no match here\n"),
+        ];
+        let mut app = make_app(d.path(), &files);
+        key(&mut app, "ctrl+end");
+        typed(&mut app, "unsaved apple"); // the open note is searched as it is in the editor
+        key(&mut app, "ctrl+t");
+        typed(&mut app, "apple");
+        assert_eq!(grep_rows(&app), [("Home".into(), 3), ("Home".into(), 4), ("Notes/Fruit".into(), 4)]);
+        let text = screen(&mut app);
+        assert!(text.contains("› apple") && text.contains("3 lines in 2 notes"), "{text}");
+        assert!(text.contains("Notes/Fruit  4  green Apples and red apples"), "{text}");
+        keys(&mut app, &["down", "down", "enter"]);
+        assert!(app.pane.grep.is_none());
+        assert_eq!(app.pane.note.as_deref(), Some("Notes/Fruit"));
+        assert_eq!(app.pane.doc.cur, (3, 8));
+        key(&mut app, "ctrl+alt+left"); // back, through the history
+        assert_eq!(app.pane.note.as_deref(), Some("Home"));
+        // smart case, and the last query comes back selected: typing replaces it
+        key(&mut app, "ctrl+t");
+        assert_eq!(app.pane.grep.as_ref().unwrap().search.query, "apple");
+        assert_eq!(app.pane.grep.as_ref().unwrap().sel, 2);
+        typed(&mut app, "Apple");
+        assert_eq!(grep_rows(&app), [("Notes/Fruit".into(), 4)]);
+        key(&mut app, "backspace");
+        assert_eq!(app.pane.grep.as_ref().unwrap().search.query, "Appl");
+        key(&mut app, "esc");
+        assert!(app.pane.grep.is_none());
+        assert_eq!(app.pane.note.as_deref(), Some("Home"));
+        key(&mut app, "ctrl+t");
+        keys(&mut app, &["backspace", "z", "z", "z"]);
+        assert!(screen(&mut app).contains("No matches"));
+        key(&mut app, "enter"); // nothing to open: it stays open
+        assert!(app.pane.grep.is_some());
+    }
+
+    #[test]
+    fn ctrl_t_in_vim_mode_sets_the_search_for_n_and_marks_where_it_came_from() {
+        let (mut app, _d) = vim_app(&[("Home", "one\ntwo apple\nthree\nfour apple\nfive apple"), ("Other", "x")]);
+        assert_eq!(app.pane.doc.cur, (0, 0));
+        ev(&mut app, "ctrl+t"); // ctrl, not cmd: vim has no use for ctrl+t
+        assert!(app.pane.grep.is_some());
+        for k in ["a", "p", "p", "l", "e", "down", "enter"] {
+            ev(&mut app, k);
+        }
+        assert_eq!(app.pane.doc.cur, (3, 5));
+        ev(&mut app, "n");
+        assert_eq!(app.pane.doc.cur, (4, 5));
+        ev(&mut app, "N");
+        assert_eq!(app.pane.doc.cur, (3, 5));
+        for k in ["`", "`"] {
+            ev(&mut app, k);
+        }
+        assert_eq!(app.pane.doc.cur, (4, 5)); // `` swaps with the place before the last jump
+        ev(&mut app, "super+t"); // (kitty's: not the search)
+        assert!(app.pane.grep.is_none());
+    }
+
+    #[test]
+    fn ctrl_t_mouse_clicks_a_hit_and_the_wheel_moves_through_them() {
+        let d = tempfile::tempdir().unwrap();
+        let text: String = (1..=40).map(|i| format!("apple {i}\n")).collect();
+        let mut app = make_app(d.path(), &[("Home", "# Home\n"), ("Fruit", &text)]);
+        key(&mut app, "ctrl+t");
+        typed(&mut app, "apple");
+        screen(&mut app);
+        let (x, _, _, first) = app.pane.grep.as_ref().unwrap().rect;
+        let wheel = |w: i8| Mouse { wheel: w, ..mouse(0, true, false) };
+        let col = app.pane.x0 + x + 5;
+        app.on_mouse(wheel(-1), col, first, 0, 0);
+        app.on_mouse(wheel(-1), col, first, 0, 0);
+        assert_eq!(app.pane.grep.as_ref().unwrap().sel, 6);
+        app.on_mouse(wheel(1), col, first, 0, 0);
+        assert_eq!(app.pane.grep.as_ref().unwrap().sel, 3);
+        screen(&mut app);
+        app.on_mouse(mouse(0, true, false), col, first + 2, 0, 0);
+        assert_eq!(app.pane.note.as_deref(), Some("Fruit"));
+        assert_eq!(app.pane.doc.cur, (2, 0));
+        key(&mut app, "ctrl+t");
+        app.on_mouse(mouse(0, true, false), col, app.rows - 2, 0, 0); // outside: closes it
+        assert!(app.pane.grep.is_none());
+        assert_eq!(app.pane.doc.cur, (2, 0));
+    }
+
+    /// In a big vault a key reads a bounded part of it (about grep::STEP bytes, on to a line's
+    /// end); the frames after it read on until the search is done.
+    #[test]
+    fn ctrl_t_in_a_big_vault_searches_a_part_per_key_and_the_rest_frame_by_frame() {
+        let d = tempfile::tempdir().unwrap();
+        let words = "lorem ipsum dolor sit amet ";
+        let long = words.repeat(1_000_000 / words.len());
+        let mut files: Vec<(String, String)> =
+            (0..2000).map(|i| (format!("f{}/n{i}", i % 9), format!("# n{i}\n{}\n", words.repeat(40)))).collect();
+        files.push(("zz/big".into(), format!("{long}\n{long} needle\n")));
+        files.push(("Home".into(), "# Home\n".into()));
+        let refs: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let mut app = make_app(d.path(), &refs);
+        key(&mut app, "ctrl+t");
+        for k in ["n", "e", "e", "d", "l", "e"] {
+            crate::grep::READ.set(0);
+            key(&mut app, k);
+            let read = crate::grep::READ.get();
+            assert!(read <= crate::grep::STEP + long.len() + 1, "a key read {read} bytes");
+            if !app.pane.grep.as_ref().unwrap().search.done {
+                assert!(app.next_timer() <= 0.01); // the next frame comes right away
+            }
+        }
+        let mut frames = 0;
+        while !app.pane.grep.as_ref().unwrap().search.done {
+            crate::grep::READ.set(0);
+            app.tick();
+            assert!(crate::grep::READ.get() <= crate::grep::STEP + long.len() + 1);
+            frames += 1;
+        }
+        assert!(frames >= 2, "{frames} frames");
+        assert_eq!(grep_rows(&app), [("zz/big".into(), 2)]);
+        let text = screen(&mut app);
+        assert!(text.contains("zz/big  2  …sit amet lorem ipsum dolor sit amet  needle"), "{text}");
+        key(&mut app, "enter");
+        assert_eq!(app.pane.doc.cur, (1, long.len() + 1));
+    }
+
+    #[test]
+    fn ctrl_t_searches_again_when_notes_change_on_disk() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = make_app(d.path(), &[("Home", "# Home\n"), ("A", "apple\n")]);
+        key(&mut app, "ctrl+t");
+        typed(&mut app, "apple");
+        assert_eq!(grep_rows(&app).len(), 1);
+        std::fs::write(d.path().join("B.md"), "x\napple\n").unwrap();
+        std::fs::remove_file(d.path().join("A.md")).unwrap();
+        app.rescan();
+        assert_eq!(grep_rows(&app), [("B".into(), 2)]);
     }
 }

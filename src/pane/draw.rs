@@ -100,7 +100,7 @@ fn elide_name(msg: &str, room: usize) -> Option<String> {
 
 /// Where the shortest end of `text` that is `width` cells or less starts (a character cluster
 /// is never split).
-fn tail_start(text: &str, width: usize) -> usize {
+pub(super) fn tail_start(text: &str, width: usize) -> usize {
     let (mut widths, mut col, mut starts) = (Widths::default(), 0, vec![]);
     for (i, ch) in text.char_indices() {
         let (w, joins) = widths.next(ch);
@@ -156,6 +156,9 @@ impl EditorPane {
         if self.switcher.is_some() {
             return Some(self.draw_switcher(s));
         }
+        if self.grep.is_some() {
+            return Some(self.draw_grep(s));
+        }
         if self.prompt.is_some() {
             return self.draw_prompt(s);
         }
@@ -173,13 +176,18 @@ impl EditorPane {
         let mut x = s.put(x, 0, "›", fwd, None) + 2;
         let Some(note) = &self.note else { return };
         let (folder, name) = note.rsplit_once('/').unwrap_or(("", note));
-        let right = Some(self.w - 2);
-        if !folder.is_empty() {
-            x = s.put(x, 0, &format!("{} / ", folder.replace('/', " / ")), Style::new(t.muted, t.base()), right);
+        let mut path = if folder.is_empty() { String::new() } else { format!("{} / ", folder.replace('/', " / ")) };
+        let mut name = name.to_string();
+        // in a narrow pane the folders go first ("… / "), then the name's end ("…"); the dot stays
+        let room = (self.w - 2 - x - if self.dirty() { 2 } else { 0 }).max(0) as usize;
+        if text_width(&path) + text_width(&name) > room {
+            path = if !folder.is_empty() && text_width(&name) + 4 <= room { "… / ".into() } else { String::new() };
+            name = if room > text_width(&path) { fit_end(&name, room - text_width(&path)) } else { String::new() };
         }
-        x = s.put(x, 0, name, Style::new(t.foreground, t.base()).bold(true), right);
+        x = s.put(x, 0, &path, Style::new(t.muted, t.base()), None);
+        x = s.put(x, 0, &name, Style::new(t.foreground, t.base()).bold(true), None);
         if self.dirty() {
-            s.put(x + 1, 0, "●", Style::new(t.accent, t.base()), right);
+            s.put(x + 1, 0, "●", Style::new(t.accent, t.base()), Some(self.w - 1));
         }
     }
 
@@ -384,10 +392,16 @@ impl EditorPane {
             link_hints.iter().map(String::as_str).collect()
         } else if self.vim.is_some() {
             // with vim, the app's shortcuts are on cmd and ctrl is vim's
-            vec!["cmd+p open · cmd+g graph · cmd+e files · hold esc: keys", "cmd+p open · hold esc: keys", "F1 keys"]
+            vec![
+                "cmd+p open · ctrl+t search · cmd+g graph · cmd+e files · hold esc: keys",
+                "cmd+p open · ctrl+t search · hold esc: keys",
+                "cmd+p open · hold esc: keys",
+                "F1 keys",
+            ]
         } else {
             vec![
-                "ctrl+p open · ctrl+g graph · ctrl+e files · hold esc: keys",
+                "ctrl+p open · ctrl+t search · ctrl+g graph · ctrl+e files · hold esc: keys",
+                "ctrl+p open · ctrl+t search · hold esc: keys",
                 "ctrl+p open · hold esc: keys",
                 "F1 keys",
             ]

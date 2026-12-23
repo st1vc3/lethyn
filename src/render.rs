@@ -699,16 +699,28 @@ impl Renderer {
         dpr: f64,
     ) -> Vec<(&'f str, f64, f64, f64, bool)> {
         let (hud, title, pad) = (11.0 * dpr, 12.0 * dpr, 10.0 * dpr);
+        let room = width - 2.0 * pad;
+        // In a narrow graph a text shows in full, or its first part ("Home", "34 notes"), or not
+        // at all: the focused note's on the right first, the counts in what is left of the row.
+        let first = |s: &'f str| s.split(" · ").next().unwrap_or(s).trim_end();
+        let mut pick = |s: &'f str, room: f64| {
+            [s, first(s)]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .map(|s| (s, self.text_width(s, hud)))
+                .find(|&(_, w)| w <= room)
+        };
+        let right = pick(&f.hud_right, room);
+        let left = pick(&f.hud_left, room - right.map_or(0.0, |(_, w)| w + pad));
         let mut out = vec![];
-        if !f.hud_left.is_empty() {
-            out.push((f.hud_left.as_str(), pad, height - pad, hud, false));
+        if let Some((s, _)) = left {
+            out.push((s, pad, height - pad, hud, false));
         }
-        if !f.hud_right.is_empty() {
-            let w = self.text_width(&f.hud_right, hud);
-            out.push((f.hud_right.as_str(), width - pad - w, height - pad, hud, false));
+        if let Some((s, w)) = right {
+            out.push((s, width - pad - w, height - pad, hud, false));
         }
-        if !f.title.is_empty() {
-            let w = self.text_width(&f.title, title);
+        let w = self.text_width(&f.title, title);
+        if !f.title.is_empty() && w <= room {
             out.push((f.title.as_str(), (width - w) / 2.0, pad + title, title, true));
         }
         out
@@ -744,6 +756,29 @@ mod tests {
         let lit = px.chunks(4).filter(|p| p[0] != bg[0]).count();
         assert!(lit > 50, "no text drawn ({lit} pixels)");
         assert!(r.text_width("Graph view", 12.0) > 40.0);
+    }
+
+    #[test]
+    fn a_narrow_graph_shortens_its_texts_and_never_cuts_one() {
+        let mut r = Renderer::new(Arc::new(Theme::default()));
+        let f = Frame {
+            title: "Graph view".into(),
+            hud_left: "34 notes · 1 link".into(),
+            hud_right: "Home  ·  1 link".into(),
+            ..Frame::default()
+        };
+        let texts = |r: &mut Renderer, width: f64| {
+            r.hud_layout(&f, width, 100.0, 1.0).into_iter().map(|(s, ..)| s.to_string()).collect::<Vec<_>>()
+        };
+        let w = |r: &mut Renderer, s: &str| r.text_width(s, 11.0);
+        assert_eq!(texts(&mut r, 2000.0), ["34 notes · 1 link", "Home  ·  1 link", "Graph view"]);
+        let width = 30.0 + w(&mut r, "Home  ·  1 link") + w(&mut r, "34 notes") + 1.0;
+        assert_eq!(texts(&mut r, width), ["34 notes", "Home  ·  1 link", "Graph view"]);
+        let width = 20.0 + w(&mut r, "Home") + 1.0;
+        assert_eq!(texts(&mut r, width).first().map(String::as_str), Some("Home"));
+        let width = 20.0 + w(&mut r, "Home") - 1.0;
+        assert!(texts(&mut r, width).iter().all(|s| s == "34 notes"));
+        assert!(texts(&mut r, 10.0).is_empty());
     }
 
     #[test]

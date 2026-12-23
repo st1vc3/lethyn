@@ -41,6 +41,7 @@ vim. Type `[[` to link to another note. These keys get you around:
 |---|---|---|
 | `cmd+p` | open or create a note | `ctrl+p` |
 | `ctrl+f` | find in this note (`/` too, with vim) | `ctrl+f` |
+| `ctrl+t` | search the text of every note | `ctrl+t` |
 | `gf` | follow the link under the cursor | `ctrl+enter` |
 | `F3` | the view: raw, live preview, or side by side | `F3` |
 | `cmd+g` / `cmd+e` | the graph / the file browser (`esc` back) | `ctrl+g` / `ctrl+e` |

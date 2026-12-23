@@ -9,6 +9,7 @@ mod export;
 mod files;
 mod find;
 mod graph;
+mod grep;
 mod kitty;
 mod line_ends;
 mod markdown;
