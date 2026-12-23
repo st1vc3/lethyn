@@ -3,13 +3,13 @@ class Lethyn < Formula
   homepage "https://github.com/st1vc3/lethyn"
   url "https://github.com/st1vc3/lethyn/releases/download/v0.2.1/lethyn-0.2.1.tar.gz"
   # Filled in when the release is cut: `shasum -a 256 dist/lethyn-0.2.1.tar.gz` (see README.md).
-  sha256 "5c09b1f90cdd7536b42038ab292700b382441792139fd1e5b05198962ef0e50f"
+  sha256 "c2f38c553c75f145960535dd7622eeadcb3a92caa324a7a3123fa3d5f133e273"
   license "MIT"
 
   depends_on "rust" => :build
 
   def install
-    system "cargo", "install", "--locked", *std_cargo_args
+    system "cargo", "install", *std_cargo_args # std_cargo_args includes --locked
   end
 
   def caveats
