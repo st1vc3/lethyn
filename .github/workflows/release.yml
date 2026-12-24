@@ -58,7 +58,7 @@ jobs:
         include:
           # One macOS runner builds both Mac binaries (Intel by cross-compiling): macOS runners
           # are scarce, and a second Mac job could wait in the queue until GitHub dropped it.
-          - { os: macos-26, name: macos, test: aarch64-apple-darwin,
+          - { os: macos-latest, name: macos, test: aarch64-apple-darwin,
               targets: "aarch64-apple-darwin,x86_64-apple-darwin" }
           - { os: ubuntu-latest, name: linux-x86_64, test: x86_64-unknown-linux-gnu,
               targets: "x86_64-unknown-linux-gnu" }
