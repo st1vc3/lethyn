@@ -79,6 +79,19 @@ The graph growing again, like Obsidian's time-lapse (`a` in the graph; `F6` reco
 
 ![The graph growing note by note](docs/media/time-lapse.gif)
 
+## Develop
+
+The checks CI runs, on macOS and Linux:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+cargo deny check
+```
+
+[Development](docs/development.md) has how it works, the tests and how releases are made.
+
 ## More
 
 - [Guide](docs/guide.md): every key, the views, finding text, the graph, vim mode, settings
