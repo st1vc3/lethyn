@@ -8,7 +8,7 @@ set -eu
 version=${1:?usage: publish-tap.sh VERSION (like 0.2.1)}
 : "${TAP_DEPLOY_KEY:?set TAP_DEPLOY_KEY to the private deploy key of st1vc3/homebrew-tap}"
 formula=$(cd "$(dirname "$0")" && pwd)/lethyn.rb
-if ! grep -q "^  version \"$version\"\$" "$formula"; then
+if ! grep -q "/download/v$version/lethyn-$version-" "$formula"; then
   echo "lethyn.rb is not at $version: run update-formula.sh $version first" >&2
   exit 1
 fi

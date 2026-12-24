@@ -1,30 +1,30 @@
 class Lethyn < Formula
   desc "Markdown vault editor for the terminal with a live, animated link graph"
   homepage "https://github.com/st1vc3/lethyn"
-  version "0.2.1"
   license "MIT"
 
   # Prebuilt binaries from the GitHub release, so installing needs no Rust and no build.
-  # packaging/homebrew/update-formula.sh rewrites the version and the four sums for a release.
+  # packaging/homebrew/update-formula.sh rewrites the urls and the four sums for a release; Homebrew
+  # reads the version from the urls.
   on_macos do
     on_arm do
-      url "https://github.com/st1vc3/lethyn/releases/download/v0.2.1/lethyn-0.2.1-aarch64-apple-darwin.tar.gz"
-      sha256 "a479e0a964ac1a9e09ff77aa3f4f27c923d884f51769ac08804805a5050e8b41"
+      url "https://github.com/st1vc3/lethyn/releases/download/v0.2.3/lethyn-0.2.3-aarch64-apple-darwin.tar.gz"
+      sha256 "80db61299d9db27d7ad16a8e97d19eeb0902325a2c6c8f1e5c029fd79fa64e74"
     end
     on_intel do
-      url "https://github.com/st1vc3/lethyn/releases/download/v0.2.1/lethyn-0.2.1-x86_64-apple-darwin.tar.gz"
-      sha256 "9183e8beb380712773e3ebad79cdc2dbecb2dee1343052c9099b61f351758608"
+      url "https://github.com/st1vc3/lethyn/releases/download/v0.2.3/lethyn-0.2.3-x86_64-apple-darwin.tar.gz"
+      sha256 "0197439b2ddb124845f8c0ace3f655cdbae1ddbe5d563c2078debaa2adbcdc27"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/st1vc3/lethyn/releases/download/v0.2.1/lethyn-0.2.1-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "d58a984b99afd1ae5bc39fcf851483e9fddcfca2e865ecfa011c73c2977fb0ef"
+      url "https://github.com/st1vc3/lethyn/releases/download/v0.2.3/lethyn-0.2.3-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "7ed5bd3b66c7abf5318fd10681f9dcf596a117238df1eca1d26025a4c2903d5f"
     end
     on_intel do
-      url "https://github.com/st1vc3/lethyn/releases/download/v0.2.1/lethyn-0.2.1-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "24c81acc57eaccebcee788de6ea96ba626b21366578778e9aa13fee755d4f4b7"
+      url "https://github.com/st1vc3/lethyn/releases/download/v0.2.3/lethyn-0.2.3-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "6bce661a6ee96fe7ad39bc9c9395e60c37f95fe5409f1649f0c7a89e18e21e7f"
     end
   end
 
