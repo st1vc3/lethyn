@@ -246,6 +246,21 @@ impl App {
         app
     }
 
+    /// Colours from the settings, changed while lethyn runs: everything draws in `theme` from the
+    /// next frame. False when nothing changed.
+    pub fn set_theme(&mut self, theme: Theme) -> bool {
+        if *self.theme == theme {
+            return false;
+        }
+        let theme = Arc::new(theme);
+        self.config.theme = (*theme).clone();
+        self.sheet_renderer.set_theme(theme.clone());
+        self.graph.set_theme(theme.clone());
+        self.pane.set_theme(theme.clone());
+        self.theme = theme;
+        true
+    }
+
     pub fn layout(&mut self, cols: i32, rows: i32) {
         (self.cols, self.rows) = (cols, rows);
         let split = self.pane.view == ViewMode::Split;

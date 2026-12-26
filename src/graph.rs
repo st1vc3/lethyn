@@ -242,7 +242,7 @@ impl GraphView {
         *self = g;
     }
 
-    #[cfg(test)]
+    /// Draw in `theme` from the next frame, the folders' colours included.
     pub fn set_theme(&mut self, theme: Arc<Theme>) {
         self.renderer.set_theme(theme.clone());
         self.theme = theme;

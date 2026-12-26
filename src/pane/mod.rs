@@ -325,6 +325,12 @@ impl EditorPane {
         self.flash(&format!("View: {} · F3 to change", view.label()));
     }
 
+    /// Draw in `theme` from now on.
+    pub fn set_theme(&mut self, theme: Arc<Theme>) {
+        self.styles = styles(&theme);
+        self.theme = theme;
+    }
+
     pub fn flash(&mut self, msg: &str) {
         self.message = msg.into();
         self.message_t = clock::now();

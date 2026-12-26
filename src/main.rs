@@ -33,6 +33,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
 
@@ -186,6 +188,62 @@ fn measure(term: &Terminal, fallback: Option<(u16, u16)>) -> Result<TermSize, Fa
     Ok(size)
 }
 
+/// How often a running lethyn looks for changed settings or theme files, in seconds.
+const WATCH_EVERY: f64 = 0.5;
+
+/// The settings file and the theme file it names, as `load` would read them.
+fn watched(args: &Args, cfg: &Config) -> Vec<PathBuf> {
+    std::iter::once(config::settings_path(args.config.as_deref()).0).chain(cfg.theme_file.clone()).collect()
+}
+
+/// Looks at `files` every [`WATCH_EVERY`] on a thread of its own and writes a byte to `wake` when
+/// one changes, so the main loop wakes only for a change and an idle lethyn stays idle. Send it
+/// other files to watch them instead; it ends with the main loop.
+fn watch_files(files: Vec<PathBuf>, mut wake: UnixStream) -> Sender<Vec<PathBuf>> {
+    let (tx, rx) = channel();
+    let watcher = move || {
+        let mut watch = config::Watch::new(files);
+        loop {
+            match rx.recv_timeout(Duration::from_secs_f64(WATCH_EVERY)) {
+                Ok(files) => watch = config::Watch::new(files),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            if watch.changed() && wake.write_all(&[1]).is_err() {
+                return;
+            }
+        }
+    };
+    let _ = std::thread::Builder::new().name("lethyn-watch".into()).spawn(watcher);
+    tx
+}
+
+/// Reads the settings again and takes their colours; anything else waits for the next start.
+/// A file that doesn't load leaves the colours as they are and says why. True when the colours
+/// changed.
+fn reload_colors(app: &mut App, args: &Args) -> bool {
+    match config::load(args.config.as_deref()) {
+        Ok(mut cfg) => {
+            if args.transparent || args.no_transparent {
+                cfg.theme.transparent = args.transparent;
+            }
+            app.config.theme_file = cfg.theme_file;
+            app.set_theme(cfg.theme)
+        }
+        Err(e) => {
+            let mut e = e.to_string();
+            for file in watched(args, &app.config) {
+                if let Some(name) = file.file_name() {
+                    e = e.replace(&tilde(&file), &name.to_string_lossy());
+                }
+            }
+            let e = e.replace(": invalid settings:\n  ", ": ").replace(": invalid theme:\n  ", ": ");
+            app.pane.flash(&format!("Colours not changed: {}", e.replace("\n  ", " · ")));
+            false
+        }
+    }
+}
+
 /// Set by SIGTERM / SIGHUP: save and leave cleanly.
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -293,18 +351,36 @@ fn main_loop(
     let mut last_split = (app.graph_cols, app.graph_rows, app.left_x, app.left_on);
     let (mut moving, mut pending, mut full) = (true, Vec::new(), true);
     let mut pending_clear = false;
+    let (mut changed_r, changed_w) = UnixStream::pair()?;
+    changed_r.set_nonblocking(true)?;
+    let watcher = watch_files(watched(args, &app.config), changed_w);
     loop {
         let mut wait = app.next_timer();
         if moving {
             wait = wait.min((last_frame + frame_dt - clock::now()).max(0.0));
         }
-        let (data, signalled) = term.read(Some(wait.max(0.0)), &[sig_r.as_fd()]);
+        let (data, signalled) = term.read(Some(wait.max(0.0)), &[sig_r.as_fd(), changed_r.as_fd()]);
         let stop = signalled && STOP.load(Ordering::Relaxed);
         if signalled && !stop {
             let mut buf = [0u8; 1024];
-            while sig_r.read(&mut buf).is_ok_and(|n| n > 0) {}
-            relayout(app, &mut size)?;
-            full = true;
+            let (mut resized, mut changed) = (false, false);
+            while sig_r.read(&mut buf).is_ok_and(|n| n > 0) {
+                resized = true;
+            }
+            while changed_r.read(&mut buf).is_ok_and(|n| n > 0) {
+                changed = true;
+            }
+            if resized {
+                relayout(app, &mut size)?;
+                full = true;
+            }
+            if changed {
+                let theme_file = app.config.theme_file.clone();
+                full |= reload_colors(app, args);
+                if app.config.theme_file != theme_file {
+                    let _ = watcher.send(watched(args, &app.config));
+                }
+            }
         }
         if !data.is_empty() {
             if let Some(log) = &input_log

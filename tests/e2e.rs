@@ -1575,3 +1575,55 @@ fn boxes_and_bars_read_in_a_tiny_window() {
     k.wait_text("Side by side", 5.0);
     assert!(!k.text().contains("raw |") && !k.text().contains("1 2 3"), "{}", screen(&k));
 }
+
+/// Whether `img` has a pixel within a small distance of `rgb`.
+fn has_colour(img: &harness::Image, rgb: [u8; 3]) -> bool {
+    img.pixels().any(|(_, _, p)| (0..3).map(|i| (p[i] as i32 - rgb[i] as i32).abs()).sum::<i32>() < 30)
+}
+
+#[test]
+fn colours_follow_the_theme_file_while_running() {
+    let c = ctx();
+    let theme = c.config.join("theme.yml");
+    let settings = c.config.join("lethyn/lethyn.yml");
+    std::fs::write(&settings, format!("editor: {{vim: false}}\ntheme: {}\n", theme.display())).unwrap();
+    let mut k = c.run();
+    let (x, y) = find_right(&k, "See");
+    let (x, y) = (x as u16, y as u16);
+    assert_eq!(k.cell(x, y).1, Some(BACKGROUND), "no theme file yet: the default colours");
+
+    std::fs::write(&theme, "colors:\n  background: \"#102030\"\n  accent: \"#ff8800\"\n").unwrap();
+    k.wait_for("the theme's background", 5.0, |k| k.cell(x, y).1 == Some([16, 32, 48]));
+    k.wait_for("the theme's accent in the graph", 5.0, |k| has_colour(&k.image(), [255, 136, 0]));
+
+    std::fs::write(&theme, "colors:\n  background: \"#203040\"\n  accent: \"#00aaff\"\n").unwrap();
+    k.wait_for("the new background", 5.0, |k| k.cell(x, y).1 == Some([32, 48, 64]));
+    k.wait_for("the new accent in the graph", 5.0, |k| has_colour(&k.image(), [0, 170, 255]));
+
+    std::fs::write(&theme, "colors:\n  background: \"#zzzzzz\"\n").unwrap();
+    k.wait_text("Colours not changed", 5.0);
+    assert!(k.status().contains("Colours not changed: theme.yml: colors.background"), "{}", k.status());
+    assert_eq!(k.cell(x, y).1, Some([32, 48, 64]), "a broken theme keeps the colours");
+}
+
+#[test]
+fn own_colours_win_over_the_theme_and_follow_edits() {
+    let c = ctx();
+    let theme = c.config.join("theme.yml");
+    std::fs::write(&theme, "colors:\n  background: \"#102030\"\n").unwrap();
+    let settings = c.config.join("lethyn/lethyn.yml");
+    let write = |bg: &str| {
+        std::fs::write(
+            &settings,
+            format!("editor: {{vim: false}}\ntheme: {}\ncolors:\n  background: \"{bg}\"\n", theme.display()),
+        )
+        .unwrap()
+    };
+    write("#405060");
+    let mut k = c.run();
+    let (x, y) = find_right(&k, "See");
+    let (x, y) = (x as u16, y as u16);
+    assert_eq!(k.cell(x, y).1, Some([64, 80, 96]));
+    write("#506070");
+    k.wait_for("the settings file's new background", 5.0, |k| k.cell(x, y).1 == Some([80, 96, 112]));
+}

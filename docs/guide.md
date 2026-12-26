@@ -237,6 +237,24 @@ Typos and bad values stop lethyn with the setting's name and a suggestion, befor
 is touched. `--transparent` / `--no-transparent` override the file for one run. Exported
 pictures and GIFs stay opaque, on `colors.background`.
 
+A running lethyn takes new colours as soon as the file is saved: the editor, the files and the
+graph redraw in them. The other settings apply on its next start. If the saved file has a
+mistake, the colours stay as they were and the status bar says what is wrong.
+
+### A theme file
+
+`theme:` names a second file that holds only colours: `colors:` and `graph: folder_colors:`, in
+the same form as above. It is meant for a theming tool to write, such as
+[obojeno](https://github.com/st1vc3/obojeno), which colours lethyn from the wallpaper:
+
+```yaml
+theme: ~/.cache/obojeno/lethyn.yml
+```
+
+The theme's colours come first and the ones in `lethyn.yml` go on top, so a colour you set
+yourself always wins. The theme file may be missing (lethyn then uses its own colours) and is
+watched like the settings file: when it changes, a running lethyn changes with it.
+
 ## Command line
 
 ```sh

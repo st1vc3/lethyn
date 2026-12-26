@@ -428,7 +428,6 @@ impl Renderer {
         }
     }
 
-    #[cfg(test)]
     pub fn set_theme(&mut self, theme: Arc<Theme>) {
         self.theme = theme;
     }

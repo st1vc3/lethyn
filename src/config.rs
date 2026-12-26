@@ -3,9 +3,14 @@
 //!
 //! Every setting is optional. Unknown keys and bad values are reported with their place in the
 //! file, so a typo never silently does nothing.
+//!
+//! `theme:` names a second file holding only colours (`colors:` and `graph.folder_colors`), such
+//! as one a theming tool writes. Its colours come first and the settings file's own go on top.
+//! [`Watch`] tells when either file changes, so a running lethyn can take the new colours.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use yaml_rust2::{Yaml, YamlLoader};
 
@@ -109,6 +114,8 @@ pub struct Config {
     pub gif_max_seconds: f64,
     /// the file this came from
     pub path: Option<PathBuf>,
+    /// the colours file named by `theme:`, read under the settings file's own colours
+    pub theme_file: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -128,6 +135,7 @@ impl Default for Config {
             gif_max_width: 960,
             gif_max_seconds: 60.0,
             path: None,
+            theme_file: None,
         }
     }
 }
@@ -175,27 +183,104 @@ pub fn tilde(path: &Path) -> String {
     if p == h || p.starts_with(&format!("{h}/")) { format!("~{}", &p[h.len()..]) } else { p.into_owned() }
 }
 
-/// `path` (or $LETHYN_CONFIG) must exist; the default location may be missing.
-pub fn load(path: Option<&Path>) -> Result<Config, ConfigError> {
+/// The settings file `load` reads: `path`, else $LETHYN_CONFIG, else the default location; and
+/// whether it was asked for (and so must exist).
+pub fn settings_path(path: Option<&Path>) -> (PathBuf, bool) {
     let explicit = path.map(Path::to_path_buf).or_else(|| match std::env::var("LETHYN_CONFIG") {
         Ok(s) if !s.is_empty() => Some(PathBuf::from(s)),
         _ => None,
     });
-    let path = expand_user(&explicit.clone().unwrap_or_else(default_path));
+    (expand_user(&explicit.clone().unwrap_or_else(default_path)), explicit.is_some())
+}
+
+/// `path` (or $LETHYN_CONFIG) must exist; the default location may be missing, and so may the
+/// file `theme:` names (a theming tool may not have written it yet).
+pub fn load(path: Option<&Path>) -> Result<Config, ConfigError> {
+    let (path, explicit) = settings_path(path);
     let name = tilde(&path);
     if !path.exists() {
-        if explicit.is_some() {
+        if explicit {
             return Err(ConfigError(format!("{name}: no such file")));
         }
         return Ok(Config::default());
     }
-    let bytes = std::fs::read(&path).map_err(|e| ConfigError(format!("{name}: {e}")))?;
+    let data = read_yaml(&path)?;
+    let theme_file = file(&data["theme"]).ok();
+    let base = match &theme_file {
+        Some(file) if file.exists() => theme_from(file)?,
+        _ => Theme::default(),
+    };
+    let cfg = parse_onto(&data, base).map_err(|e| ConfigError(format!("{name}: {e}")))?;
+    Ok(Config { path: Some(path), theme_file, ..cfg })
+}
+
+fn read_yaml(path: &Path) -> Result<Yaml, ConfigError> {
+    let name = tilde(path);
+    let bytes = std::fs::read(path).map_err(|e| ConfigError(format!("{name}: {e}")))?;
     let text = String::from_utf8(bytes).map_err(|e| ConfigError(format!("{name}: {e}")))?;
     let docs = YamlLoader::load_from_str(&text)
         .map_err(|e| ConfigError(format!("{name} (line {}): not valid YAML: {}", e.marker().line(), e.info())))?;
-    let data = docs.into_iter().next().unwrap_or(Yaml::Null);
+    Ok(docs.into_iter().next().unwrap_or(Yaml::Null))
+}
+
+/// The colours of a theme file: the settings file's `colors:` and `graph.folder_colors`, and
+/// nothing else.
+fn theme_from(path: &Path) -> Result<Theme, ConfigError> {
+    let name = tilde(path);
+    let data = read_yaml(path)?;
+    let mut errors = Vec::new();
+    for (key, value) in mapping(&data, "the file", &mut errors) {
+        match key_str(key).as_str() {
+            "colors" => {}
+            "graph" => {
+                for (name, _) in mapping(value, "graph", &mut errors) {
+                    let name = key_str(name);
+                    if name != "folder_colors" {
+                        errors.push(format!(
+                            "graph.{name}: a theme file holds only colours (colors, graph.folder_colors)"
+                        ));
+                    }
+                }
+            }
+            other => errors.push(format!("{other}: a theme file holds only colours (colors, graph.folder_colors)")),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(ConfigError(format!("{name}: invalid theme:\n  {}", errors.join("\n  "))));
+    }
     let cfg = parse(&data).map_err(|e| ConfigError(format!("{name}: {e}")))?;
-    Ok(Config { path: Some(path), ..cfg })
+    Ok(cfg.theme)
+}
+
+/// Tells when files change: their modification time and size, checked on demand. A file that
+/// appears or goes counts as a change.
+#[derive(Debug, Default)]
+pub struct Watch {
+    files: Vec<(PathBuf, Option<(SystemTime, u64)>)>,
+}
+
+impl Watch {
+    pub fn new(paths: impl IntoIterator<Item = PathBuf>) -> Watch {
+        Watch { files: paths.into_iter().map(|p| (p.clone(), stamp(&p))).collect() }
+    }
+
+    /// Whether any file changed since the last call (or since `new`).
+    pub fn changed(&mut self) -> bool {
+        let mut changed = false;
+        for (path, seen) in &mut self.files {
+            let now = stamp(path);
+            if now != *seen {
+                *seen = now;
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }
 
 /// A value as Python would print it in an error message.
@@ -316,6 +401,13 @@ fn number(v: &Yaml, lo: f64, hi: f64, integer: bool) -> Result<f64, String> {
     }
 }
 
+fn file(v: &Yaml) -> Result<PathBuf, String> {
+    match v {
+        Yaml::String(s) if !s.trim().is_empty() => Ok(expand_user(Path::new(s.trim()))),
+        _ => Err(format!("expected a file path, got {}", repr(v))),
+    }
+}
+
 fn folder(v: &Yaml) -> Result<PathBuf, String> {
     match v {
         Yaml::String(s) if !s.trim().is_empty() => Ok(expand_user(Path::new(s.trim()))),
@@ -412,7 +504,7 @@ const SECTIONS: &[(&str, &[(&str, Setter)])] = &[
 ];
 
 fn top_keys() -> Vec<&'static str> {
-    let mut keys = vec!["transparent", "colors"];
+    let mut keys = vec!["theme", "transparent", "colors"];
     keys.extend(SECTIONS.iter().map(|(name, _)| *name));
     keys
 }
@@ -438,12 +530,22 @@ fn mapping<'a>(v: &'a Yaml, place: &str, errors: &mut Vec<String>) -> Vec<(&'a Y
 
 /// Settings from the YAML document; all problems are reported at once.
 pub fn parse(data: &Yaml) -> Result<Config, ConfigError> {
+    parse_onto(data, Theme::default())
+}
+
+/// Settings from the YAML document, its colours over `base`.
+fn parse_onto(data: &Yaml, base: Theme) -> Result<Config, ConfigError> {
     let mut errors = Vec::new();
-    let mut cfg = Config::default();
+    let mut cfg = Config { theme: base, ..Config::default() };
     let top = top_keys();
     for (key, value) in mapping(data, "the file", &mut errors) {
         let key = key_str(key);
         match key.as_str() {
+            "theme" => {
+                if let Err(e) = file(value) {
+                    errors.push(format!("theme: {e}"));
+                }
+            }
             "transparent" => match boolean(value) {
                 Ok(b) => cfg.theme.transparent = b,
                 Err(e) => errors.push(format!("transparent: {e}")),
@@ -542,7 +644,12 @@ pub fn template() -> String {
     let (c, t) = (Config::default(), Theme::default());
     let mut out: Vec<String> = vec![
         "# lethyn settings. Every line is optional: uncomment and change what you want.".into(),
-        "# Colours are \"#rrggbb\", \"#rgb\" or [r, g, b]. Restart lethyn to apply changes.".into(),
+        "# Colours are \"#rrggbb\", \"#rgb\" or [r, g, b]. A running lethyn takes new colours as".into(),
+        "# soon as the file is saved; the other settings on its next start.".into(),
+        String::new(),
+        "# A file of colours only (colors: and graph: folder_colors:), such as one a theming tool".into(),
+        "# like obojeno writes. Its colours come first; the ones below go on top of them.".into(),
+        "# theme: ~/.cache/obojeno/lethyn.yml".into(),
         String::new(),
         "# Leave the window background unpainted so the terminal's own background shows".into(),
         "# (with kitty's background_opacity the app becomes see-through). Pictures and GIFs".into(),
@@ -684,7 +791,11 @@ export: 3
         let uncommented: Vec<String> = text
             .lines()
             .map(|l| l.strip_prefix("# ").or_else(|| l.strip_prefix('#')).unwrap_or(l).to_string())
-            .filter(|l| !["lethyn", "Colours", "Leave", "(with", "you export"].iter().any(|p| l.starts_with(p)))
+            .filter(|l| {
+                !["lethyn", "Colours", "soon as", "A file of", "like obojeno", "Leave", "(with", "you export"]
+                    .iter()
+                    .any(|p| l.starts_with(p))
+            })
             .collect();
         let data = yaml(&uncommented.join("\n"));
         let cfg = parse(&data).unwrap();
@@ -720,5 +831,71 @@ export: 3
             ),
             "{e}"
         );
+    }
+
+    fn files(settings: &str, theme: Option<&str>) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, thm) = (dir.path().join("lethyn.yml"), dir.path().join("theme.yml"));
+        std::fs::write(&cfg, settings.replace("THEME", &thm.display().to_string())).unwrap();
+        if let Some(t) = theme {
+            std::fs::write(&thm, t).unwrap();
+        }
+        (dir, cfg, thm)
+    }
+
+    #[test]
+    fn theme_colours_come_first_and_own_colours_go_on_top() {
+        let (_dir, cfg, thm) = files(
+            "theme: THEME\ncolors:\n  accent: \"#010203\"\n",
+            Some("colors:\n  accent: \"#aaaaaa\"\n  link: \"#bbbbbb\"\ngraph:\n  folder_colors: [\"#123456\"]\n"),
+        );
+        let c = load(Some(&cfg)).unwrap();
+        assert_eq!(c.theme_file, Some(thm));
+        assert_eq!(c.theme.accent, [1, 2, 3], "the settings file wins");
+        assert_eq!(c.theme.link, [0xbb; 3], "from the theme");
+        assert_eq!(c.theme.folder_colors, vec![[0x12, 0x34, 0x56]]);
+        assert_eq!(c.theme.foreground, Theme::default().foreground, "neither: the default");
+    }
+
+    #[test]
+    fn a_missing_theme_file_is_no_error() {
+        let (_dir, cfg, thm) = files("theme: THEME\n", None);
+        let c = load(Some(&cfg)).unwrap();
+        assert_eq!((c.theme_file, c.theme), (Some(thm), Theme::default()));
+    }
+
+    #[test]
+    fn a_theme_file_holds_only_colours() {
+        let (_dir, cfg, _) =
+            files("theme: THEME\n", Some("colors: {accent: \"#fff\"}\neditor: {vim: false}\ngraph: {fps: 30}\n"));
+        let e = load(Some(&cfg)).unwrap_err().to_string();
+        assert!(e.contains("theme.yml: invalid theme"), "{e}");
+        assert!(e.contains("editor: a theme file holds only colours"), "{e}");
+        assert!(e.contains("graph.fps: a theme file holds only colours"), "{e}");
+    }
+
+    #[test]
+    fn bad_theme_setting_and_bad_theme_colours_are_reported() {
+        let e = parse(&yaml("theme: 3\n")).unwrap_err().to_string();
+        assert!(e.contains("theme: expected a file path, got 3"), "{e}");
+        let (_dir, cfg, _) = files("theme: THEME\n", Some("colors: {accent: nope}\n"));
+        let e = load(Some(&cfg)).unwrap_err().to_string();
+        assert!(e.contains("theme.yml") && e.contains("colors.accent"), "{e}");
+    }
+
+    #[test]
+    fn watch_sees_files_change_appear_and_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::write(&a, "1").unwrap();
+        let mut w = Watch::new([a.clone(), b.clone()]);
+        assert!(!w.changed());
+        std::fs::write(&a, "22").unwrap();
+        assert!(w.changed());
+        assert!(!w.changed(), "only once");
+        std::fs::write(&b, "x").unwrap();
+        assert!(w.changed(), "appeared");
+        std::fs::remove_file(&a).unwrap();
+        assert!(w.changed(), "went");
     }
 }
